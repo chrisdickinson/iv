@@ -1,0 +1,13 @@
+[package]
+name = "iv-tests"
+description = "Integration tests for the iv workspace."
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
