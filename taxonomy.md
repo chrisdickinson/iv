@@ -12,9 +12,11 @@ harness's **Activation Tree**. The record is removed once the action's work
 completes; see **Activation** for how records are replaced as activations
 travel along edges.
 
-Actions may be defined in terms of internal patches. Activating such an action
-pushes a frame: the outer record remains in the tree as the parent of the
-records created by the internal patch.
+Actions may be defined in terms of internal patches. Such an action names the
+**Hook** it enters through; its input schema is that hook's schema, and its
+output edges correspond by name to the internal patch's **Terminal Actions**.
+Activating such an action pushes a frame: the outer record remains in the tree
+as the parent of the records created by the internal patch.
 
 ---
 
@@ -197,12 +199,15 @@ A system for spawning and managing agents.
 
 ## Hook
 
-A particular action that receives data from the outside world and translates
-that data into activations of downstream actions. The harness is responsible
-for activating the action when new external data arrives, the hook is
-responsible for parsing & type-checking the data on arrival. Each activation
-of a hook creates its own root frame in the **Activation Tree**, so concurrent
-events never share threads.
+A type of action that serves as a named entry point into a patch. Each hook has
+a name and an input schema; a patch's hooks form its input interface (see
+**Patch**). Calling a named hook starts the patch.
+
+A hook may be called by an outer action, which names the hook it enters
+through, or by an external program. The harness is responsible for activating
+the hook when external data arrives; the hook is responsible for parsing &
+type-checking that data on arrival. Each external call creates its own root
+frame in the **Activation Tree**, so concurrent events never share threads.
 
 ---
 
@@ -235,6 +240,10 @@ a schema (usually JSONSchema.) Compare to **argument**.
 A directed graph of work. Nodes in the graph may represent a program or agent.
 May contain cycles. The harness may or may not expose tools allowing for dynamic
 definition of new patches.
+
+A patch's interface is its named **Hooks** (inputs) and named **Terminal
+Actions** (outputs). Callers depend only on these names and schemas, so the
+patch's internals may change without breaking them.
 
 ---
 
@@ -327,16 +336,17 @@ Each leaf of the Activation Tree is executed by a task.
 
 ## Terminal Action
 
-A **Select Action** at the boundary of a patch. The first thread to reach any
-Terminal Action cancels its siblings; the input of that Terminal Action becomes
-the output of the patch. Where the output goes depends on the caller:
+A named **Select Action** at the boundary of a patch; a patch's Terminal
+Actions form its output interface (see **Patch**). The first thread to reach
+any Terminal Action cancels its siblings; the input of that Terminal Action
+becomes the output of the patch, tagged with the Terminal Action's name so the
+caller knows which was reached. Where the output goes depends on the caller:
 
-- An outer action: each Terminal Action corresponds to one of its output
-  edges. The parent record's continuation is invoked, and the outer action
-  emits the output along that edge.
-- A calling program (a root frame): the frame is removed and the output is
-  returned to the program, tagged with the Terminal Action reached. A tool
-  implementation that calls a patch returns this as its tool result.
+- An outer action: the parent record's continuation is invoked, and the outer
+  action emits the output along the output edge of the same name.
+- A calling program (a root frame): the frame is removed and the tagged output
+  is returned to the program. A tool implementation that calls a patch returns
+  this as its tool result.
 
 To wait for every thread before exiting, place a **Wait Action** upstream of
 the Terminal Action.
