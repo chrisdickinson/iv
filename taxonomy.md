@@ -42,7 +42,9 @@ action. The recipient action _activates_, using the activation data as input.
 Activation data adheres to the schema of the output schemata of the emitter.
 Patches with invalid/incompatible output/input schemata along an edge are
 rejected at construction time: they cannot be executed, and thus are not
-type-checked at runtime.
+type-checked at runtime. Input to the overall system is parsed at runtime
+applying type-checks, to cover LLM exit condition calls or system invocation
+of hooks.
 
 Traversing an edge is a tail call. When an action completes and emits an
 activation along an output edge, the downstream record _replaces_ the emitter's
@@ -53,15 +55,21 @@ When an action emits more than one activation (e.g. a Fanout Action), the first
 replaces the emitter's record and each additional activation starts a sibling
 branch under the same parent.
 
-When an internal patch reaches one of its Terminal Actions, the parent record's
-continuation is invoked: the outer action emits an activation along the
+The records sharing a parent are the _threads_ of that parent's internal patch.
+Threads run concurrently and are joined explicitly: a **Wait Action** joins
+them, a **Select Action** races them. A **Terminal Action** is a Select at the
+patch boundary: the first thread to reach one cancels its siblings and invokes
+the parent record's continuation. The outer action then emits along the
 corresponding output edge, which is itself a tail call at the outer level. A
-continuation may be invoked more than once if several branches reach a Terminal
-Action; each invocation is a separate emission from the outer action.
+continuation is therefore invoked at most once per activation.
 
-An action which completes without emitting removes its record. A record with no
-remaining children is removed with it. When the tree is empty, the patch is
-inactive.
+Cancelling a record removes it and all of its descendants. Work in flight is
+abandoned.
+
+An action which completes without emitting removes its record. If an interior
+record's last child is removed without reaching a Terminal Action, the interior
+action completes without emitting and its record is removed in turn. When the
+tree is empty, the patch is inactive.
 
 ---
 
@@ -74,8 +82,8 @@ A frame in the **Activation Tree**. Holds:
 - The input (activation data)
 - A reference to its parent record: the continuation to invoke when an
   internal patch terminates
-- The id of the record it replaced, if any, preserving the causal chain for
-  tracing
+- The ids of the records whose emissions produced it (several, for a Wait
+  Action), preserving the causal chain for tracing
 
 The Activation Tree is the state a durable task persists in order to resume.
 
@@ -85,11 +93,14 @@ The Activation Tree is the state a durable task persists in order to resume.
 
 The set of live **Activation Records** held by the harness, organized as a
 tree (a "cactus stack"): sibling branches share parent records. Leaves are
-executing actions; interior records are suspended actions awaiting the
-termination of an internal patch.
+executing actions or threads parked at a **Wait Action**; interior records are
+suspended actions awaiting the termination of an internal patch.
 
-A Subagent spawned via tool invocation is a pushed frame beneath the record of
-the invoking agent.
+A program that calls a patch (a hook, a tool implementation, or any other
+caller outside the patch) creates a root frame, which may record the caller's
+identity (e.g. a tool invocation id) for tracing. Root frames are independent:
+cancelling the caller does not cancel the frame, so a caller that wants this
+must propagate cancellation itself.
 
 ---
 
@@ -106,9 +117,12 @@ tradition of an OS process), a set of instructions which execute towards an
 outcome with an interface to the outside world, with the ability (through that
 interface) to invoke sub-processes.
 
-The agent may hold exit requirements, sent as a final message in the
-conversation after the conversation has quiesced. These may determine the
-message content it returns to the patch along with which exiting edge to follow.
+The agent may hold exit requirements, sent as a final message with "must use"
+tools after the conversation has quiesced. These may determine the message
+content it returns to the patch along with which exiting edge to follow.
+
+An agent contributes exit requirement tool definitions and implementations to
+its world spec and world binding.
 
 Input to an agent comes in the form of JSON; it is templated into the agent's
 prompt. The input schema of the action is inferred from the variable use in the
@@ -184,7 +198,11 @@ A system for spawning and managing agents.
 ## Hook
 
 A particular action that receives data from the outside world and translates
-that data into activations of downstream actions.
+that data into activations of downstream actions. The harness is responsible
+for activating the action when new external data arrives, the hook is
+responsible for parsing & type-checking the data on arrival. Each activation
+of a hook creates its own root frame in the **Activation Tree**, so concurrent
+events never share threads.
 
 ---
 
@@ -261,10 +279,19 @@ across providers.
 
 ---
 
+## Select Action
+
+A type of action behavior that races threads. The first activation to arrive
+is emitted; every other thread under the same parent is cancelled.
+
+---
+
 ## Subagent
 
-Describes, at a high level, the relation between an agent and a parent agent
-which spawned it via a tool invocation.
+An observed relation, not a mechanism. When a tool implementation activates a
+patch (see **Terminal Action**) and that patch contains an agent, the
+invoked agent is a subagent of the invoking one. Nothing in the harness treats
+subagents specially.
 
 ---
 
@@ -295,6 +322,24 @@ ephemeral task loses state if the process running the task exits.
 Tasks may be traced, as in opentelemetry/observability.
 
 Each leaf of the Activation Tree is executed by a task.
+
+---
+
+## Terminal Action
+
+A **Select Action** at the boundary of a patch. The first thread to reach any
+Terminal Action cancels its siblings; the input of that Terminal Action becomes
+the output of the patch. Where the output goes depends on the caller:
+
+- An outer action: each Terminal Action corresponds to one of its output
+  edges. The parent record's continuation is invoked, and the outer action
+  emits the output along that edge.
+- A calling program (a root frame): the frame is removed and the output is
+  returned to the program, tagged with the Terminal Action reached. A tool
+  implementation that calls a patch returns this as its tool result.
+
+To wait for every thread before exiting, place a **Wait Action** upstream of
+the Terminal Action.
 
 ---
 
@@ -343,6 +388,21 @@ The agent is expected to invoke the tool implementation for each of these calls
 and send the results of tool use back to the provider. Some providers may allow
 for partial results: if multiple tools are invoked some invocations may take
 less time.
+
+---
+
+## Wait Action
+
+A type of action behavior that joins threads. An arriving thread parks: its
+record remains in the tree as a leaf without executing. The Wait fires once
+every live thread under the same parent is parked at it. Threads removed
+without emitting don't count. The Wait then emits a single activation whose
+data is the list of arrived activations. The resulting record replaces all
+parked records and inherits their shared parent.
+
+A thread that never arrives (e.g. it loops forever) blocks the Wait
+indefinitely. So does a thread parked at a _different_ Wait under the same
+parent.
 
 ---
 
