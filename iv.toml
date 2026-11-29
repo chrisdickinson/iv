@@ -1,0 +1,51 @@
+# iv configuration. Relative paths resolve against this file's directory.
+
+database_url = "postgres://iv:iv@localhost:54329/iv"
+default_agent = "assistant"
+
+[providers.lmstudio]
+kind = "openai"
+base_url = "http://localhost:1234/v1"
+model = "thinkingmachines/inkling-2-mini"
+max_tokens = 8192
+
+# MARK: Tool profiles
+
+[profiles.time]
+kind = "time"
+
+[profiles.workspace]
+kind = "fs"
+root = "."
+
+# Exposes the `researcher` agent as a tool. Agents it's given to call it as a
+# subagent: each call is its own root frame in the activation tree.
+[profiles.researcher]
+kind = "agent"
+agent = "researcher"
+
+# MARK: Agents
+
+[agents.assistant]
+provider = "lmstudio"
+system = """
+You are iv, a terse, capable assistant running inside a local agent harness. \
+Prefer short answers. Use tools when they help; delegate questions that need \
+several files read to the researcher."""
+prompt = "{{message}}"
+world = ["time", "workspace", "researcher"]
+
+[agents.researcher]
+provider = "lmstudio"
+description = "Answers a question by reading files in the workspace, then reports its findings and sources."
+system = """
+You are a research subagent. Answer the question by listing and reading files \
+in the workspace. Be thorough but brief."""
+prompt = "{{question}}"
+world = ["workspace"]
+max_turns = 24
+
+[[agents.researcher.exits]]
+name = "report"
+description = "Reports findings to the caller."
+parameters = { type = "object", properties = { answer = { type = "string", description = "The answer, in a few sentences." }, sources = { type = "array", items = { type = "string" }, description = "Workspace paths the answer relies on." } }, required = ["answer", "sources"] }

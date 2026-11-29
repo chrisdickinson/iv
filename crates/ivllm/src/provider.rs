@@ -1,0 +1,78 @@
+//! The provider interface.
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+
+use crate::message::{Message, ToolDefinition};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ToolChoice {
+    #[default]
+    Auto,
+    /// The model must call one of the offered tools ("must use").
+    Required,
+    None,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Request<'a> {
+    pub messages: &'a [Message],
+    pub tools: &'a [ToolDefinition],
+    pub tool_choice: ToolChoice,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Response {
+    /// Always a [`Message::Assistant`].
+    pub message: Message,
+    pub finish: FinishReason,
+    pub usage: Usage,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum FinishReason {
+    Stop,
+    ToolCalls,
+    Length,
+    Other(String),
+}
+
+impl From<&str> for FinishReason {
+    fn from(value: &str) -> Self {
+        match value {
+            "stop" => FinishReason::Stop,
+            "tool_calls" => FinishReason::ToolCalls,
+            "length" => FinishReason::Length,
+            other => FinishReason::Other(other.to_owned()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Usage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ProviderError {
+    #[error("request to provider failed: {0}")]
+    Transport(#[from] reqwest::Error),
+    #[error("provider returned {status}: {body}")]
+    Status { status: u16, body: String },
+    #[error("unexpected response from provider: {0}")]
+    Decode(String),
+}
+
+/// An LLM provider, configured with a model.
+#[async_trait]
+pub trait Provider: Send + Sync {
+    /// Returns the name the provider was configured under.
+    fn name(&self) -> &str;
+
+    fn model(&self) -> &str;
+
+    /// Sends the conversation in `request` and returns the next assistant
+    /// message.
+    async fn complete(&self, request: Request<'_>) -> Result<Response, ProviderError>;
+}

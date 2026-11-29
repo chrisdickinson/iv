@@ -1,0 +1,85 @@
+# TODO
+
+Open issues in `taxonomy.md`. Checked items were settled by the v1 scaffold;
+the answer follows the arrow.
+
+## Contradictions
+
+- [x] Exit tool ownership is circular → the agent owns exit tools; they're kept out of its World Spec
+  - [x] Exit Requirement: tool names "must be present in the owning agent's World Spec"
+  - [x] Agent: agent "contributes exit requirement tool definitions and implementations to its world spec"
+  - [x] Decide whether exit tools are visible to the model before quiescence (early exit?) → no; offered alone after quiescence, 3 attempts
+- [x] Parked leaves vs. tasks
+  - [x] Task: "each leaf of the Activation Tree is executed by a task" → "each executing leaf"
+  - [x] Harness: "runs leaves as tasks" → same fix
+- [x] Patch: "Nodes in the graph may represent a program or agent" is stale; nodes are Actions
+- [x] "When a patch is built" (Action) vs. "construction time" (Activation): pick one term → "built"
+- [x] Runtime type-checking is described at the wrong boundary
+  - [x] Exit tool calls are internal to the agent, not "input to the overall system"
+  - [x] Restate as: untrusted data (external hook calls, LLM tool arguments) is type-checked at runtime
+
+## Ports vs. edges
+
+- [x] Add an **Output** entry
+  - [x] Schemas belong to named outputs, not edges ("the emitting edge's output schema")
+  - [x] Can one named output feed multiple edges? → yes, one thread per edge
+  - [x] Fanout: every named output, or every edge? → once per named output
+  - [x] Terminal matching: "every outer output edge" should mean named outputs → outer outputs are derived from Terminals; nothing to match
+  - [x] Wait's `{edge, data}`: edges are unnamed; what identifier goes there? → the source output, `node.output`
+
+## Multiple inputs
+
+- [x] Action allows "zero-to-one input schema", but Wait/Select take several differently-typed edges → joins declare no input schema and derive their output
+  - [x] Is Select's output a tagged union like Wait's? → no; an untagged union
+  - [x] May an ordinary action have multiple incoming edges? Must each match its input schema? → yes; yes
+  - [x] Does any action actually have zero inputs? → only Wait/Select, which accept any edge
+
+## Action Behavior
+
+- [x] Group behaviors by axis so "one or more" combinations are legible
+  - [x] Emission: Direct, Conditional, Router, Fanout
+  - [x] Join: Wait, Select
+  - [x] Boundary: Terminal
+  - [x] Modifier: Cached
+- [ ] Add a behavior that emits N times on one output (map over a list)
+- [ ] Cached Action
+  - [ ] Store the emitted edge, not just data
+  - [ ] Define cache key, scope, and lifetime
+
+## Missing concepts
+
+- [ ] Failure semantics
+  - [x] Define errors for provider failures, failed tools, crashed Facilitator → errors, panics, and behavior violations fail the root call; tool errors go back to the model
+  - [x] Outer actions silently empty on exhaustion; root frames get *exhausted*. Reconcile. → exhaustion propagates outward to the Root Frame
+  - [ ] Recovery: retry transient provider errors? Let a patch handle a failure (e.g. an error output) instead of failing the whole call?
+- [ ] Resume semantics (v1 has none: live records left by a dead process are logged `abandoned` and dropped at startup)
+  - [ ] Resumed leaves re-execute: state at-least-once
+  - [ ] Tool side effects repeat; idempotency expectations?
+  - [ ] Agents restart their conversation (record holds only input)
+    - Conversations are now persisted, so a resumed Facilitator could continue from the store
+- [x] Cancellation across root frames
+  - [x] Select cancelling an agent orphans subagent root frames started by its tools (cost leak) → the patch tool cancels the frame it started
+  - [x] Consider linked-by-default cancellation with opt-out → not adopted; Root Frames stay independent and callers propagate
+- [x] Tracing → **Activation Log**
+  - [x] Records reference ids of replaced (gone) records; tracing needs an event log, not just the tree
+- [x] Wait: specify ordering of the emitted list → arrival order
+- [ ] Credential management (v1: provider keys come from an environment variable named in `iv.toml`)
+  - [ ] Where do Provider credentials live, and who can read them?
+  - [ ] How do tool implementations / MCP Servers / Substrates receive credentials?
+  - [ ] Scoping: per harness, patch, agent, world binding, or root frame?
+  - [ ] Keep secrets out of persisted Activation Records, conversations, and traces
+  - [ ] Can a subagent inherit or narrow its caller's credentials?
+  - [ ] Rotation and revocation for durable, long-running trees
+  - [ ] Should a Proxy be able to gate credential use?
+- [x] Intrinsics (agents are defined in terms of a patch, but facilitators are
+  defined in terms of intrinsics) → **Intrinsic** entry
+
+## Nits
+
+- [ ] Select vs. Terminal: Select races at one node; Terminals race as a group. Say so.
+- [ ] Root Frame: "a hook's external caller, a tool implementation, or any other caller" is redundant
+- [x] Agent: "reused if invoked multiple times in quick succession (if the inputs match)" is vague → replaced by **Session**
+  - [x] Is this Cached Action or provider prompt caching? → neither
+- [x] Agent: Hook → Facilitator doesn't say where the template is rendered → a Render intrinsic
+  - [x] Facilitator "takes an initial message", but the hook receives JSON → it takes `{prompt}`
+- [ ] Hook: "Calling a named hook starts the patch" → starts *a call* of the patch

@@ -5,7 +5,12 @@
 ## Action
 
 A node in the patch representing potential execution. Each node has zero-to-one
-input schemata and zero-to-many output schemata.
+input schema and zero-to-many output schemata.
+
+An action may have any number of incoming edges, and each must be compatible
+with its input schema. Only **Wait** and **Select** Actions declare no input
+schema: they accept every incoming edge and derive their output schema from
+them.
 
 An action may be activated. Activation writes an **Activation Record** to the
 harness's **Activation Tree**. The record is removed once the action's work
@@ -13,26 +18,37 @@ completes; see **Activation** for how records are replaced as activations
 travel along edges.
 
 Actions may be defined in terms of internal patches. Such an action names the
-**Hook** it enters through; its input schema is that hook's schema, and its
-output edges correspond by name to the internal patch's **Terminal Actions**.
-Activating such an action pushes a frame: the outer record remains in the tree
-as the parent of the records created by the internal patch.
+**Hook** it enters through; its input schema is that hook's schema, and it has
+one **Output** per **Terminal Action** of the internal patch, with the same
+name and schema. Because the outputs are derived from the Terminal Actions,
+there is nothing to match. Activating such an action pushes a frame: the outer
+record remains in the tree as the parent of the records created by the
+internal patch. It behaves as a **Router Action**, except that it emits
+nothing when its internal patch is exhausted; see **Activation**.
+
+Every other action is an **Intrinsic**.
 
 ---
 
 ## Action Behavior
 
-The behavior of an action with respect to its input and output edges. An action
-behavior may be one or more of several types:
+The behavior of an action with respect to its input and output edges. Behaviors
+fall along separate axes:
 
-- Conditional Action
-- Fanout Action
-- Router Action
-- Direct Action
-- Cached Action
-- Select Action
-- Wait Action
-- Terminal Action
+- Emission: how an action emits on its outputs. Every action other than a join
+  or a Terminal Action has exactly one of these.
+  - Conditional Action
+  - Direct Action
+  - Fanout Action
+  - Router Action
+- Join: how an action combines the threads arriving on its N incoming edges
+  into one output.
+  - Select Action: continues with the first thread to arrive.
+  - Wait Action: continues once every thread has arrived.
+- Boundary: where a thread leaves its patch.
+  - Terminal Action
+- Modifier: may apply to any action.
+  - Cached Action
 
 ---
 
@@ -41,12 +57,12 @@ behavior may be one or more of several types:
 An activation is an event which travels from a source action to a destination
 action. The recipient action _activates_, using the activation data as input.
 
-Activation data adheres to the schema of the output schemata of the emitter.
-Patches with invalid/incompatible output/input schemata along an edge are
-rejected at construction time: they cannot be executed, and thus are not
-type-checked at runtime. Input to the overall system is parsed at runtime
-applying type-checks, to cover LLM exit condition calls or system invocation
-of hooks.
+Activation data adheres to the schema of the **Output** it was emitted on.
+Patches with incompatible output/input schemata along an edge are rejected
+when the patch is built: they cannot be executed, so activations within a
+patch are not type-checked at runtime. Untrusted data is type-checked at
+runtime instead. Untrusted data is input from external hook calls, and
+arguments an LLM supplies to tools, exit tools included.
 
 Traversing an edge is a tail call. When an action completes and emits an
 activation along an output edge, the downstream record _replaces_ the emitter's
@@ -57,21 +73,38 @@ When an action emits more than one activation (e.g. a Fanout Action), the first
 replaces the emitter's record and each additional activation starts a sibling
 branch under the same parent.
 
-The records sharing a parent are the _threads_ of that parent's internal patch.
-Threads run concurrently and are joined explicitly: a **Wait Action** joins
-them, a **Select Action** races them. A **Terminal Action** is a Select at the
-patch boundary: the first thread to reach one cancels its siblings and invokes
-the parent record's continuation. The outer action then emits along the
-corresponding output edge, which is itself a tail call at the outer level. A
-continuation is therefore invoked at most once per activation.
+The records sharing a parent are the **Threads** of that parent's internal
+patch. Threads run concurrently and are joined explicitly: a **Wait Action**
+joins them, a **Select Action** races them. A **Terminal Action** is a Select
+at the patch boundary; see its entry.
 
 Cancelling a record removes it and all of its descendants. Work in flight is
 abandoned.
 
 An action which completes without emitting removes its record. If an interior
 record's last child is removed without reaching a Terminal Action, the interior
-action completes without emitting and its record is removed in turn. When the
-tree is empty, the patch is inactive.
+action completes without emitting, whatever its behavior, and its record is
+removed in turn. Exhaustion propagates outward until it reaches a record with
+other live threads, or the **Root Frame**, whose caller receives an
+_exhausted_ result. The tree is a forest of Root Frames; when a root frame is
+removed, that call is complete.
+
+An action fails when its work returns an error or panics, or when its
+emissions break its behavior (e.g. a Direct Action emitting twice). A failure
+fails the whole call: the root frame and every record under it are removed,
+and the caller receives a _failed_ result naming the action. Errors a
+**Facilitator** reports back to its provider, such as a failed **Tool
+Invocation**, are not failures.
+
+---
+
+## Activation Log
+
+An append-only record of changes to the **Activation Tree**: each record's
+insertion, each change of its state, and each removal with its reason
+(replaced, exhausted, cancelled, returned, or failed). Records name the records
+whose emissions produced them, which are usually gone by the time anyone looks;
+the log keeps them, so a call can be traced after the fact.
 
 ---
 
@@ -80,14 +113,16 @@ tree is empty, the patch is inactive.
 A frame in the **Activation Tree**. Holds:
 
 - A stable id
-- A reference to the action definition
+- A reference to the action definition (or, for a **Root Frame**, the patch
+  and hook)
 - The input (activation data)
-- A reference to its parent record: the continuation to invoke when an
+- A reference to its parent record: the **Continuation** to invoke when an
   internal patch terminates
 - The ids of the records whose emissions produced it (several, for a Wait
-  Action), preserving the causal chain for tracing
+  Action), preserving the causal chain for tracing (see **Activation Log**)
 
-The Activation Tree is the state a durable task persists in order to resume.
+The Activation Tree is the state the harness persists in order to resume
+durable execution.
 
 ---
 
@@ -98,11 +133,7 @@ tree (a "cactus stack"): sibling branches share parent records. Leaves are
 executing actions or threads parked at a **Wait Action**; interior records are
 suspended actions awaiting the termination of an internal patch.
 
-A program that calls a patch (a hook, a tool implementation, or any other
-caller outside the patch) creates a root frame, which may record the caller's
-identity (e.g. a tool invocation id) for tracing. Root frames are independent:
-cancelling the caller does not cancel the frame, so a caller that wants this
-must propagate cancellation itself.
+Each call from outside a patch creates a **Root Frame**.
 
 ---
 
@@ -111,8 +142,16 @@ must propagate cancellation itself.
 A type of action.
 
 An agent combines a World Spec with a World Binding, a provider, prompt cache
-configuration, optional exit requirement, and an internal, implicit facilitator
-node. The agent is implemented as a task run by a scheduler in a harness.
+configuration, and optional exit requirement.
+
+An agent is an action defined by an internal patch: **Hook → Render →
+Facilitator → Terminal Actions**. The hook's input schema is inferred from the
+prompt template. Render is an **Intrinsic** that renders the template with the
+hook's input, producing the `{prompt}` the Facilitator takes. The patch has one
+Terminal Action per exit requirement tool, named after that tool, whose input
+schema is the tool's parameter schema. The agent's outputs are therefore named
+after its exit tools. An agent without an exit requirement has a single
+Terminal Action, `reply`, carrying the final assistant message as `{text}`.
 
 From a certain point of view, an agent is a sort of virtual machine (in the
 tradition of an OS process), a set of instructions which execute towards an
@@ -120,17 +159,21 @@ outcome with an interface to the outside world, with the ability (through that
 interface) to invoke sub-processes.
 
 The agent may hold exit requirements, sent as a final message with "must use"
-tools after the conversation has quiesced. These may determine the message
-content it returns to the patch along with which exiting edge to follow.
+tools after the conversation has quiesced. The exit tool invoked determines
+which Terminal Action is reached, and thus which output the agent emits on.
+Exit tools are offered only then, and only by themselves, so the model cannot
+exit early. A call with invalid arguments is answered with an error and the
+model tries again, for up to three attempts in all; then the agent fails.
 
-An agent contributes exit requirement tool definitions and implementations to
-its world spec and world binding.
+Exit tools belong to the agent, not to its World. They are absent from the
+World Spec, and they have no implementation, since calling one concludes the
+conversation. Their names must not collide with World Spec tools.
 
 Input to an agent comes in the form of JSON; it is templated into the agent's
-prompt. The input schema of the action is inferred from the variable use in the
-template. If invoked repeatedly the prompt is re-rendered and the conversation
-started again. Contents of prior conversations may be retained and reused if
-invoked multiple times in quick succession (if the inputs match.)
+prompt, which is rendered again on every call. A call without a **Session**
+starts a new conversation. A call within a Session resumes that session's
+latest inactive conversation with the agent, sending the prompt as its next
+message. A concluded conversation is never resumed.
 
 ---
 
@@ -141,11 +184,33 @@ The specific value provided to a tool invocation, fulfilling a single
 
 ---
 
+## Cached Action
+
+A type of action behavior. Returns a stored output for an input it has seen
+before, without executing.
+
+---
+
+## Conditional Action
+
+A type of action behavior. Emits on its single output edge, or not at all (a
+gate). Compare to **Router Action**.
+
+---
+
 ## Context
 
 Information sent along with the initial turn in the conversation. Usually
 includes "system prompt" along with prompts from every tool profile installed
 in the agent's world.
+
+---
+
+## Continuation
+
+What a parent record does when its internal patch terminates: for an outer
+action, emit along the output edge matching the Terminal Action reached; for a
+**Root Frame**, return the output to the caller.
 
 ---
 
@@ -167,33 +232,59 @@ conversation is "inactive".
 
 ---
 
+## Direct Action
+
+A type of action behavior. Emits exactly once on its single output edge.
+
+---
+
+## Edge
+
+A typed connection from one action's named output to another action's input.
+The output and input schemata must be compatible; see **Activation**.
+
+---
+
 ## Exit Requirement
 
 A list of tool names that form an exit condition: in order for an agent to
-terminate it must invoke one of the tools from the requirements list. The tool
-names must be present in the owning agent's World Spec.
+terminate it must invoke one of the tools from the requirements list. The
+tools are defined by the owning agent and kept out of its World Spec; see
+**Agent**.
 
-The schema of the tool interfaces referred to from the list of names define the
-output schema of the agent.
+Each tool named becomes a Terminal Action of the agent's internal patch; see
+**Agent**.
 
 ---
 
 ## Facilitator
 
-A type of action.
+A type of action: an **Intrinsic**.
 
-Takes an initial message as input to start a conversation via a provider, then
-intercepts returned messages to handle tool use. Invokes tools from an attached
-world binding, then sends tool result messages back to the provider.
+Takes a prompt (`{prompt}`) as input to start or resume a conversation via a
+provider, then intercepts returned messages to handle tool use. Checks each
+tool call's arguments against the tool's parameters, invokes tools from an
+attached world binding, then sends tool result messages back to the provider.
+Unknown tools, invalid arguments, denied calls, and failed invocations are all
+sent back as error results; none of them fails the Facilitator. A conversation
+that does not quiesce within a turn limit does fail it.
 
 May attach a Proxy, which intercepts tool use to evaluate it for safety
 before tool invocation.
 
 ---
 
+## Fanout Action
+
+A type of action behavior. Emits once on every named output; each output then
+activates each of its edges.
+
+---
+
 ## Harness
 
-A system for spawning and managing agents.
+The system that holds Activation Trees, activates hooks on external events,
+and runs executing leaves as tasks on a scheduler.
 
 ---
 
@@ -206,8 +297,19 @@ a name and an input schema; a patch's hooks form its input interface (see
 A hook may be called by an outer action, which names the hook it enters
 through, or by an external program. The harness is responsible for activating
 the hook when external data arrives; the hook is responsible for parsing &
-type-checking that data on arrival. Each external call creates its own root
-frame in the **Activation Tree**, so concurrent events never share threads.
+type-checking that data on arrival. Each external call creates its own **Root
+Frame**, so concurrent events never share threads.
+
+A hook has no incoming edges from inside the patch: a loop that returns to the
+start targets the hook's successor. Every hook activation is therefore a call.
+
+---
+
+## Intrinsic
+
+An action implemented directly in code rather than by an internal patch. It
+declares its input schema, outputs, and behavior, and runs as a task when
+activated. The Facilitator is an intrinsic.
 
 ---
 
@@ -228,6 +330,18 @@ conversation.
 
 ---
 
+## Output
+
+Actions may have zero or more named outputs. Outputs have associated schemas. An
+output may be associated with zero or more outgoing edges. When the action is
+implemented in terms of an internal patch, its outputs are derived from that
+patch's Terminal Actions; see **Action**.
+
+An output with no edges terminates the current thread on traversal. An output
+with multiple edges produces N threads of execution.
+
+---
+
 ## Parameter
 
 A named variable defined in a tool definition. May contain type information via
@@ -237,8 +351,8 @@ a schema (usually JSONSchema.) Compare to **argument**.
 
 ## Patch
 
-A directed graph of work. Nodes in the graph may represent a program or agent.
-May contain cycles. The harness may or may not expose tools allowing for dynamic
+A directed graph of work. Nodes in the graph are **Actions**. May contain
+cycles. The harness may or may not expose tools allowing for dynamic
 definition of new patches.
 
 A patch's interface is its named **Hooks** (inputs) and named **Terminal
@@ -269,6 +383,29 @@ return its own result.
 
 ---
 
+## Root Frame
+
+The record created when a program outside the patch (a hook's external caller,
+a tool implementation, or any other caller) calls a hook. It plays the role of
+the outer action. It references the patch and the hook it entered through, and
+may record the caller's identity (e.g. a tool invocation id) for tracing and
+the **Session** the call belongs to. Its **Continuation** returns the patch's
+output to the caller.
+
+Root frames are independent: cancelling the caller does not cancel the frame,
+so a caller that wants this must propagate cancellation itself. A tool
+implementation that calls a patch does: cancelling the invocation cancels the
+frame it started, so cancelling an agent also cancels its subagents.
+
+---
+
+## Router Action
+
+A type of action behavior. Emits on exactly one of several named output edges.
+Unlike a **Conditional Action**, a Router always emits.
+
+---
+
 ## Scheduler
 
 A subsystem of a program responsible for executing tasks. `Tokio` has a
@@ -291,7 +428,20 @@ across providers.
 ## Select Action
 
 A type of action behavior that races threads. The first activation to arrive
-is emitted; every other thread under the same parent is cancelled.
+is emitted unchanged; every other thread under the same parent is cancelled.
+Unlike a Wait's, its data is not tagged with the edge it arrived on. Its
+output schema is the union of its incoming edges' schemata.
+
+To limit the race to a subset of threads, put them in an internal patch.
+
+---
+
+## Session
+
+A series of calls that continue one exchange, such as a chat. A **Root Frame**
+may name the session it belongs to. An agent called within a session resumes
+the session's latest inactive conversation instead of starting a new one; see
+**Agent**.
 
 ---
 
@@ -330,7 +480,8 @@ ephemeral task loses state if the process running the task exits.
 
 Tasks may be traced, as in opentelemetry/observability.
 
-Each leaf of the Activation Tree is executed by a task.
+Each executing leaf of the Activation Tree is run by a task. A leaf parked at
+a **Wait Action** has no task.
 
 ---
 
@@ -343,13 +494,27 @@ becomes the output of the patch, tagged with the Terminal Action's name so the
 caller knows which was reached. Where the output goes depends on the caller:
 
 - An outer action: the parent record's continuation is invoked, and the outer
-  action emits the output along the output edge of the same name.
+  action emits the output along the output edge of the same name. This is
+  itself a tail call at the outer level, so a continuation is invoked at most
+  once per activation.
 - A calling program (a root frame): the frame is removed and the tagged output
   is returned to the program. A tool implementation that calls a patch returns
   this as its tool result.
 
+If every thread under a root frame is removed without reaching a Terminal
+Action, the frame is removed and the caller receives an _exhausted_ result. A
+tool implementation reports this, or a _failed_ or _cancelled_ result, as an
+error.
+
 To wait for every thread before exiting, place a **Wait Action** upstream of
 the Terminal Action.
+
+---
+
+## Thread
+
+A record and its descendants, among the records sharing a parent. See
+**Activation**.
 
 ---
 
@@ -363,9 +528,9 @@ its parameters.
 
 ## Tool Implementation
 
-An agent invokes one or more tool implementations as the result of "tool use"
-messages. The tool implementation is the specification of what code to run to
-fulfill the tool invocation: MCP specifies a specific implementation for MCP
+The facilitator invokes one or more tool implementations as the result of "tool
+use" messages. The tool implementation is the specification of what code to run
+to fulfill the tool invocation: MCP specifies a specific implementation for MCP
 Server-provided tool implementations.
 
 ---
@@ -394,10 +559,10 @@ Tool use will select a tool from those presented to the agent and call it with:
 - Some id to link the tool use to a response from the tool implementation
 - A series of arguments to each of the tool's specified parameters
 
-The agent is expected to invoke the tool implementation for each of these calls
-and send the results of tool use back to the provider. Some providers may allow
-for partial results: if multiple tools are invoked some invocations may take
-less time.
+The facilitator is expected to invoke the tool implementation for each of these
+calls and send the results of tool use back to the provider. Some providers may
+allow for partial results: if multiple tools are invoked some invocations may
+take less time.
 
 ---
 
@@ -407,12 +572,16 @@ A type of action behavior that joins threads. An arriving thread parks: its
 record remains in the tree as a leaf without executing. The Wait fires once
 every live thread under the same parent is parked at it. Threads removed
 without emitting don't count. The Wait then emits a single activation whose
-data is the list of arrived activations. The resulting record replaces all
-parked records and inherits their shared parent.
+data is a list of `{edge, data}` entries, one per arrived activation, in order
+of arrival. `edge` names the output the activation was emitted on, as
+`node.output`. The list is typed as a union of the incoming edges' schemata,
+tagged by `edge`. The resulting record replaces all parked records and
+inherits their shared parent.
 
 A thread that never arrives (e.g. it loops forever) blocks the Wait
 indefinitely. So does a thread parked at a _different_ Wait under the same
-parent.
+parent. To limit the join to a subset of threads, put them in an internal
+patch.
 
 ---
 
@@ -436,5 +605,3 @@ definition to a tool implementation.
 ## World Spec
 
 The union of all tool definitions defined by tool profiles contained in a world.
-
----
