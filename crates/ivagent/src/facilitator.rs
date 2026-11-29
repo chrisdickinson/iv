@@ -6,8 +6,8 @@ use anyhow::Context;
 use async_trait::async_trait;
 use ivcore::{ActionContext, Behavior, Emission, Intrinsic, Schema, SessionId, Signature};
 use ivllm::{
-    ConversationId, ConversationStatus, Message, Provider, Request, ToolCall, ToolChoice,
-    ToolDefinition,
+    ConversationId, ConversationStatus, FinishReason, Message, Provider, Request, ToolCall,
+    ToolChoice, ToolDefinition,
 };
 use serde_json::{Value, json};
 
@@ -80,10 +80,17 @@ impl Intrinsic for Facilitator {
             .and_then(Value::as_str)
             .context("facilitator input has no `prompt`")?;
         let mut transcript = self.open(&ctx).await?;
+        // Until the conversation settles, a failure or cancellation leaves it
+        // inactive, so its session can pick it back up.
+        let guard = SettleOnDrop {
+            services: &self.services,
+            conversation: Some(transcript.id),
+        };
         transcript.push(Message::user(prompt)).await?;
         self.converse(&ctx, &mut transcript).await?;
 
         if self.exits.is_empty() {
+            guard.disarm();
             transcript.set_status(ConversationStatus::Inactive).await?;
             let text = transcript
                 .messages
@@ -98,6 +105,7 @@ impl Intrinsic for Facilitator {
         }
 
         let (exit, arguments) = self.conclude(&mut transcript).await?;
+        guard.disarm();
         transcript.set_status(ConversationStatus::Concluded).await?;
         Ok(vec![Emission::new(exit, arguments)])
     }
@@ -110,7 +118,7 @@ impl Facilitator {
         if let Some(session) = ctx.session
             && let Some(id) = store.resumable(session, &self.agent).await?
         {
-            let transcript = Transcript {
+            let mut transcript = Transcript {
                 facilitator: self,
                 id,
                 session: Some(session),
@@ -119,6 +127,18 @@ impl Facilitator {
             transcript
                 .set_status(ConversationStatus::InProgress)
                 .await?;
+            // The context reflects the agent as it is now, like the tools
+            // offered with each request, not as it was when the conversation
+            // began. The stored message is left as history.
+            if let Some(Message::System { content }) = transcript.messages.first_mut() {
+                content.clone_from(&self.system);
+            }
+            // A conversation interrupted mid-turn may hold tool calls without
+            // results, which providers reject.
+            for call in unanswered(&transcript.messages) {
+                let result = ToolResult::error("interrupted before completing".to_owned());
+                transcript.push(result.into_message(call)).await?;
+            }
             return Ok(transcript);
         }
 
@@ -143,7 +163,10 @@ impl Facilitator {
         Ok(transcript)
     }
 
-    /// Exchanges messages with the provider until it stops calling tools.
+    /// Exchanges messages with the provider until it stops calling tools. If
+    /// it is still calling tools after `max_turns`, tells it to wrap up: an
+    /// agent with exits proceeds to conclude; one without gets a final turn
+    /// without tools.
     async fn converse(
         &self,
         ctx: &ActionContext,
@@ -159,9 +182,29 @@ impl Facilitator {
                 })
                 .await?;
             let calls = response.message.tool_calls().to_vec();
+            let silent = matches!(
+                &response.message,
+                Message::Assistant { content, .. } if content.trim().is_empty()
+            );
             transcript.push(response.message).await?;
             if calls.is_empty() {
-                return Ok(());
+                // Neither case is quiescence. A reasoning model can spend its
+                // whole output budget deliberating, or put its answer in its
+                // reasoning, which the caller never sees. (An agent with exits
+                // replies through them, so its text doesn't matter.)
+                let nudge = if response.finish == FinishReason::Length {
+                    "Your last response hit the output limit before you replied or called a \
+                     tool, and was lost. Deliberate less: state your decision in a sentence, \
+                     then act."
+                } else if silent && self.exits.is_empty() {
+                    "Your last response had no message text; only your reasoning, which the \
+                     user can't see. Write your reply as the message itself."
+                } else {
+                    return Ok(());
+                };
+                tracing::warn!(agent = %self.agent, nudge, "response was not a reply");
+                transcript.push(Message::user(nudge)).await?;
+                continue;
             }
             let results =
                 futures::future::join_all(calls.iter().map(|call| self.invoke(ctx, call))).await;
@@ -169,11 +212,34 @@ impl Facilitator {
                 transcript.push(result.into_message(call)).await?;
             }
         }
-        anyhow::bail!(
-            "`{}` did not quiesce within {} turns",
-            self.agent,
+        let budget = format!(
+            "You have used your budget of {} turns; you can't call any more tools.",
             self.max_turns
-        )
+        );
+        if !self.exits.is_empty() {
+            // `conclude` follows with its own instruction.
+            return transcript.push(Message::user(budget)).await;
+        }
+        transcript
+            .push(Message::user(format!(
+                "{budget} Reply now with what you have, noting what's unfinished."
+            )))
+            .await?;
+        let response = self
+            .provider
+            .complete(Request {
+                messages: &transcript.messages,
+                tools: &self.spec.tools,
+                tool_choice: ToolChoice::None,
+            })
+            .await?;
+        let calls = response.message.tool_calls().to_vec();
+        transcript.push(response.message).await?;
+        for call in calls {
+            let result = ToolResult::error("the turn budget is exhausted".to_owned());
+            transcript.push(result.into_message(call)).await?;
+        }
+        Ok(())
     }
 
     async fn invoke(&self, ctx: &ActionContext, call: &ToolCall) -> ToolResult {
@@ -181,7 +247,11 @@ impl Facilitator {
             return ToolResult::error(format!("unknown tool `{}`", call.name));
         };
         if let Err(error) = definition.parameters.validate(&call.arguments) {
-            return ToolResult::error(format!("invalid arguments {error}"));
+            // Echo what was sent; models often misremember their own call.
+            return ToolResult::error(format!(
+                "invalid arguments {error}; you sent {}",
+                clip(&call.arguments.to_string())
+            ));
         }
         match self.services.proxy.review(ctx, call).await {
             Verdict::Allow => {}
@@ -234,7 +304,10 @@ impl Facilitator {
                 match tool.parameters.validate(&call.arguments) {
                     Ok(()) => return Ok((call.name.clone(), call.arguments.clone())),
                     Err(error) => {
-                        let problem = format!("invalid arguments {error}");
+                        let problem = format!(
+                            "invalid arguments {error}; you sent {}",
+                            clip(&call.arguments.to_string())
+                        );
                         problems.push(ToolResult::error(problem).into_message(call.clone()));
                     }
                 }
@@ -250,6 +323,60 @@ impl Facilitator {
             "`{}` did not satisfy its exit requirement in {EXIT_ATTEMPTS} attempts",
             self.agent
         )
+    }
+}
+
+/// The most characters of a model's own arguments echoed back to it.
+const ECHO_LIMIT: usize = 300;
+
+/// Returns `text`, cut to `ECHO_LIMIT` characters.
+fn clip(text: &str) -> String {
+    match text.char_indices().nth(ECHO_LIMIT) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_owned(),
+    }
+}
+
+/// Returns the tool calls in `messages` that have no result.
+fn unanswered(messages: &[Message]) -> Vec<ToolCall> {
+    let mut pending: Vec<ToolCall> = Vec::new();
+    for message in messages {
+        match message {
+            Message::Assistant { tool_calls, .. } => pending.extend(tool_calls.iter().cloned()),
+            Message::Tool { call_id, .. } => pending.retain(|call| &call.id != call_id),
+            _ => {}
+        }
+    }
+    pending
+}
+
+/// Marks a conversation inactive when dropped, unless disarmed.
+struct SettleOnDrop<'s> {
+    services: &'s Services,
+    conversation: Option<ConversationId>,
+}
+
+impl SettleOnDrop<'_> {
+    fn disarm(mut self) {
+        self.conversation = None;
+    }
+}
+
+impl Drop for SettleOnDrop<'_> {
+    fn drop(&mut self) {
+        let Some(conversation) = self.conversation else {
+            return;
+        };
+        // Drop can't await, and a cancelled task is dropped mid-await.
+        let store = self.services.store.clone();
+        tokio::spawn(async move {
+            if let Err(error) = store
+                .set_status(conversation, ConversationStatus::Inactive)
+                .await
+            {
+                tracing::warn!(%conversation, error = format!("{error:#}"), "settling conversation");
+            }
+        });
     }
 }
 

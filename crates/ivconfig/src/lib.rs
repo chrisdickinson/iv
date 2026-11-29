@@ -1,35 +1,32 @@
-//! Configuration: loads `iv.toml` and assembles providers, worlds, and agents
+//! Configuration: loads `iv.kdl` and assembles providers, worlds, and agents
 //! into runnable patches.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use indexmap::{IndexMap, IndexSet};
 use ivagent::tools;
+use ivagent::tools::command::CommandConfig;
+use ivagent::tools::fs::FsConfig;
 use ivagent::{Agent, AgentError, START, Services, Template, TemplateError, ToolProfile, World};
 use ivcore::{Patch, Schema};
 use ivllm::{OpenAiCompatible, OpenAiConfig, Provider, ToolDefinition};
-use serde::Deserialize;
+use kdl::KdlNode;
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug)]
 pub struct Config {
     pub database_url: Option<String>,
     /// The agent the TUI opens with. Defaults to the first agent.
     pub default_agent: Option<String>,
-    #[serde(default)]
     pub providers: IndexMap<String, ProviderConfig>,
-    #[serde(default)]
     pub profiles: IndexMap<String, ProfileConfig>,
-    #[serde(default)]
     pub agents: IndexMap<String, AgentConfig>,
     /// The directory relative paths are resolved against.
-    #[serde(skip)]
     pub root: PathBuf,
 }
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Clone, Debug)]
 pub enum ProviderConfig {
     /// An OpenAI-compatible chat completions API, e.g. LM Studio.
     Openai {
@@ -41,16 +38,31 @@ pub enum ProviderConfig {
         max_tokens: Option<u32>,
         temperature: Option<f32>,
         reasoning_effort: Option<String>,
+        /// Sends the model's reasoning back for the rest of its turn; see
+        /// `OpenAiConfig::send_reasoning`.
+        send_reasoning: bool,
     },
 }
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Clone, Debug)]
 pub enum ProfileConfig {
     /// `now`.
     Time,
-    /// `list_dir` and `read_file`, confined to `root`.
-    Fs { root: PathBuf },
+    /// `list_dir`, `read_file`, and `search`, confined to `root`; with
+    /// `write`, also `write_file` and `edit_file`.
+    Fs {
+        root: PathBuf,
+        write: bool,
+        /// Prepended to each tool's name, e.g. `deps_` for `deps_read_file`.
+        prefix: String,
+    },
+    /// `run`, for commands starting with one of the `allow` prefixes, e.g.
+    /// `"cargo check"`. Commands run in `root` without a shell.
+    Command {
+        root: PathBuf,
+        allow: Vec<String>,
+        timeout_secs: u64,
+    },
     /// One tool, named after the profile, that calls an agent: a subagent.
     Agent {
         agent: String,
@@ -58,32 +70,24 @@ pub enum ProfileConfig {
     },
 }
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug)]
 pub struct AgentConfig {
     pub provider: String,
-    #[serde(default)]
     pub system: String,
     /// The prompt template; the agent's input schema is inferred from it.
-    #[serde(default = "default_prompt")]
     pub prompt: String,
     /// The tool profiles that form the agent's world.
-    #[serde(default)]
     pub world: Vec<String>,
     /// The exit requirement: tools the agent must conclude by calling.
-    #[serde(default)]
     pub exits: Vec<ExitConfig>,
-    #[serde(default = "default_max_turns")]
     pub max_turns: usize,
     /// Describes the agent to callers that use it as a tool.
     pub description: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug)]
 pub struct ExitConfig {
     pub name: String,
-    #[serde(default)]
     pub description: String,
     pub parameters: Schema,
 }
@@ -96,6 +100,10 @@ fn default_max_turns() -> usize {
     16
 }
 
+fn default_timeout_secs() -> u64 {
+    300
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("reading `{path}`: {source}")]
@@ -103,11 +111,8 @@ pub enum ConfigError {
         path: PathBuf,
         source: std::io::Error,
     },
-    #[error("parsing `{path}`: {source}")]
-    Parse {
-        path: PathBuf,
-        source: toml::de::Error,
-    },
+    #[error("parsing `{path}`: {message}")]
+    Parse { path: PathBuf, message: String },
     #[error("no agents are configured")]
     NoAgents,
     #[error("unknown agent `{0}`")]
@@ -135,16 +140,349 @@ impl Config {
             path: path.to_owned(),
             source,
         })?;
-        let mut config: Config = toml::from_str(&text).map_err(|source| ConfigError::Parse {
-            path: path.to_owned(),
-            source,
-        })?;
+        let doc: kdl::KdlDocument =
+            text.parse::<kdl::KdlDocument>()
+                .map_err(|error| ConfigError::Parse {
+                    path: path.to_owned(),
+                    message: format_kdl_error(&text, &error),
+                })?;
+        let mut config = parse(&doc, path)?;
         config.root = path
             .parent()
             .map(Path::to_owned)
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| PathBuf::from("."));
         Ok(config)
+    }
+}
+
+fn format_kdl_error(input: &str, error: &kdl::KdlError) -> String {
+    let mut lines = Vec::new();
+    for diagnostic in error.diagnostics.iter().take(5) {
+        let offset = diagnostic.span.offset() as usize;
+        let line = input[..offset.min(input.len())].matches('\n').count() + 1;
+        let mut message = format!(
+            "line {line}: {}",
+            diagnostic.message.as_deref().unwrap_or("invalid KDL")
+        );
+        if let Some(label) = &diagnostic.label {
+            message.push_str(&format!(" ({label})"));
+        }
+        if let Some(help) = &diagnostic.help {
+            message.push_str(&format!(": {help}"));
+        }
+        lines.push(message);
+    }
+    if lines.is_empty() {
+        "invalid KDL document".to_owned()
+    } else {
+        let mut message = lines.join("; ");
+        if error.diagnostics.len() > 5 {
+            message.push_str(&format!(" (and {} more diagnostics)", error.diagnostics.len() - 5));
+        }
+        message
+    }
+}
+
+fn parse(doc: &kdl::KdlDocument, path: &Path) -> Result<Config, ConfigError> {
+    let mut database_url = None;
+    let mut default_agent = None;
+    let mut providers = IndexMap::new();
+    let mut profiles = IndexMap::new();
+    let mut agents = IndexMap::new();
+    for node in doc.nodes() {
+        match node.name().value() {
+            "database_url" => database_url = Some(arg_string(node, 0, path)?),
+            "default_agent" => default_agent = Some(arg_string(node, 0, path)?),
+            "provider" => {
+                let name = arg_string(node, 0, path)?;
+                providers.insert(name.clone(), parse_provider(node, &name, path)?);
+            }
+            "profile" => {
+                let name = arg_string(node, 0, path)?;
+                profiles.insert(name.clone(), parse_profile(node, &name, path)?);
+            }
+            "agent" => {
+                let name = arg_string(node, 0, path)?;
+                agents.insert(name.clone(), parse_agent(node, &name, path)?);
+            }
+            other => {
+                return Err(ConfigError::Parse {
+                    path: path.to_owned(),
+                    message: format!("unknown top-level node `{other}`"),
+                });
+            }
+        }
+    }
+    Ok(Config {
+        database_url,
+        default_agent,
+        providers,
+        profiles,
+        agents,
+        root: PathBuf::new(),
+    })
+}
+
+fn arg_string(node: &KdlNode, index: usize, path: &Path) -> Result<String, ConfigError> {
+    let value = node.entries().get(index).map(|entry| entry.value());
+    match value.and_then(|value| value.as_string()) {
+        Some(text) => Ok(text.to_owned()),
+        None => Err(ConfigError::Parse {
+            path: path.to_owned(),
+            message: format!(
+                "node `{}` is missing a string argument at position {index}",
+                node.name().value()
+            ),
+        }),
+    }
+}
+
+fn child<'a>(node: &'a KdlNode, key: &str) -> Option<&'a KdlNode> {
+    let mut found = None;
+    for candidate in node.iter_children() {
+        if candidate.name().value() == key {
+            found = Some(candidate);
+        }
+    }
+    found
+}
+
+fn children_named<'a>(node: &'a KdlNode, key: &str) -> Vec<&'a KdlNode> {
+    node.iter_children()
+        .filter(|candidate| candidate.name().value() == key)
+        .collect()
+}
+
+fn child_arg0<'a>(
+    child: &'a KdlNode,
+    path: &Path,
+    what: &str,
+) -> Result<&'a kdl::KdlValue, ConfigError> {
+    match child.entries().first().map(|entry| entry.value()) {
+        Some(value) => Ok(value),
+        None => Err(ConfigError::Parse {
+            path: path.to_owned(),
+            message: format!("node `{what}` is missing its argument"),
+        }),
+    }
+}
+
+fn prop<'a>(
+    node: &'a KdlNode,
+    key: &str,
+    path: &Path,
+) -> Result<Option<&'a kdl::KdlValue>, ConfigError> {
+    match child(node, key) {
+        None => Ok(None),
+        Some(candidate) => child_arg0(candidate, path, key).map(Some),
+    }
+}
+
+fn prop_string(node: &KdlNode, key: &str, path: &Path) -> Result<Option<String>, ConfigError> {
+    let Some(value) = prop(node, key, path)? else { return Ok(None) };
+    value.as_string().map(|text| Some(text.to_owned())).ok_or_else(|| ConfigError::Parse {
+        path: path.to_owned(),
+        message: format!("node `{key}` must be a string argument"),
+    })
+}
+
+fn required_string(node: &KdlNode, key: &str, path: &Path) -> Result<String, ConfigError> {
+    prop_string(node, key, path)?.ok_or_else(|| ConfigError::Parse {
+        path: path.to_owned(),
+        message: format!("missing required node `{key}`"),
+    })
+}
+
+fn prop_bool(node: &KdlNode, key: &str, path: &Path) -> Result<Option<bool>, ConfigError> {
+    let Some(value) = prop(node, key, path)? else { return Ok(None) };
+    value.as_bool().map(Some).ok_or_else(|| ConfigError::Parse {
+        path: path.to_owned(),
+        message: format!("node `{key}` must be a boolean argument"),
+    })
+}
+
+fn prop_u32(node: &KdlNode, key: &str, path: &Path) -> Result<Option<u32>, ConfigError> {
+    let Some(value) = prop(node, key, path)? else { return Ok(None) };
+    value.as_integer().and_then(|i| u32::try_from(i).ok()).map(Some).ok_or_else(|| ConfigError::Parse {
+        path: path.to_owned(),
+        message: format!("node `{key}` must be a non-negative integer argument"),
+    })
+}
+
+fn prop_u64(node: &KdlNode, key: &str, path: &Path) -> Result<Option<u64>, ConfigError> {
+    let Some(value) = prop(node, key, path)? else { return Ok(None) };
+    value.as_integer().and_then(|i| u64::try_from(i).ok()).map(Some).ok_or_else(|| ConfigError::Parse {
+        path: path.to_owned(),
+        message: format!("node `{key}` must be a non-negative integer argument"),
+    })
+}
+
+fn prop_usize(node: &KdlNode, key: &str, path: &Path) -> Result<Option<usize>, ConfigError> {
+    let Some(value) = prop(node, key, path)? else { return Ok(None) };
+    value.as_integer().and_then(|i| usize::try_from(i).ok()).map(Some).ok_or_else(|| ConfigError::Parse {
+        path: path.to_owned(),
+        message: format!("node `{key}` must be a non-negative integer argument"),
+    })
+}
+
+fn prop_f32(node: &KdlNode, key: &str, path: &Path) -> Result<Option<f32>, ConfigError> {
+    let Some(value) = prop(node, key, path)? else { return Ok(None) };
+    value.as_float().map(|f| Some(f as f32)).ok_or_else(|| ConfigError::Parse {
+        path: path.to_owned(),
+        message: format!("node `{key}` must be a number argument"),
+    })
+}
+
+fn prop_strings(node: &KdlNode, key: &str, path: &Path) -> Result<Vec<String>, ConfigError> {
+    children_named(node, key)
+        .iter()
+        .map(|candidate| child_arg0(candidate, path, key).and_then(|value| value.as_string().map(str::to_owned).ok_or_else(|| ConfigError::Parse {
+            path: path.to_owned(),
+            message: format!("node `{key}` must be a string argument"),
+        })))
+        .collect()
+}
+
+fn parse_provider(node: &KdlNode, name: &str, path: &Path) -> Result<ProviderConfig, ConfigError> {
+    for child in node.iter_children() {
+        match child.name().value() {
+            "kind" | "base_url" | "model" | "api_key_env" | "max_tokens" | "temperature" | "reasoning_effort" | "send_reasoning" => {}
+            other => {
+                return Err(ConfigError::Parse {
+                    path: path.to_owned(),
+                    message: format!("provider `{name}` has unknown child node `{other}`"),
+                });
+            }
+        }
+    }
+    let kind = required_string(node, "kind", path)?;
+    match kind.as_str() {
+        "openai" => Ok(ProviderConfig::Openai {
+            base_url: required_string(node, "base_url", path)?,
+            model: required_string(node, "model", path)?,
+            api_key_env: prop_string(node, "api_key_env", path)?,
+            max_tokens: prop_u32(node, "max_tokens", path)?,
+            temperature: prop_f32(node, "temperature", path)?,
+            reasoning_effort: prop_string(node, "reasoning_effort", path)?,
+            send_reasoning: prop_bool(node, "send_reasoning", path)?.unwrap_or(false),
+        }),
+        other => Err(ConfigError::Parse {
+            path: path.to_owned(),
+            message: format!("provider `{name}` has unknown kind `{other}`"),
+        }),
+    }
+}
+
+fn parse_profile(node: &KdlNode, name: &str, path: &Path) -> Result<ProfileConfig, ConfigError> {
+    for child in node.iter_children() {
+        match child.name().value() {
+            "kind" | "root" | "write" | "prefix" | "allow" | "timeout_secs" | "agent" | "description" => {}
+            other => {
+                return Err(ConfigError::Parse {
+                    path: path.to_owned(),
+                    message: format!("profile `{name}` has unknown child node `{other}`"),
+                });
+            }
+        }
+    }
+    let kind = required_string(node, "kind", path)?;
+    match kind.as_str() {
+        "time" => Ok(ProfileConfig::Time),
+        "fs" => Ok(ProfileConfig::Fs {
+            root: PathBuf::from(required_string(node, "root", path)?),
+            write: prop_bool(node, "write", path)?.unwrap_or(false),
+            prefix: prop_string(node, "prefix", path)?.unwrap_or_default(),
+        }),
+        "command" => {
+            let allow = prop_strings(node, "allow", path)?;
+            Ok(ProfileConfig::Command {
+                root: PathBuf::from(required_string(node, "root", path)?),
+                allow,
+                timeout_secs: prop_u64(node, "timeout_secs", path)?
+                    .unwrap_or_else(default_timeout_secs),
+            })
+        }
+        "agent" => Ok(ProfileConfig::Agent {
+            agent: required_string(node, "agent", path)?,
+            description: prop_string(node, "description", path)?,
+        }),
+        other => Err(ConfigError::Parse {
+            path: path.to_owned(),
+            message: format!("profile `{name}` has unknown kind `{other}`"),
+        }),
+    }
+}
+
+fn parse_agent(node: &KdlNode, name: &str, path: &Path) -> Result<AgentConfig, ConfigError> {
+    let mut exits = Vec::new();
+    for child in node.iter_children() {
+        match child.name().value() {
+            "exit" => exits.push(parse_exit(child, name, path)?),
+            "provider" | "system" | "prompt" | "world" | "max_turns" | "description" => {}
+            other => {
+                return Err(ConfigError::Parse {
+                    path: path.to_owned(),
+                    message: format!("agent `{name}` has unknown child node `{other}`"),
+                });
+            }
+        }
+    }
+    let world = prop_strings(node, "world", path)?;
+    Ok(AgentConfig {
+        provider: required_string(node, "provider", path)?,
+        system: prop_string(node, "system", path)?.unwrap_or_default(),
+        prompt: prop_string(node, "prompt", path)?.unwrap_or_else(default_prompt),
+        world,
+        exits,
+        max_turns: prop_usize(node, "max_turns", path)?.unwrap_or_else(default_max_turns),
+        description: prop_string(node, "description", path)?,
+    })
+}
+
+fn parse_exit(node: &KdlNode, agent: &str, path: &Path) -> Result<ExitConfig, ConfigError> {
+    let name = arg_string(node, 0, path)?;
+    for child in node.iter_children() {
+        match child.name().value() {
+            "description" | "parameters" => {}
+            other => {
+                return Err(ConfigError::Parse {
+                    path: path.to_owned(),
+                    message: format!("agent `{agent}` exit `{name}` has unknown child node `{other}`"),
+                });
+            }
+        }
+    }
+    let description = prop_string(node, "description", path)?.unwrap_or_default();
+    let parameters_text = required_string(node, "parameters", path)?;
+    let value: serde_json::Value =
+        serde_json::from_str(&parameters_text).map_err(|error| ConfigError::Parse {
+            path: path.to_owned(),
+            message: format!(
+                "agent `{agent}` exit `{name}`: parameters is not valid JSON Schema: {error}"
+            ),
+        })?;
+    let parameters = Schema::try_from(value).map_err(|error| ConfigError::Parse {
+        path: path.to_owned(),
+        message: format!("agent `{agent}` exit `{name}`: invalid JSON Schema: {error}"),
+    })?;
+    Ok(ExitConfig {
+        name,
+        description,
+        parameters,
+    })
+}
+
+impl Config {
+    /// Resolves a configured path: `~/` is the home directory, and other
+    /// relative paths are relative to the configuration file.
+    pub fn resolve(&self, path: &Path) -> PathBuf {
+        if let Ok(rest) = path.strip_prefix("~")
+            && let Some(home) = std::env::var_os("HOME")
+        {
+            return PathBuf::from(home).join(rest);
+        }
+        self.root.join(path)
     }
 }
 
@@ -202,6 +540,7 @@ fn build_provider(name: &str, config: &ProviderConfig) -> Result<Arc<dyn Provide
             max_tokens,
             temperature,
             reasoning_effort,
+            send_reasoning,
         } => {
             let api_key = match api_key_env {
                 None => None,
@@ -219,6 +558,7 @@ fn build_provider(name: &str, config: &ProviderConfig) -> Result<Arc<dyn Provide
                     max_tokens: *max_tokens,
                     temperature: *temperature,
                     reasoning_effort: reasoning_effort.clone(),
+                    send_reasoning: *send_reasoning,
                 },
             )))
         }
@@ -302,7 +642,33 @@ impl Assembler<'_> {
         };
         match self.config.profiles.get(name).ok_or_else(unknown)? {
             ProfileConfig::Time => Ok(tools::time::profile(name)),
-            ProfileConfig::Fs { root } => Ok(tools::fs::profile(name, self.config.root.join(root))),
+            ProfileConfig::Fs {
+                root,
+                write,
+                prefix,
+            } => Ok(tools::fs::profile(
+                name,
+                FsConfig {
+                    root: self.config.resolve(root),
+                    write: *write,
+                    prefix: prefix.clone(),
+                },
+            )),
+            ProfileConfig::Command {
+                root,
+                allow,
+                timeout_secs,
+            } => Ok(tools::command::profile(
+                name,
+                CommandConfig {
+                    root: self.config.resolve(root),
+                    allow: allow
+                        .iter()
+                        .map(|prefix| prefix.split_whitespace().map(str::to_owned).collect())
+                        .collect(),
+                    timeout: Duration::from_secs(*timeout_secs),
+                },
+            )),
             ProfileConfig::Agent {
                 agent: callee,
                 description,

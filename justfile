@@ -39,6 +39,26 @@ memory *args:
 test *args:
 	just cargo test --workspace "$@"
 
+# Builds ivcli from a snapshot of the working tree, for driving agents that
+# edit this workspace: their half-finished changes (e.g. a new migration)
+# can't reach the harness running them. Rebuild when the harness changes.
+driver: setup
+	#!/bin/bash
+	set -euo pipefail
+	rm -rf target/driver/src
+	mkdir -p target/driver/src
+	git ls-files --cached --others --exclude-standard \
+		| while IFS= read -r file; do [ -e "$file" ] && printf '%s\n' "$file"; done \
+		| tar -cf - -T - | tar -xf - -C target/driver/src
+	# The driver's config sits beside the snapshot; point its roots back here.
+	sed -E 's|^( *root) "\."|\1 "../.."|' iv.kdl > target/driver/iv.kdl
+	cd target/driver/src && CARGO_TARGET_DIR=../target cargo build --quiet -p ivcli
+
+# Runs the `driver` build against this workspace, e.g.
+# `just drive call --new-session assistant '{"message": "..."}'`.
+@drive *args:
+	./target/driver/target/debug/ivcli -c target/driver/iv.kdl "$@"
+
 # Opens psql against the local database.
 psql: setup
 	docker compose exec postgres psql -U iv iv

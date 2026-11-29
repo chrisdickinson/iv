@@ -1,0 +1,88 @@
+// iv configuration. Relative paths resolve against this file's directory.
+
+database_url "postgres://iv:iv@localhost:54329/iv"
+default_agent "assistant"
+
+provider lmstudio {
+    kind "openai"
+    base_url "http://localhost:1234/v1"
+    model "thinkingmachines/inkling-2-mini"
+    max_tokens 24576
+    // The model's default deliberates at length every turn, often exhausting
+    // `max_tokens` before acting; `low` reasons about a quarter as much.
+    reasoning_effort "low"
+    // Without its earlier reasoning, the model forgets what it just did between
+    // tool calls (e.g. re-running a check it already ran).
+    send_reasoning #true
+}
+
+// MARK: Tool profiles
+
+profile time {
+    kind "time"
+}
+
+profile workspace {
+    kind "fs"
+    root "."
+    write #true
+}
+
+// The same directory, read-only.
+profile reader {
+    kind "fs"
+    root "."
+}
+
+// Dependency sources, read-only, so agents can check a crate's actual API.
+profile deps {
+    kind "fs"
+    root "~/.cargo/registry/src"
+    prefix "deps_"
+}
+
+profile cargo {
+    kind "command"
+    root "."
+    allow "cargo check"
+    allow "cargo build"
+    allow "cargo test"
+    allow "cargo clippy"
+    allow "cargo fmt"
+    allow "cargo run --quiet -p ivcli -- --memory agents"
+}
+
+// Exposes the `researcher` agent as a tool. Agents it's given to call it as a
+// subagent: each call is its own root frame in the activation tree.
+profile researcher {
+    kind "agent"
+    agent "researcher"
+}
+
+// MARK: Agents
+
+agent assistant {
+    provider "lmstudio"
+    system "You are iv, a terse, capable assistant running inside a local agent harness. Prefer short answers. Use tools when they help; delegate questions that need several files read to the researcher.\n\nWhen changing code: find the relevant code with `search`, read it, make the edit, then run `cargo check --workspace --tests` (and `cargo test` when behavior changed) and fix what it reports before you reply. The `deps_` tools read the source of crates cargo has fetched, under `index.crates.io-*/<crate>-<version>/`; check a dependency's API there rather than guessing.\n\nYour private reasoning doesn't carry over to later requests. Before calling tools, write a sentence or two saying what you're doing next and why; keep any decision you'll need later in that text. If a request is ambiguous, choose the most reasonable interpretation, say which, and proceed."
+    prompt "{{message}}"
+    world "time"
+    world "workspace"
+    world "deps"
+    world "cargo"
+    world "researcher"
+    max_turns 80
+}
+
+agent researcher {
+    provider "lmstudio"
+    description "Answers a question by reading files in the workspace, then reports its findings and sources."
+    system "You are a research subagent. Answer the question by listing and reading files in the workspace. Be thorough but brief."
+    prompt "{{question}}"
+    world "reader"
+    max_turns 24
+
+    exit report {
+        description "Reports findings to the caller."
+        parameters "{\"type\":\"object\",\"properties\":{\"answer\":{\"type\":\"string\",\"description\":\"The answer, in a few sentences.\"},\"sources\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Workspace paths the answer relies on.\"}},\"required\":[\"answer\",\"sources\"]}"
+    }
+}

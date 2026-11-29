@@ -353,18 +353,25 @@ impl Actor {
 
     /// Removes `id` and its descendants, aborting any of their tasks.
     fn remove(&mut self, id: RecordId, reason: Removal) {
+        self.remove_with(id, reason, None);
+    }
+
+    /// Removes `id` like [`Self::remove`], journaling `error` with the
+    /// removal of `id` itself.
+    fn remove_with(&mut self, id: RecordId, reason: Removal, error: Option<&str>) {
         for record in self.tree.remove_subtree(id) {
             if let Some(task) = self.tasks.remove(&record.id) {
                 task.abort();
             }
-            let reason = if record.id == id {
-                reason
+            let (reason, error) = if record.id == id {
+                (reason, error.map(str::to_owned))
             } else {
-                Removal::Cancelled
+                (Removal::Cancelled, None)
             };
             self.journal(|| TreeChange::Remove {
                 id: record.id,
                 reason,
+                error,
             });
             self.dirty = true;
         }
@@ -485,15 +492,10 @@ impl Actor {
             Err(error) => {
                 let action = record.frame.label();
                 let root = self.tree.root_of(id);
-                tracing::debug!(%action, error = format!("{error:#}"), "action failed");
-                self.finish(
-                    root,
-                    Removal::Failed,
-                    CallOutcome::Failed {
-                        action,
-                        error: format!("{error:#}"),
-                    },
-                );
+                let error = format!("{error:#}");
+                tracing::warn!(%action, %error, "action failed");
+                self.remove_with(id, Removal::Failed, Some(&error));
+                self.finish(root, Removal::Failed, CallOutcome::Failed { action, error });
             }
         }
     }
@@ -637,7 +639,11 @@ impl Actor {
 
     /// Removes the Root Frame `root` and returns `outcome` to its caller.
     fn finish(&mut self, root: RecordId, reason: Removal, outcome: CallOutcome) {
-        self.remove(root, reason);
+        let error = match &outcome {
+            CallOutcome::Failed { action, error } => Some(format!("`{action}`: {error}")),
+            _ => None,
+        };
+        self.remove_with(root, reason, error.as_deref());
         if let Some(caller) = self.callers.remove(&root) {
             // The caller may have stopped waiting; the call is complete
             // either way.

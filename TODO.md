@@ -63,7 +63,7 @@ the answer follows the arrow.
 - [x] Tracing → **Activation Log**
   - [x] Records reference ids of replaced (gone) records; tracing needs an event log, not just the tree
 - [x] Wait: specify ordering of the emitted list → arrival order
-- [ ] Credential management (v1: provider keys come from an environment variable named in `iv.toml`)
+- [ ] Credential management (v1: provider keys come from an environment variable named in `iv.kdl`)
   - [ ] Where do Provider credentials live, and who can read them?
   - [ ] How do tool implementations / MCP Servers / Substrates receive credentials?
   - [ ] Scoping: per harness, patch, agent, world binding, or root frame?

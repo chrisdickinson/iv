@@ -12,9 +12,9 @@ indexmap.workspace = true
 ivagent.workspace = true
 ivcore.workspace = true
 ivllm.workspace = true
-serde.workspace = true
+serde_json.workspace = true
+kdl.workspace = true
 thiserror.workspace = true
-toml.workspace = true
 
 [lints]
 workspace = true

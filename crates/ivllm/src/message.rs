@@ -123,8 +123,11 @@ impl fmt::Display for ConversationId {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, sqlx::Type,
+)]
 #[serde(rename_all = "snake_case")]
+#[sqlx(type_name = "conversation_status", rename_all = "snake_case")]
 pub enum ConversationStatus {
     InProgress,
     /// Quiesced: no further messages until another prompt is sent.
