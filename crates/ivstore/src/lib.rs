@@ -51,6 +51,25 @@ impl PgStore {
     }
 }
 
+impl PgStore {
+    /// Marks conversations a previous process left in progress as inactive,
+    /// so their sessions can resume them, and returns how many there were.
+    /// Like [`Self::abandon_stale_records`], this assumes one process owns
+    /// the database.
+    pub async fn settle_stale_conversations(&self) -> anyhow::Result<u64> {
+        let settled = sqlx::query(
+            "update conversations set status = $1, updated_at = now() \
+             where status = $2",
+        )
+        .bind(ConversationStatus::Inactive)
+        .bind(ConversationStatus::InProgress)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(settled)
+    }
+}
+
 // MARK: Conversations
 
 #[async_trait]
@@ -119,7 +138,7 @@ impl ConversationStore for PgStore {
         .bind(new.record.as_uuid())
         .bind(new.provider)
         .bind(new.model)
-        .bind(ConversationStatus::InProgress.as_str())
+        .bind(ConversationStatus::InProgress)
         .execute(&self.pool)
         .await?;
         Ok(id)
@@ -132,11 +151,12 @@ impl ConversationStore for PgStore {
     ) -> anyhow::Result<Option<ConversationId>> {
         let row: Option<(Uuid,)> = sqlx::query_as(
             "select id from conversations \
-             where session_id = $1 and agent = $2 and status = 'inactive' \
+             where session_id = $1 and agent = $2 and status = $3 \
              order by created_at desc limit 1",
         )
         .bind(session.as_uuid())
         .bind(agent)
+        .bind(ConversationStatus::Inactive)
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.map(|(id,)| id.into()))
@@ -179,7 +199,7 @@ impl ConversationStore for PgStore {
     ) -> anyhow::Result<()> {
         sqlx::query("update conversations set status = $2, updated_at = now() where id = $1")
             .bind(conversation.as_uuid())
-            .bind(status.as_str())
+            .bind(status)
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -217,7 +237,7 @@ impl TreeStore for PgStore {
                             .collect::<Vec<_>>(),
                     )
                     .bind(record.via.as_deref())
-                    .bind(record.state.as_str())
+                    .bind(record.state)
                     .execute(&mut *tx)
                     .await?;
                     let detail = json!({
@@ -233,17 +253,18 @@ impl TreeStore for PgStore {
                 TreeChange::State { id, state } => {
                     sqlx::query("update activation_records set state = $2 where id = $1")
                         .bind(id.as_uuid())
-                        .bind(state.as_str())
+                        .bind(state)
                         .execute(&mut *tx)
                         .await?;
                     (*id, state.as_str(), None)
                 }
-                TreeChange::Remove { id, reason } => {
+                TreeChange::Remove { id, reason, error } => {
                     sqlx::query("delete from activation_records where id = $1")
                         .bind(id.as_uuid())
                         .execute(&mut *tx)
                         .await?;
-                    (*id, reason.as_str(), None)
+                    let detail = error.as_ref().map(|error| json!({"error": error}));
+                    (*id, reason.as_str(), detail)
                 }
             };
             sqlx::query(

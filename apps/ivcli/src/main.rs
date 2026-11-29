@@ -7,7 +7,7 @@ use anyhow::Context;
 use clap::{Parser, Subcommand};
 use ivagent::{AgentEvent, AllowAll, ConversationStore, MemoryStore, START, Services};
 use ivconfig::Config;
-use ivcore::{CallOptions, TreeStore};
+use ivcore::{CallOptions, SessionId, TreeStore};
 use ivllm::Message;
 use ivstore::PgStore;
 use tokio::sync::broadcast;
@@ -15,7 +15,7 @@ use tokio::sync::broadcast;
 #[derive(Parser)]
 #[command(version, about = "An agent harness.")]
 struct Cli {
-    #[arg(long, short, env = "IV_CONFIG", default_value = "iv.toml")]
+    #[arg(long, short, env = "IV_CONFIG", default_value = "iv.kdl")]
     config: PathBuf,
     /// Overrides the configuration's `database_url`.
     #[arg(long, env = "DATABASE_URL")]
@@ -44,6 +44,14 @@ enum Command {
         agent: String,
         /// The hook input, as JSON.
         input: String,
+        /// Continues a session, resuming its inactive conversation with
+        /// `agent`.
+        #[arg(long, conflicts_with = "new_session")]
+        session: Option<SessionId>,
+        /// Starts a session, so later calls can continue it with
+        /// `--session`. Sessions appear in the TUI.
+        #[arg(long)]
+        new_session: bool,
     },
     /// Lists agents with their input and output interfaces.
     Agents,
@@ -52,8 +60,12 @@ enum Command {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    let log = std::fs::File::create(&cli.log)
-        .with_context(|| format!("creating log file `{}`", cli.log.display()))?;
+    // Appends, so a failed run's log survives the next start.
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&cli.log)
+        .with_context(|| format!("opening log file `{}`", cli.log.display()))?;
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_env("IV_LOG_LEVEL")
@@ -78,6 +90,10 @@ async fn main() -> anyhow::Result<()> {
         let abandoned = store.abandon_stale_records().await?;
         if abandoned > 0 {
             tracing::info!(abandoned, "removed activation records from a previous run");
+        }
+        let settled = store.settle_stale_conversations().await?;
+        if settled > 0 {
+            tracing::info!(settled, "settled conversations from a previous run");
         }
         let store = Arc::new(store);
         (store.clone(), Some(store))
@@ -110,17 +126,35 @@ async fn main() -> anyhow::Result<()> {
             harness.flush().await;
             result
         }
-        Command::Call { agent, input } => {
+        Command::Call {
+            agent,
+            input,
+            session,
+            new_session,
+        } => {
             let patch = runtime
                 .agents
                 .get(&agent)
                 .with_context(|| format!("unknown agent `{agent}`"))?;
-            let input = serde_json::from_str(&input).context("parsing input as JSON")?;
+            let input: serde_json::Value =
+                serde_json::from_str(&input).context("parsing input as JSON")?;
+            let session = match session {
+                Some(session) => Some(session),
+                None if new_session => {
+                    let title = title(&input);
+                    Some(store.create_session(&agent, &title).await?)
+                }
+                None => None,
+            };
+            if let Some(session) = session {
+                eprintln!("session {session}");
+            }
             tokio::spawn(echo(events.subscribe()));
-            let outcome = harness
-                .call(patch, START, input, CallOptions::default())?
-                .outcome()
-                .await;
+            let options = CallOptions {
+                session,
+                caller: None,
+            };
+            let outcome = harness.call(patch, START, input, options)?.outcome().await;
             harness.flush().await;
             println!("{}", serde_json::to_string_pretty(&outcome)?);
             Ok(())
@@ -139,6 +173,19 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 }
+
+/// Returns a session title for `input`: the start of its first string.
+fn title(input: &serde_json::Value) -> String {
+    let text = match input {
+        serde_json::Value::String(text) => Some(text.as_str()),
+        serde_json::Value::Object(map) => map.values().find_map(serde_json::Value::as_str),
+        _ => None,
+    };
+    text.unwrap_or("untitled").chars().take(48).collect()
+}
+
+/// The most characters of a tool result `echo` prints.
+const ECHO_LIMIT: usize = 400;
 
 /// Echoes agent messages to stderr.
 async fn echo(mut events: broadcast::Receiver<AgentEvent>) {
@@ -171,7 +218,13 @@ async fn echo(mut events: broadcast::Receiver<AgentEvent>) {
                 ..
             } => {
                 let marker = if error { "✗" } else { "←" };
-                eprintln!("[{agent}] {marker} {name}: {content}");
+                let clipped: String = content.chars().take(ECHO_LIMIT).collect();
+                let more = content.chars().count().saturating_sub(ECHO_LIMIT);
+                if more > 0 {
+                    eprintln!("[{agent}] {marker} {name}: {clipped}… [{more} more chars]");
+                } else {
+                    eprintln!("[{agent}] {marker} {name}: {content}");
+                }
             }
         }
     }

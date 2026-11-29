@@ -18,14 +18,32 @@ pub struct Seen {
 /// records each request.
 #[derive(Debug, Default)]
 pub struct ScriptedProvider {
-    replies: Mutex<VecDeque<Message>>,
+    replies: Mutex<VecDeque<Response>>,
     seen: Mutex<Vec<Seen>>,
 }
 
 impl ScriptedProvider {
+    /// Returns a provider that answers with `replies`, finishing each with
+    /// `ToolCalls` if it calls tools and `Stop` otherwise.
     pub fn new(replies: impl IntoIterator<Item = Message>) -> Self {
+        Self::responses(replies.into_iter().map(|message| {
+            let finish = if message.tool_calls().is_empty() {
+                FinishReason::Stop
+            } else {
+                FinishReason::ToolCalls
+            };
+            Response {
+                message,
+                finish,
+                usage: Usage::default(),
+            }
+        }))
+    }
+
+    /// Returns a provider that answers with `responses` as given.
+    pub fn responses(responses: impl IntoIterator<Item = Response>) -> Self {
         Self {
-            replies: Mutex::new(replies.into_iter().collect()),
+            replies: Mutex::new(responses.into_iter().collect()),
             seen: Mutex::default(),
         }
     }
@@ -55,21 +73,10 @@ impl Provider for ScriptedProvider {
                 tools: request.tools.iter().map(|tool| tool.name.clone()).collect(),
                 tool_choice: request.tool_choice,
             });
-        let message = self
-            .replies
+        self.replies
             .lock()
             .expect("lock is never poisoned")
             .pop_front()
-            .ok_or_else(|| ProviderError::Decode("the script is exhausted".to_owned()))?;
-        let finish = if message.tool_calls().is_empty() {
-            FinishReason::Stop
-        } else {
-            FinishReason::ToolCalls
-        };
-        Ok(Response {
-            message,
-            finish,
-            usage: Usage::default(),
-        })
+            .ok_or_else(|| ProviderError::Decode("the script is exhausted".to_owned()))
     }
 }

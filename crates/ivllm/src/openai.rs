@@ -18,6 +18,11 @@ pub struct OpenAiConfig {
     pub max_tokens: Option<u32>,
     pub temperature: Option<f32>,
     pub reasoning_effort: Option<String>,
+    /// Whether to send the model's reasoning back with the rest of its turn,
+    /// as models trained for interleaved thinking expect. Without it, such a
+    /// model re-plans from scratch after every tool call. Some servers reject
+    /// the field.
+    pub send_reasoning: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -39,10 +44,22 @@ impl OpenAiCompatible {
     fn body(&self, request: Request<'_>) -> Value {
         let mut body = Map::new();
         body.insert("model".to_owned(), json!(self.config.model));
-        body.insert(
-            "messages".to_owned(),
-            request.messages.iter().map(wire_message).collect(),
-        );
+        // Reasoning is sent back only within the current turn: the messages
+        // after the last user message.
+        let turn = request
+            .messages
+            .iter()
+            .rposition(|message| matches!(message, Message::User { .. }))
+            .map_or(0, |index| index + 1);
+        let messages = request
+            .messages
+            .iter()
+            .enumerate()
+            .map(|(index, message)| {
+                wire_message(message, self.config.send_reasoning && index >= turn)
+            })
+            .collect();
+        body.insert("messages".to_owned(), messages);
         if !request.tools.is_empty() {
             let tools = request
                 .tools
@@ -157,16 +174,21 @@ fn parse_arguments(raw: String) -> Value {
     serde_json::from_str(&raw).unwrap_or(Value::String(raw))
 }
 
-fn wire_message(message: &Message) -> Value {
+/// Projects `message` onto the wire format, including an assistant's
+/// reasoning if `reasoning` is set.
+fn wire_message(message: &Message, reasoning: bool) -> Value {
     match message {
         Message::System { content } => json!({"role": "system", "content": content}),
         Message::User { content } => json!({"role": "user", "content": content}),
         Message::Assistant {
             content,
+            reasoning: thought,
             tool_calls,
-            ..
         } => {
             let mut wire = json!({"role": "assistant", "content": content});
+            if reasoning && let Some(thought) = thought {
+                wire["reasoning_content"] = json!(thought);
+            }
             if !tool_calls.is_empty() {
                 wire["tool_calls"] = tool_calls
                     .iter()
@@ -231,4 +253,61 @@ struct WireFunction {
 struct WireUsage {
     prompt_tokens: u64,
     completion_tokens: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::message::ToolCall;
+    use crate::provider::ToolChoice;
+
+    #[test]
+    fn test_body_sends_reasoning_only_within_current_turn() {
+        let provider = OpenAiCompatible::new(
+            "local",
+            OpenAiConfig {
+                base_url: "http://localhost".to_owned(),
+                model: "model".to_owned(),
+                api_key: None,
+                max_tokens: None,
+                temperature: None,
+                reasoning_effort: None,
+                send_reasoning: true,
+            },
+        );
+        let thinking = |thought: &str, id: &str| Message::Assistant {
+            content: String::new(),
+            reasoning: Some(thought.to_owned()),
+            tool_calls: vec![ToolCall {
+                id: id.to_owned(),
+                name: "now".to_owned(),
+                arguments: json!({}),
+            }],
+        };
+        let messages = [
+            Message::user("one"),
+            thinking("earlier turn", "call-1"),
+            Message::Tool {
+                call_id: "call-1".to_owned(),
+                name: "now".to_owned(),
+                content: "noon".to_owned(),
+                error: false,
+            },
+            Message::user("two"),
+            thinking("this turn", "call-2"),
+        ];
+        let body = provider.body(Request {
+            messages: &messages,
+            tools: &[],
+            tool_choice: ToolChoice::Auto,
+        });
+        let sent: Vec<_> = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| message.get("reasoning_content").cloned())
+            .collect();
+        assert_eq!(sent, [None, None, None, None, Some(json!("this turn"))]);
+    }
 }

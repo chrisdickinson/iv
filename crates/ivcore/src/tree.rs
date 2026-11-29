@@ -40,8 +40,9 @@ impl Frame {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, sqlx::Type)]
 #[serde(rename_all = "snake_case")]
+#[sqlx(type_name = "record_state", rename_all = "snake_case")]
 pub enum RecordState {
     /// Dispatched, or executing as a task.
     Running,
@@ -278,8 +279,16 @@ impl Removal {
 #[derive(Clone, Debug, PartialEq)]
 pub enum TreeChange {
     Insert(StoredRecord),
-    State { id: RecordId, state: RecordState },
-    Remove { id: RecordId, reason: Removal },
+    State {
+        id: RecordId,
+        state: RecordState,
+    },
+    Remove {
+        id: RecordId,
+        reason: Removal,
+        /// Why the record failed, when `reason` is [`Removal::Failed`].
+        error: Option<String>,
+    },
 }
 
 /// Durable storage for the Activation Tree.

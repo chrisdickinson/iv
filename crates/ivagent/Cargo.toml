@@ -12,12 +12,15 @@ anyhow.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
 futures.workspace = true
+ignore.workspace = true
 indexmap.workspace = true
 ivcore.workspace = true
 ivllm.workspace = true
+regex.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tracing.workspace = true
 
 [lints]
 workspace = true
