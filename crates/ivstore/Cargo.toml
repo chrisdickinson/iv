@@ -1,0 +1,22 @@
+[package]
+name = "ivstore"
+description = "Postgres persistence for conversations and the activation tree."
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+ivagent.workspace = true
+ivcore.workspace = true
+ivllm.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

@@ -1,3 +1,178 @@
-fn main() {
-    println!("Hello, world!");
+//! The iv command line.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::Context;
+use clap::{Parser, Subcommand};
+use ivagent::{AgentEvent, AllowAll, ConversationStore, MemoryStore, START, Services};
+use ivconfig::Config;
+use ivcore::{CallOptions, TreeStore};
+use ivllm::Message;
+use ivstore::PgStore;
+use tokio::sync::broadcast;
+
+#[derive(Parser)]
+#[command(version, about = "An agent harness.")]
+struct Cli {
+    #[arg(long, short, env = "IV_CONFIG", default_value = "iv.toml")]
+    config: PathBuf,
+    /// Overrides the configuration's `database_url`.
+    #[arg(long, env = "DATABASE_URL")]
+    database_url: Option<String>,
+    /// Keeps conversations in memory instead of Postgres.
+    #[arg(long)]
+    memory: bool,
+    /// Where logs go; the TUI owns the terminal.
+    #[arg(long, env = "IV_LOG", default_value = "iv.log")]
+    log: PathBuf,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Opens the TUI (the default).
+    Tui {
+        /// The agent new sessions talk to.
+        #[arg(long)]
+        agent: Option<String>,
+    },
+    /// Calls an agent once and prints the outcome as JSON. Messages are
+    /// echoed to stderr as they arrive.
+    Call {
+        agent: String,
+        /// The hook input, as JSON.
+        input: String,
+    },
+    /// Lists agents with their input and output interfaces.
+    Agents,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    let log = std::fs::File::create(&cli.log)
+        .with_context(|| format!("creating log file `{}`", cli.log.display()))?;
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_env("IV_LOG_LEVEL")
+                .unwrap_or_else(|_| "info,sqlx=warn".into()),
+        )
+        .with_writer(std::sync::Mutex::new(log))
+        .with_ansi(false)
+        .init();
+
+    let config = Config::load(&cli.config)?;
+    let (store, tree): (Arc<dyn ConversationStore>, Option<Arc<dyn TreeStore>>) = if cli.memory {
+        (Arc::new(MemoryStore::default()), None)
+    } else {
+        let url = cli
+            .database_url
+            .or_else(|| config.database_url.clone())
+            .context("no database configured: set `database_url`, DATABASE_URL, or --memory")?;
+        let store = PgStore::connect(&url)
+            .await
+            .context("connecting to postgres (is it running? try `just setup`, or --memory)")?;
+        store.migrate().await.context("migrating the database")?;
+        let abandoned = store.abandon_stale_records().await?;
+        if abandoned > 0 {
+            tracing::info!(abandoned, "removed activation records from a previous run");
+        }
+        let store = Arc::new(store);
+        (store.clone(), Some(store))
+    };
+
+    let harness = ivcore::spawn(tree);
+    let (events, _) = broadcast::channel(1024);
+    let services = Services {
+        store: store.clone(),
+        events: events.clone(),
+        proxy: Arc::new(AllowAll),
+    };
+    let runtime = ivconfig::assemble(&config, &services)?;
+
+    match cli.command.unwrap_or(Command::Tui { agent: None }) {
+        Command::Tui { agent } => {
+            let agent = agent.unwrap_or(runtime.default_agent);
+            anyhow::ensure!(
+                runtime.agents.contains_key(&agent),
+                "unknown agent `{agent}`"
+            );
+            let result = ivtui::run(ivtui::Options {
+                harness: harness.clone(),
+                store,
+                events: events.subscribe(),
+                agents: runtime.agents,
+                agent,
+            })
+            .await;
+            harness.flush().await;
+            result
+        }
+        Command::Call { agent, input } => {
+            let patch = runtime
+                .agents
+                .get(&agent)
+                .with_context(|| format!("unknown agent `{agent}`"))?;
+            let input = serde_json::from_str(&input).context("parsing input as JSON")?;
+            tokio::spawn(echo(events.subscribe()));
+            let outcome = harness
+                .call(patch, START, input, CallOptions::default())?
+                .outcome()
+                .await;
+            harness.flush().await;
+            println!("{}", serde_json::to_string_pretty(&outcome)?);
+            Ok(())
+        }
+        Command::Agents => {
+            for (name, patch) in &runtime.agents {
+                println!("{name}");
+                for (hook, schema) in patch.hooks() {
+                    println!("  in  {hook}: {schema}");
+                }
+                for (terminal, schema) in patch.terminals() {
+                    println!("  out {terminal}: {schema}");
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Echoes agent messages to stderr.
+async fn echo(mut events: broadcast::Receiver<AgentEvent>) {
+    while let Ok(event) = events.recv().await {
+        let AgentEvent::Message { agent, message, .. } = event else {
+            continue;
+        };
+        match message {
+            Message::System { .. } => {}
+            Message::User { content } => eprintln!("[{agent}] user: {content}"),
+            Message::Assistant {
+                content,
+                reasoning,
+                tool_calls,
+            } => {
+                if let Some(reasoning) = reasoning {
+                    eprintln!("[{agent}] thinking: {reasoning}");
+                }
+                if !content.is_empty() {
+                    eprintln!("[{agent}] assistant: {content}");
+                }
+                for call in tool_calls {
+                    eprintln!("[{agent}] → {}({})", call.name, call.arguments);
+                }
+            }
+            Message::Tool {
+                name,
+                content,
+                error,
+                ..
+            } => {
+                let marker = if error { "✗" } else { "←" };
+                eprintln!("[{agent}] {marker} {name}: {content}");
+            }
+        }
+    }
 }

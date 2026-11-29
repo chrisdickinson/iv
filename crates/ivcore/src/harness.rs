@@ -1,0 +1,647 @@
+//! The harness: holds the Activation Tree and runs its leaves as tasks.
+//!
+//! A single actor owns the tree. Calls, task completions, and cancellations
+//! arrive as commands; each is applied to completion before the next, so tree
+//! transitions never interleave.
+
+use std::collections::{HashMap, VecDeque};
+use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
+
+use futures::FutureExt;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::AbortHandle;
+
+use crate::action::{ActionContext, Emission, Intrinsic};
+use crate::name::{NodeId, OUT, OutputName, RecordId, SessionId};
+use crate::patch::{Edge, NodeKind, Patch};
+use crate::schema::SchemaError;
+use crate::tree::{
+    ActivationRecord, ActivationTree, Frame, RecordState, Removal, StoredRecord, TreeChange,
+    TreeSnapshot, TreeStore,
+};
+
+/// Metadata a caller attaches to its Root Frame.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallOptions {
+    pub session: Option<SessionId>,
+    /// The caller's identity, for tracing, e.g. a tool invocation.
+    pub caller: Option<String>,
+}
+
+/// How a call ended.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum CallOutcome {
+    /// A Terminal Action was reached; `data` is its input.
+    Returned { terminal: NodeId, data: Value },
+    /// Every thread was removed without reaching a Terminal Action.
+    Exhausted,
+    /// The Root Frame was cancelled.
+    Cancelled,
+    /// An action in the call failed.
+    Failed { action: String, error: String },
+}
+
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+pub enum CallError {
+    #[error("patch `{patch}` has no hook `{hook}`")]
+    UnknownHook { patch: String, hook: NodeId },
+    #[error("invalid input for `{hook}`: {error}")]
+    InvalidInput { hook: NodeId, error: SchemaError },
+    #[error("the harness has stopped")]
+    Stopped,
+}
+
+/// A call in flight.
+#[derive(Debug)]
+pub struct Call {
+    /// The call's Root Frame.
+    pub root: RecordId,
+    outcome: oneshot::Receiver<CallOutcome>,
+}
+
+impl Call {
+    pub async fn outcome(self) -> CallOutcome {
+        self.outcome.await.unwrap_or_else(|_| CallOutcome::Failed {
+            action: "harness".to_owned(),
+            error: "the harness stopped before the call completed".to_owned(),
+        })
+    }
+}
+
+enum Command {
+    Call {
+        root: RecordId,
+        patch: Arc<Patch>,
+        hook: NodeId,
+        input: Value,
+        options: CallOptions,
+        reply: oneshot::Sender<CallOutcome>,
+    },
+    Completed {
+        record: RecordId,
+        result: anyhow::Result<Vec<Emission>>,
+    },
+    Cancel {
+        record: RecordId,
+    },
+    Flush {
+        reply: oneshot::Sender<()>,
+    },
+}
+
+/// What the actor sends the persistence task, in order.
+// Same reasoning as `TreeChange`: short-lived messages, mostly changes.
+#[allow(clippy::large_enum_variant)]
+enum Journal {
+    Change(TreeChange),
+    /// Acknowledged once every earlier change has been applied.
+    Flush(oneshot::Sender<()>),
+}
+
+/// A cloneable handle for calling into the harness.
+#[derive(Clone, Debug)]
+pub struct HarnessHandle {
+    commands: mpsc::UnboundedSender<Command>,
+    tree: watch::Receiver<TreeSnapshot>,
+}
+
+impl std::fmt::Debug for Command {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Command::Call { root, hook, .. } => write!(f, "Call({root}, {hook})"),
+            Command::Completed { record, .. } => write!(f, "Completed({record})"),
+            Command::Cancel { record } => write!(f, "Cancel({record})"),
+            Command::Flush { .. } => f.write_str("Flush"),
+        }
+    }
+}
+
+/// Starts a harness on the current Tokio runtime. When `store` is given,
+/// every tree transition is persisted to it in order.
+pub fn spawn(store: Option<Arc<dyn TreeStore>>) -> HarnessHandle {
+    let (commands, receiver) = mpsc::unbounded_channel();
+    let (snapshot, tree) = watch::channel(TreeSnapshot::default());
+    let journal = store.map(|store| {
+        let (sender, changes) = mpsc::unbounded_channel();
+        tokio::spawn(persist(store, changes));
+        sender
+    });
+    let actor = Actor {
+        tree: ActivationTree::default(),
+        tasks: HashMap::new(),
+        callers: HashMap::new(),
+        queue: VecDeque::new(),
+        commands: commands.downgrade(),
+        journal,
+        snapshot,
+        dirty: false,
+    };
+    tokio::spawn(actor.run(receiver));
+    HarnessHandle { commands, tree }
+}
+
+impl HarnessHandle {
+    /// Calls `hook` of `patch`, creating a Root Frame. The input is
+    /// type-checked against the hook's schema before the call starts.
+    pub fn call(
+        &self,
+        patch: &Arc<Patch>,
+        hook: impl Into<NodeId>,
+        input: Value,
+        options: CallOptions,
+    ) -> Result<Call, CallError> {
+        let hook = hook.into();
+        let schema = patch.hook(&hook).ok_or_else(|| CallError::UnknownHook {
+            patch: patch.name().to_string(),
+            hook: hook.clone(),
+        })?;
+        schema
+            .validate(&input)
+            .map_err(|error| CallError::InvalidInput {
+                hook: hook.clone(),
+                error,
+            })?;
+        let root = RecordId::generate();
+        let (reply, outcome) = oneshot::channel();
+        self.commands
+            .send(Command::Call {
+                root,
+                patch: patch.clone(),
+                hook,
+                input,
+                options,
+                reply,
+            })
+            .map_err(|_| CallError::Stopped)?;
+        Ok(Call { root, outcome })
+    }
+
+    /// Cancels `record` and its descendants. Cancelling a Root Frame ends its
+    /// call with [`CallOutcome::Cancelled`].
+    pub fn cancel(&self, record: RecordId) {
+        // A stopped harness has nothing left to cancel.
+        let _ = self.commands.send(Command::Cancel { record });
+    }
+
+    /// Waits until every tree transition so far has been persisted. Callers
+    /// about to exit use this so the store does not miss the final changes.
+    pub async fn flush(&self) {
+        let (reply, done) = oneshot::channel();
+        if self.commands.send(Command::Flush { reply }).is_ok() {
+            // A stopped harness has nothing left to flush.
+            let _ = done.await;
+        }
+    }
+
+    /// Returns a receiver that observes the Activation Tree as it changes.
+    pub fn tree(&self) -> watch::Receiver<TreeSnapshot> {
+        self.tree.clone()
+    }
+}
+
+async fn persist(store: Arc<dyn TreeStore>, mut journal: mpsc::UnboundedReceiver<Journal>) {
+    let mut entries = Vec::new();
+    let mut changes = Vec::new();
+    while journal.recv_many(&mut entries, 256).await > 0 {
+        for entry in entries.drain(..) {
+            match entry {
+                Journal::Change(change) => changes.push(change),
+                Journal::Flush(reply) => {
+                    apply(&*store, &mut changes).await;
+                    let _ = reply.send(());
+                }
+            }
+        }
+        apply(&*store, &mut changes).await;
+    }
+}
+
+async fn apply(store: &dyn TreeStore, changes: &mut Vec<TreeChange>) {
+    if changes.is_empty() {
+        return;
+    }
+    if let Err(error) = store.apply(changes).await {
+        tracing::warn!(
+            error = format!("{error:#}"),
+            "failed to persist tree changes"
+        );
+    }
+    changes.clear();
+}
+
+struct Actor {
+    tree: ActivationTree,
+    tasks: HashMap<RecordId, AbortHandle>,
+    callers: HashMap<RecordId, oneshot::Sender<CallOutcome>>,
+    /// Records created but not yet dispatched. Creating every sibling before
+    /// dispatching any keeps a Wait from firing before its peers exist.
+    queue: VecDeque<RecordId>,
+    /// Weak, so that the actor stops once every handle and task is gone.
+    commands: mpsc::WeakUnboundedSender<Command>,
+    journal: Option<mpsc::UnboundedSender<Journal>>,
+    snapshot: watch::Sender<TreeSnapshot>,
+    dirty: bool,
+}
+
+impl Actor {
+    async fn run(mut self, mut commands: mpsc::UnboundedReceiver<Command>) {
+        while let Some(command) = commands.recv().await {
+            self.handle(command);
+            while let Ok(command) = commands.try_recv() {
+                self.handle(command);
+            }
+            if std::mem::take(&mut self.dirty) {
+                self.snapshot.send_replace(self.tree.snapshot());
+            }
+        }
+    }
+
+    fn handle(&mut self, command: Command) {
+        tracing::trace!(?command, "harness command");
+        match command {
+            Command::Call {
+                root,
+                patch,
+                hook,
+                input,
+                options,
+                reply,
+            } => {
+                self.callers.insert(root, reply);
+                let frame = Frame::Root {
+                    patch: patch.clone(),
+                    hook: hook.clone(),
+                    options,
+                };
+                self.insert(root, frame, input.clone(), None, Vec::new(), None);
+                self.set_state(root, RecordState::Suspended);
+                self.create(&patch, &hook, input, root, Vec::new(), None);
+            }
+            Command::Completed { record, result } => self.complete(record, result),
+            Command::Cancel { record } => self.cancel(record),
+            Command::Flush { reply } => match &self.journal {
+                Some(journal) => {
+                    let _ = journal.send(Journal::Flush(reply));
+                }
+                None => {
+                    let _ = reply.send(());
+                }
+            },
+        }
+        while let Some(id) = self.queue.pop_front() {
+            self.dispatch(id);
+        }
+    }
+
+    // MARK: Records
+
+    fn insert(
+        &mut self,
+        id: RecordId,
+        frame: Frame,
+        input: Value,
+        parent: Option<RecordId>,
+        causes: Vec<RecordId>,
+        via: Option<Edge>,
+    ) {
+        let record = ActivationRecord {
+            id,
+            seq: self.tree.next_seq(),
+            frame,
+            input,
+            parent,
+            causes,
+            via,
+            state: RecordState::Running,
+        };
+        self.journal(|| TreeChange::Insert(StoredRecord::from(&record)));
+        self.tree.insert(record);
+        self.dirty = true;
+    }
+
+    /// Creates a record for an activation of `node` and queues its dispatch.
+    fn create(
+        &mut self,
+        patch: &Arc<Patch>,
+        node: &NodeId,
+        input: Value,
+        parent: RecordId,
+        causes: Vec<RecordId>,
+        via: Option<Edge>,
+    ) -> RecordId {
+        let id = RecordId::generate();
+        let frame = Frame::Action {
+            patch: patch.clone(),
+            node: node.clone(),
+        };
+        self.insert(id, frame, input, Some(parent), causes, via);
+        self.queue.push_back(id);
+        id
+    }
+
+    fn set_state(&mut self, id: RecordId, state: RecordState) {
+        if let Some(record) = self.tree.get_mut(id) {
+            record.state = state;
+            self.journal(|| TreeChange::State { id, state });
+            self.dirty = true;
+        }
+    }
+
+    /// Removes `id` and its descendants, aborting any of their tasks.
+    fn remove(&mut self, id: RecordId, reason: Removal) {
+        for record in self.tree.remove_subtree(id) {
+            if let Some(task) = self.tasks.remove(&record.id) {
+                task.abort();
+            }
+            let reason = if record.id == id {
+                reason
+            } else {
+                Removal::Cancelled
+            };
+            self.journal(|| TreeChange::Remove {
+                id: record.id,
+                reason,
+            });
+            self.dirty = true;
+        }
+    }
+
+    fn journal(&self, change: impl FnOnce() -> TreeChange) {
+        if let Some(journal) = &self.journal {
+            // The persistence task only stops with the runtime.
+            let _ = journal.send(Journal::Change(change()));
+        }
+    }
+
+    // MARK: Dispatch
+
+    fn dispatch(&mut self, id: RecordId) {
+        // Records cancelled between creation and dispatch are skipped.
+        let Some(record) = self.tree.get(id) else {
+            return;
+        };
+        let Frame::Action { patch, node } = &record.frame else {
+            return;
+        };
+        let patch = patch.clone();
+        let node = patch
+            .node(node)
+            .expect("records reference nodes of their own patch")
+            .clone();
+        let parent = record.parent.expect("action records have parents");
+        let input = record.input.clone();
+
+        match &node.kind {
+            NodeKind::Hook => self.emit(id, vec![Emission::new(OUT, input)]),
+            NodeKind::Terminal => self.terminate(id, parent, (&node.id).into(), input),
+            NodeKind::Select => {
+                for sibling in self.tree.child_ids(parent) {
+                    if sibling != id {
+                        self.remove(sibling, Removal::Cancelled);
+                    }
+                }
+                self.emit(id, vec![Emission::new(OUT, input)]);
+            }
+            NodeKind::Wait => {
+                self.set_state(id, RecordState::Parked);
+                self.join(parent);
+            }
+            NodeKind::Patch { patch: inner, hook } => {
+                self.set_state(id, RecordState::Suspended);
+                self.create(inner, hook, input, id, Vec::new(), None);
+            }
+            NodeKind::Intrinsic(action) => self.spawn(id, action.clone(), input),
+        }
+    }
+
+    fn spawn(&mut self, id: RecordId, action: Arc<dyn Intrinsic>, input: Value) {
+        let Some(commands) = self.commands.upgrade() else {
+            return;
+        };
+        let root = self.tree.root_of(id);
+        let session = match self.tree.get(root).map(|record| &record.frame) {
+            Some(Frame::Root { options, .. }) => options.session,
+            _ => None,
+        };
+        let ctx = ActionContext {
+            record: id,
+            root,
+            session,
+            harness: HarnessHandle {
+                commands: commands.clone(),
+                tree: self.snapshot.subscribe(),
+            },
+        };
+        let task = tokio::spawn(async move {
+            let result = AssertUnwindSafe(action.run(ctx, input))
+                .catch_unwind()
+                .await
+                .unwrap_or_else(|panic| {
+                    let message = panic
+                        .downcast_ref::<&str>()
+                        .map(|message| (*message).to_owned())
+                        .or_else(|| panic.downcast_ref::<String>().cloned())
+                        .unwrap_or_default();
+                    Err(anyhow::anyhow!("action panicked: {message}"))
+                });
+            let _ = commands.send(Command::Completed { record: id, result });
+        });
+        self.tasks.insert(id, task.abort_handle());
+    }
+
+    // MARK: Transitions
+
+    fn complete(&mut self, id: RecordId, result: anyhow::Result<Vec<Emission>>) {
+        self.tasks.remove(&id);
+        // A record cancelled while its task was in flight is already gone.
+        let Some(record) = self.tree.get(id) else {
+            return;
+        };
+        let result = result.and_then(|emissions| {
+            let node = match &record.frame {
+                Frame::Action { patch, node } => patch.node(node),
+                Frame::Root { .. } => None,
+            };
+            let Some(node) = node else {
+                return Ok(emissions);
+            };
+            if let Some(undeclared) = emissions
+                .iter()
+                .find(|emission| !node.outputs.contains_key(&emission.output))
+            {
+                anyhow::bail!("emitted on undeclared output `{}`", undeclared.output);
+            }
+            if let Some(violation) = node.behavior.violation(&emissions, node.outputs.len()) {
+                anyhow::bail!(violation);
+            }
+            Ok(emissions)
+        });
+        match result {
+            Ok(emissions) => self.emit(id, emissions),
+            Err(error) => {
+                let action = record.frame.label();
+                let root = self.tree.root_of(id);
+                tracing::debug!(%action, error = format!("{error:#}"), "action failed");
+                self.finish(
+                    root,
+                    Removal::Failed,
+                    CallOutcome::Failed {
+                        action,
+                        error: format!("{error:#}"),
+                    },
+                );
+            }
+        }
+    }
+
+    /// Sends each emission along every edge leaving its output. The first
+    /// activation replaces the emitter; others start sibling threads.
+    fn emit(&mut self, id: RecordId, emissions: Vec<Emission>) {
+        let Some(record) = self.tree.get(id) else {
+            return;
+        };
+        let Frame::Action { patch, node } = &record.frame else {
+            return;
+        };
+        let (patch, node) = (patch.clone(), node.clone());
+        let parent = record.parent.expect("action records have parents");
+
+        let mut created = false;
+        for emission in emissions {
+            for edge in patch.edges_from(&node, &emission.output) {
+                let via = Some(edge.clone());
+                self.create(
+                    &patch,
+                    &edge.to,
+                    emission.data.clone(),
+                    parent,
+                    vec![id],
+                    via,
+                );
+                created = true;
+            }
+        }
+        if created {
+            self.remove(id, Removal::Replaced);
+        } else {
+            self.remove(id, Removal::Exhausted);
+            self.vacate(parent);
+        }
+    }
+
+    /// Handles the removal of one of `parent`'s threads without replacement.
+    fn vacate(&mut self, parent: RecordId) {
+        if self.tree.has_children(parent) {
+            self.join(parent);
+            return;
+        }
+        let Some(record) = self.tree.get(parent) else {
+            return;
+        };
+        match (&record.frame, record.parent) {
+            (Frame::Action { .. }, Some(grandparent)) => {
+                // An interior action whose patch emptied completes without
+                // emitting.
+                self.remove(parent, Removal::Exhausted);
+                self.vacate(grandparent);
+            }
+            _ => self.finish(parent, Removal::Exhausted, CallOutcome::Exhausted),
+        }
+    }
+
+    /// Fires a Wait Action once every thread under `parent` is parked at it.
+    fn join(&mut self, parent: RecordId) {
+        let mut wait: Option<&NodeId> = None;
+        let mut arrivals = Vec::new();
+        for child in self.tree.children(parent) {
+            let Frame::Action { node, .. } = &child.frame else {
+                return;
+            };
+            if child.state != RecordState::Parked || wait.is_some_and(|wait| wait != node) {
+                return;
+            }
+            wait = Some(node);
+            arrivals.push(child);
+        }
+        let (Some(wait), Some(first)) = (wait.cloned(), arrivals.first()) else {
+            return;
+        };
+        let patch = first.frame.patch().clone();
+        arrivals.sort_by_key(|record| record.seq);
+        let entries: Vec<Value> = arrivals
+            .iter()
+            .map(|record| {
+                json!({
+                    "edge": record.via.as_ref().map(Edge::source),
+                    "data": record.input,
+                })
+            })
+            .collect();
+        let causes: Vec<RecordId> = arrivals.iter().map(|record| record.id).collect();
+
+        for id in &causes {
+            self.remove(*id, Removal::Replaced);
+        }
+        let id = RecordId::generate();
+        let frame = Frame::Action { patch, node: wait };
+        let data = Value::Array(entries);
+        self.insert(id, frame, data.clone(), Some(parent), causes, None);
+        self.emit(id, vec![Emission::new(OUT, data)]);
+    }
+
+    /// Handles a thread reaching a Terminal Action: cancels every thread
+    /// under `parent` and invokes its continuation.
+    fn terminate(&mut self, id: RecordId, parent: RecordId, terminal: OutputName, data: Value) {
+        for child in self.tree.child_ids(parent) {
+            let reason = if child == id {
+                Removal::Replaced
+            } else {
+                Removal::Cancelled
+            };
+            self.remove(child, reason);
+        }
+        let Some(record) = self.tree.get(parent) else {
+            return;
+        };
+        match &record.frame {
+            Frame::Root { .. } => self.finish(
+                parent,
+                Removal::Returned,
+                CallOutcome::Returned {
+                    terminal: terminal.as_str().into(),
+                    data,
+                },
+            ),
+            // The outer action emits along the output named after the
+            // terminal: a tail call at the outer level.
+            Frame::Action { .. } => self.emit(parent, vec![Emission::new(terminal, data)]),
+        }
+    }
+
+    fn cancel(&mut self, id: RecordId) {
+        let Some(record) = self.tree.get(id) else {
+            return;
+        };
+        match record.parent {
+            None => self.finish(id, Removal::Cancelled, CallOutcome::Cancelled),
+            Some(parent) => {
+                self.remove(id, Removal::Cancelled);
+                self.vacate(parent);
+            }
+        }
+    }
+
+    /// Removes the Root Frame `root` and returns `outcome` to its caller.
+    fn finish(&mut self, root: RecordId, reason: Removal, outcome: CallOutcome) {
+        self.remove(root, reason);
+        if let Some(caller) = self.callers.remove(&root) {
+            // The caller may have stopped waiting; the call is complete
+            // either way.
+            let _ = caller.send(outcome);
+        }
+    }
+}

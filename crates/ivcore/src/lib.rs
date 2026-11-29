@@ -1,14 +1,21 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
+//! The vocabulary of the harness, and the executor that runs it.
+//!
+//! See `taxonomy.md` at the repository root for definitions. In brief: a
+//! [`Patch`] is a graph of actions entered through named hooks and exited
+//! through named Terminal Actions. Calling a hook creates a Root Frame in the
+//! harness's Activation Tree; edge traversal replaces records (a tail call),
+//! and actions defined by internal patches push frames.
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+pub mod action;
+pub mod harness;
+pub mod name;
+pub mod patch;
+pub mod schema;
+pub mod tree;
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
-}
+pub use action::{ActionContext, Behavior, Emission, Intrinsic, Signature, intrinsic};
+pub use harness::{Call, CallError, CallOptions, CallOutcome, HarnessHandle, spawn};
+pub use name::{NodeId, OUT, OutputName, PatchName, RecordId, SessionId};
+pub use patch::{BuildError, Edge, Node, NodeKind, Patch, PatchBuilder};
+pub use schema::{Schema, SchemaError};
+pub use tree::{RecordState, RecordView, TreeChange, TreeSnapshot, TreeStore};

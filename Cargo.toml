@@ -10,6 +10,44 @@ rust-version = "1.99"
 publish = false
 
 [workspace.dependencies]
+ivagent = { path = "crates/ivagent" }
+ivconfig = { path = "crates/ivconfig" }
+ivcore = { path = "crates/ivcore" }
+ivllm = { path = "crates/ivllm" }
+ivstore = { path = "crates/ivstore" }
+ivtui = { path = "crates/ivtui" }
+
+anyhow = "1.0.105"
+# Provider, tool, and store traits are used as trait objects; native async fns
+# in traits are not dyn-compatible.
+async-trait = "0.1.92"
+chrono = { version = "0.4.45", features = ["serde"] }
+clap = { version = "4.6.10", features = ["derive", "env"] }
+crossterm = { version = "0.29.0", features = ["event-stream"] }
+futures = "0.3.34"
+indexmap = { version = "2.14.2", features = ["serde"] }
+# `unstable-rendered-line-info` provides `Paragraph::line_count`, which the
+# transcript view needs to pin scrolling to the bottom of wrapped text.
+ratatui = { version = "0.30.2", features = ["crossterm_0_29", "unstable-rendered-line-info"] }
+reqwest = { version = "0.13.5", features = ["json"] }
+serde = { version = "1.0.229", features = ["derive", "rc"] }
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
+sqlx = { version = "0.9.1", default-features = false, features = [
+  "chrono",
+  "json",
+  "macros",
+  "migrate",
+  "postgres",
+  "runtime-tokio",
+  "tls-none",
+  "uuid",
+] }
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["fs", "macros", "rt-multi-thread", "sync", "time"] }
+toml = "1.2.3"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+uuid = { version = "1.29.3", features = ["serde", "v7"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -1,0 +1,261 @@
+//! Postgres storage for conversations and the Activation Tree.
+
+use anyhow::Context;
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use ivagent::{ConversationStore, Entry, NewConversation, Session};
+use ivcore::{RecordId, SessionId, TreeChange, TreeStore};
+use ivllm::{ConversationId, ConversationStatus, Message};
+use serde_json::json;
+use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
+use uuid::Uuid;
+
+#[derive(Clone, Debug)]
+pub struct PgStore {
+    pool: PgPool,
+}
+
+impl PgStore {
+    pub async fn connect(url: &str) -> anyhow::Result<Self> {
+        let pool = PgPoolOptions::new()
+            .max_connections(8)
+            .acquire_timeout(std::time::Duration::from_secs(5))
+            .connect(url)
+            .await?;
+        Ok(Self { pool })
+    }
+
+    pub async fn migrate(&self) -> anyhow::Result<()> {
+        sqlx::migrate!("./migrations").run(&self.pool).await?;
+        Ok(())
+    }
+
+    /// Removes records left by a previous process, logging each as
+    /// abandoned, and returns how many there were. The harness does not yet
+    /// resume durable execution, so these records can never complete.
+    pub async fn abandon_stale_records(&self) -> anyhow::Result<u64> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "insert into activation_events (record_id, kind) \
+             select id, 'abandoned' from activation_records",
+        )
+        .execute(&mut *tx)
+        .await?;
+        let removed = sqlx::query("delete from activation_records")
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        tx.commit().await?;
+        Ok(removed)
+    }
+}
+
+// MARK: Conversations
+
+#[async_trait]
+impl ConversationStore for PgStore {
+    async fn create_session(&self, agent: &str, title: &str) -> anyhow::Result<SessionId> {
+        let id = SessionId::generate();
+        sqlx::query("insert into sessions (id, agent, title) values ($1, $2, $3)")
+            .bind(id.as_uuid())
+            .bind(agent)
+            .bind(title)
+            .execute(&self.pool)
+            .await?;
+        Ok(id)
+    }
+
+    async fn sessions(&self) -> anyhow::Result<Vec<Session>> {
+        let rows: Vec<(Uuid, String, String, DateTime<Utc>)> = sqlx::query_as(
+            "select id, agent, title, created_at from sessions order by created_at desc",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, agent, title, created_at)| Session {
+                id: id.into(),
+                agent,
+                title,
+                created_at,
+            })
+            .collect())
+    }
+
+    async fn transcript(&self, session: SessionId) -> anyhow::Result<Vec<Entry>> {
+        let rows: Vec<(Uuid, String, sqlx::types::Json<Message>, DateTime<Utc>)> = sqlx::query_as(
+            "select c.id, c.agent, m.body, m.created_at \
+                 from messages m join conversations c on c.id = m.conversation_id \
+                 where c.session_id = $1 \
+                 order by c.created_at, m.seq",
+        )
+        .bind(session.as_uuid())
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(conversation, agent, message, at)| Entry {
+                conversation: conversation.into(),
+                agent,
+                message: message.0,
+                at,
+            })
+            .collect())
+    }
+
+    async fn create_conversation(
+        &self,
+        new: NewConversation<'_>,
+    ) -> anyhow::Result<ConversationId> {
+        let id = ConversationId::generate();
+        sqlx::query(
+            "insert into conversations (id, session_id, agent, record_id, provider, model, status) \
+             values ($1, $2, $3, $4, $5, $6, $7)",
+        )
+        .bind(id.as_uuid())
+        .bind(new.session.map(|session| session.as_uuid()))
+        .bind(new.agent)
+        .bind(new.record.as_uuid())
+        .bind(new.provider)
+        .bind(new.model)
+        .bind(ConversationStatus::InProgress.as_str())
+        .execute(&self.pool)
+        .await?;
+        Ok(id)
+    }
+
+    async fn resumable(
+        &self,
+        session: SessionId,
+        agent: &str,
+    ) -> anyhow::Result<Option<ConversationId>> {
+        let row: Option<(Uuid,)> = sqlx::query_as(
+            "select id from conversations \
+             where session_id = $1 and agent = $2 and status = 'inactive' \
+             order by created_at desc limit 1",
+        )
+        .bind(session.as_uuid())
+        .bind(agent)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|(id,)| id.into()))
+    }
+
+    async fn messages(&self, conversation: ConversationId) -> anyhow::Result<Vec<Message>> {
+        let rows: Vec<(sqlx::types::Json<Message>,)> =
+            sqlx::query_as("select body from messages where conversation_id = $1 order by seq")
+                .bind(conversation.as_uuid())
+                .fetch_all(&self.pool)
+                .await?;
+        Ok(rows.into_iter().map(|(message,)| message.0).collect())
+    }
+
+    async fn append(&self, conversation: ConversationId, message: &Message) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "insert into messages (conversation_id, seq, role, body) \
+             select $1, coalesce(max(seq) + 1, 0), $2, $3 \
+             from messages where conversation_id = $1",
+        )
+        .bind(conversation.as_uuid())
+        .bind(message.role())
+        .bind(sqlx::types::Json(message))
+        .execute(&mut *tx)
+        .await
+        .with_context(|| format!("appending to conversation `{conversation}`"))?;
+        sqlx::query("update conversations set updated_at = now() where id = $1")
+            .bind(conversation.as_uuid())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn set_status(
+        &self,
+        conversation: ConversationId,
+        status: ConversationStatus,
+    ) -> anyhow::Result<()> {
+        sqlx::query("update conversations set status = $2, updated_at = now() where id = $1")
+            .bind(conversation.as_uuid())
+            .bind(status.as_str())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+}
+
+// MARK: Activation Tree
+
+#[async_trait]
+impl TreeStore for PgStore {
+    async fn apply(&self, changes: &[TreeChange]) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin().await?;
+        for change in changes {
+            let (record, kind, detail) = match change {
+                TreeChange::Insert(record) => {
+                    sqlx::query(
+                        "insert into activation_records \
+                         (id, parent_id, patch, node, hook, session_id, caller, input, causes, \
+                          via, state) \
+                         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+                    )
+                    .bind(record.id.as_uuid())
+                    .bind(record.parent.map(|parent| parent.as_uuid()))
+                    .bind(record.patch.as_str())
+                    .bind(record.node.as_ref().map(|node| node.as_str()))
+                    .bind(record.hook.as_ref().map(|hook| hook.as_str()))
+                    .bind(record.session.map(|session| session.as_uuid()))
+                    .bind(record.caller.as_deref())
+                    .bind(sqlx::types::Json(&record.input))
+                    .bind(
+                        record
+                            .causes
+                            .iter()
+                            .map(RecordId::as_uuid)
+                            .collect::<Vec<_>>(),
+                    )
+                    .bind(record.via.as_deref())
+                    .bind(record.state.as_str())
+                    .execute(&mut *tx)
+                    .await?;
+                    let detail = json!({
+                        "parent": record.parent,
+                        "patch": record.patch,
+                        "node": record.node,
+                        "hook": record.hook,
+                        "causes": record.causes,
+                        "via": record.via,
+                    });
+                    (record.id, "created", Some(detail))
+                }
+                TreeChange::State { id, state } => {
+                    sqlx::query("update activation_records set state = $2 where id = $1")
+                        .bind(id.as_uuid())
+                        .bind(state.as_str())
+                        .execute(&mut *tx)
+                        .await?;
+                    (*id, state.as_str(), None)
+                }
+                TreeChange::Remove { id, reason } => {
+                    sqlx::query("delete from activation_records where id = $1")
+                        .bind(id.as_uuid())
+                        .execute(&mut *tx)
+                        .await?;
+                    (*id, reason.as_str(), None)
+                }
+            };
+            sqlx::query(
+                "insert into activation_events (record_id, kind, detail) values ($1, $2, $3)",
+            )
+            .bind(record.as_uuid())
+            .bind(kind)
+            .bind(detail.map(sqlx::types::Json))
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+}
