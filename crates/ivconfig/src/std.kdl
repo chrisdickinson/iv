@@ -4,6 +4,8 @@
 // Text may substitute `{{tool.<name>}}`, a selected tool's name after
 // renaming, and `{{config.<key>}}`, a value from the profile's config. A
 // tool's own `instructions` are included only when a profile selects it.
+// Any text may also have children keyed by provider path, e.g.
+// `description "…" { anthropic "…" }`; the argument is the fallback.
 
 interface time {
     config

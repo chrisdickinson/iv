@@ -521,6 +521,17 @@ the Terminal Action.
 
 ---
 
+## Text
+
+Any model-facing string: a system prompt, prompt, instructions, or a tool,
+exit, or parameter description. Text is given as plain text, as variants
+keyed by provider path (e.g. `anthropic:claude:opus:5.5`), or both, with the
+plain text as the fallback. When an agent is bound to a provider, the variant
+whose key is the longest segment-wise prefix of the provider's path wins.
+Every variant of a prompt must infer the same hook schema.
+
+---
+
 ## Thread
 
 A record and its descendants, among the records sharing a parent. See

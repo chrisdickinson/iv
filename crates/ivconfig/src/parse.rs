@@ -5,14 +5,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use indexmap::{IndexMap, IndexSet};
-use ivagent::{Interface, ProfileSpec, Rename, Selection, Template, ToolSpec};
+use ivagent::{
+    Interface, Parameters, ProfileSpec, ProviderPath, Rename, Selection, Template, Text, ToolSpec,
+};
 use ivcore::Schema;
 use ivcore::schema::{Kind, Object};
 use ivllm::SendReasoning;
 use kdl::{KdlDocument, KdlNode, KdlValue};
 use serde_json::{Map, Number, Value};
 
-use crate::{AgentConfig, Config, ConfigError, ExitConfig, ProviderConfig, WorldEntry};
+use crate::{
+    AgentConfig, Config, ConfigError, ExitConfig, ProviderConfig, ProviderKind, WorldEntry,
+};
 
 /// The interfaces of the built-in tools.
 const PRELUDE: &str = include_str!("std.kdl");
@@ -271,14 +275,74 @@ impl Source<'_> {
             .ok_or_else(|| self.error(child, format!("`{key}` must be a number")))
     }
 
-    fn child_template(&self, node: &KdlNode, key: &str) -> Result<Option<Template>, ConfigError> {
+    /// Returns model-facing text: `node`'s argument is the fallback, and its
+    /// children, keyed by provider path, are variants.
+    fn text(&self, node: &KdlNode, owner: &str) -> Result<Text, ConfigError> {
+        let key = node.name().value();
+        let fallback =
+            match self.entries(node, &[])?.0.as_slice() {
+                [] => None,
+                [value] => Some(value.as_string().map(str::to_owned).ok_or_else(|| {
+                    self.error(node, format!("{owner}: `{key}` must be a string"))
+                })?),
+                _ => {
+                    return Err(
+                        self.error(node, format!("{owner}: `{key}` takes at most one argument"))
+                    );
+                }
+            };
+        let mut variants: Vec<(ProviderPath, String)> = Vec::new();
+        for child in node.iter_children() {
+            let path: ProviderPath =
+                child.name().value().parse().map_err(|error| {
+                    self.error(child, format!("{owner}: `{key}` variant: {error}"))
+                })?;
+            if variants.iter().any(|(existing, _)| *existing == path) {
+                return Err(self.error(
+                    child,
+                    format!("{owner}: `{key}` has two variants for `{path}`"),
+                ));
+            }
+            if child.children().is_some() {
+                return Err(
+                    self.error(child, format!("{owner}: a `{key}` variant takes only text"))
+                );
+            }
+            variants.push((path, self.string(child)?));
+        }
+        if fallback.is_none() && variants.is_empty() {
+            return Err(self.error(
+                node,
+                format!("{owner}: `{key}` needs text, variants keyed by provider path, or both"),
+            ));
+        }
+        Ok(Text { fallback, variants })
+    }
+
+    fn child_text(
+        &self,
+        node: &KdlNode,
+        key: &str,
+        owner: &str,
+    ) -> Result<Option<Text>, ConfigError> {
+        self.child(node, key)?
+            .map(|child| self.text(child, owner))
+            .transpose()
+    }
+
+    fn child_template(
+        &self,
+        node: &KdlNode,
+        key: &str,
+        owner: &str,
+    ) -> Result<Option<Text<Template>>, ConfigError> {
         let Some(child) = self.child(node, key)? else {
             return Ok(None);
         };
-        self.string(child)?
-            .parse()
+        self.text(child, owner)?
+            .try_map(|text| text.parse::<Template>())
             .map(Some)
-            .map_err(|error| self.error(child, format!("`{key}`: {error}")))
+            .map_err(|error| self.error(child, format!("{owner}: `{key}`: {error}")))
     }
 
     /// Returns every argument of `node`, each a string.
@@ -301,8 +365,8 @@ impl Source<'_> {
     fn provider(&self, node: &KdlNode, name: &str) -> Result<ProviderConfig, ConfigError> {
         for child in node.iter_children() {
             match child.name().value() {
-                "kind" | "base_url" | "model" | "api_key_env" | "max_tokens" | "temperature"
-                | "reasoning_effort" | "send_reasoning" => {}
+                "kind" | "path" | "base_url" | "model" | "api_key_env" | "max_tokens"
+                | "temperature" | "reasoning_effort" | "send_reasoning" => {}
                 other => {
                     return Err(self.error(
                         child,
@@ -311,9 +375,15 @@ impl Source<'_> {
                 }
             }
         }
-        let kind = self.required_string(node, "kind")?;
-        match kind.as_str() {
-            "openai" => Ok(ProviderConfig::Openai {
+        let path = match self.child(node, "path")? {
+            None => ProviderPath::default(),
+            Some(child) => self
+                .string(child)?
+                .parse()
+                .map_err(|error| self.error(child, format!("provider `{name}`: {error}")))?,
+        };
+        let kind = match self.required_string(node, "kind")?.as_str() {
+            "openai" => ProviderKind::Openai {
                 base_url: self.required_string(node, "base_url")?,
                 model: self.required_string(node, "model")?,
                 api_key_env: self.child_string(node, "api_key_env")?,
@@ -334,12 +404,15 @@ impl Source<'_> {
                         ));
                     }
                 },
-            }),
-            other => Err(self.error(
-                node,
-                format!("provider `{name}` has unknown kind `{other}`"),
-            )),
-        }
+            },
+            other => {
+                return Err(self.error(
+                    node,
+                    format!("provider `{name}` has unknown kind `{other}`"),
+                ));
+            }
+        };
+        Ok(ProviderConfig { path, kind })
     }
 }
 
@@ -360,10 +433,19 @@ impl Source<'_> {
                     if config.is_some() {
                         return Err(self.error(child, format!("{owner} has two `config` blocks")));
                     }
-                    self.only_params(child, &format!("{owner} config"))?;
-                    config = Some(object_schema(
-                        self.params(child, &format!("{owner} config"))?,
-                    ));
+                    let owner = format!("{owner} config");
+                    self.only_params(child, &owner)?;
+                    let parameters = self.params(child, &owner)?;
+                    if !parameters.descriptions.is_empty() {
+                        return Err(self.error(
+                            child,
+                            format!(
+                                "{owner}: config descriptions aren't model-facing, so they take \
+                                 no variants"
+                            ),
+                        ));
+                    }
+                    config = Some(parameters.schema);
                 }
                 "instructions" => {}
                 "tool" => {
@@ -384,7 +466,7 @@ impl Source<'_> {
         let interface = Interface {
             name,
             config,
-            instructions: self.child_template(node, "instructions")?,
+            instructions: self.child_template(node, "instructions", &owner)?,
             tools,
         };
         self.check_substitutions(node, &interface)?;
@@ -406,10 +488,10 @@ impl Source<'_> {
         }
         Ok(ToolSpec {
             description: self
-                .child_template(node, "description")?
+                .child_template(node, "description", &owner)?
                 .unwrap_or_default(),
-            instructions: self.child_template(node, "instructions")?,
-            parameters: object_schema(self.params(node, &owner)?),
+            instructions: self.child_template(node, "instructions", &owner)?,
+            parameters: self.params(node, &owner)?,
             name,
         })
     }
@@ -421,12 +503,16 @@ impl Source<'_> {
         node: &KdlNode,
         interface: &Interface,
     ) -> Result<(), ConfigError> {
-        let texts = interface.instructions.iter().chain(
-            interface
-                .tools
-                .iter()
-                .flat_map(|tool| std::iter::once(&tool.description).chain(&tool.instructions)),
-        );
+        let texts = interface
+            .instructions
+            .iter()
+            .chain(
+                interface
+                    .tools
+                    .iter()
+                    .flat_map(|tool| std::iter::once(&tool.description).chain(&tool.instructions)),
+            )
+            .flat_map(Text::values);
         let keys = match interface.config.as_ref().map(|schema| &schema.kind) {
             Some(Kind::Object(object)) => Some(&object.properties),
             _ => None,
@@ -668,19 +754,65 @@ impl Source<'_> {
             None => Vec::new(),
             Some(world) => self.world(world, &owner)?,
         };
+        let prompt = match self.child_template(node, "prompt", &owner)? {
+            Some(prompt) => prompt,
+            None => Text::plain(
+                DEFAULT_PROMPT
+                    .parse()
+                    .expect("the default prompt is a valid template"),
+            ),
+        };
+        self.check_prompt(self.child(node, "prompt")?.unwrap_or(node), &owner, &prompt)?;
         Ok(AgentConfig {
             provider: self.required_string(node, "provider")?,
-            system: self.child_string(node, "system")?.unwrap_or_default(),
-            prompt: self
-                .child_string(node, "prompt")?
-                .unwrap_or_else(|| DEFAULT_PROMPT.to_owned()),
+            system: self.child_text(node, "system", &owner)?.unwrap_or_default(),
+            prompt,
             world,
             exits,
             max_turns: self
                 .child_int(node, "max_turns")?
                 .unwrap_or(DEFAULT_MAX_TURNS),
-            description: self.child_string(node, "description")?,
+            description: self.child_text(node, "description", &owner)?,
         })
+    }
+
+    /// Checks that every variant of a prompt infers the same input schema:
+    /// an agent's hook can't depend on its model.
+    fn check_prompt(
+        &self,
+        node: &KdlNode,
+        owner: &str,
+        prompt: &Text<Template>,
+    ) -> Result<(), ConfigError> {
+        let mut labeled = prompt
+            .fallback
+            .iter()
+            .map(|template| ("the fallback".to_owned(), template))
+            .chain(
+                prompt
+                    .variants
+                    .iter()
+                    .map(|(path, template)| (format!("`{path}`"), template)),
+            );
+        let Some((first, template)) = labeled.next() else {
+            return Ok(());
+        };
+        let expected = template.schema();
+        for (label, template) in labeled {
+            let schema = template.schema();
+            if schema != expected {
+                return Err(self.error(
+                    node,
+                    format!(
+                        "{owner}: every `prompt` variant must infer the same input, but {label} \
+                         infers {} and {first} infers {}",
+                        schema.brief(),
+                        expected.brief()
+                    ),
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn world(&self, node: &KdlNode, owner: &str) -> Result<Vec<WorldEntry>, ConfigError> {
@@ -761,8 +893,10 @@ impl Source<'_> {
             }
         }
         Ok(ExitConfig {
-            description: self.child_string(node, "description")?.unwrap_or_default(),
-            parameters: object_schema(self.params(node, &owner)?),
+            description: self
+                .child_text(node, "description", &owner)?
+                .unwrap_or_default(),
+            parameters: self.params(node, &owner)?,
             name,
         })
     }
@@ -774,6 +908,9 @@ struct Param {
     name: String,
     schema: Schema,
     optional: bool,
+    /// Description variants of this parameter and those nested in it, by
+    /// paths starting with its name.
+    descriptions: Vec<(Vec<String>, Text)>,
 }
 
 impl Source<'_> {
@@ -791,14 +928,20 @@ impl Source<'_> {
         }
     }
 
-    /// Returns the `param` children of `node`.
-    fn params(&self, node: &KdlNode, owner: &str) -> Result<Vec<Param>, ConfigError> {
-        node.iter_children()
+    /// Returns the parameters `node`'s `param` children declare, as a closed
+    /// object.
+    fn params(&self, node: &KdlNode, owner: &str) -> Result<Parameters, ConfigError> {
+        let params = node
+            .iter_children()
             .filter(|child| child.name().value() == "param")
             .map(|child| self.param(child, owner))
-            .collect()
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(object_parameters(params))
     }
 
+    /// Parses `param <name> <type>`. Its description is either a
+    /// `description=` property or, to vary by provider, a `description`
+    /// child.
     fn param(&self, node: &KdlNode, owner: &str) -> Result<Param, ConfigError> {
         let (args, props) = self.entries(node, &["description", "optional", "items"])?;
         let [name, type_name] = args.as_slice() else {
@@ -821,7 +964,6 @@ impl Source<'_> {
                 })
                 .transpose()
         };
-        let description = string_prop("description")?;
         let items = string_prop("items")?;
         let optional = match props.get("optional") {
             None => false,
@@ -829,8 +971,41 @@ impl Source<'_> {
                 self.error(node, format!("{owner}: `optional=` must be a boolean"))
             })?,
         };
-        self.only_params(node, &owner)?;
-        let mut schema = self.param_type(node, type_name, items, &owner)?;
+        if let Some(child) = node
+            .iter_children()
+            .find(|child| !matches!(child.name().value(), "param" | "description"))
+        {
+            return Err(self.error(
+                child,
+                format!("{owner} has unknown child node `{}`", child.name().value()),
+            ));
+        }
+        let mut descriptions = Vec::new();
+        let description = match (
+            string_prop("description")?,
+            self.child_text(node, "description", &owner)?,
+        ) {
+            (Some(_), Some(_)) => {
+                return Err(self.error(
+                    node,
+                    format!("{owner} has both `description=` and a `description` child"),
+                ));
+            }
+            (Some(text), None) => Some(text.to_owned()),
+            (None, Some(text)) if text.variants.is_empty() => text.fallback,
+            (None, Some(text)) => {
+                let fallback = text.fallback.clone();
+                descriptions.push((vec![name.to_owned()], text));
+                fallback
+            }
+            (None, None) => None,
+        };
+        let nested = self.param_type(node, type_name, items, &owner)?;
+        descriptions.extend(nested.descriptions.into_iter().map(|(path, text)| {
+            let path = std::iter::once(name.to_owned()).chain(path).collect();
+            (path, text)
+        }));
+        let mut schema = nested.schema;
         if let Some(description) = description {
             schema = schema.describe(description);
         }
@@ -838,6 +1013,7 @@ impl Source<'_> {
             name: name.to_owned(),
             schema,
             optional,
+            descriptions,
         })
     }
 
@@ -847,7 +1023,7 @@ impl Source<'_> {
         type_name: &str,
         items: Option<&str>,
         owner: &str,
-    ) -> Result<Schema, ConfigError> {
+    ) -> Result<Parameters, ConfigError> {
         let scalar = |name: &str| match name {
             "string" => Some(Schema::string()),
             "integer" => Some(Schema::integer()),
@@ -856,27 +1032,33 @@ impl Source<'_> {
             _ => None,
         };
         if let Some(schema) = scalar(type_name) {
-            return Ok(schema);
+            return Ok(schema.into());
         }
         match type_name {
             "array" => {
                 let items = items
                     .ok_or_else(|| self.error(node, format!("{owner}: an array needs `items=`")))?;
+                // Description paths pass through arrays to their items.
                 let element = match items {
-                    "object" => object_schema(self.params(node, owner)?),
-                    other => scalar(other).ok_or_else(|| {
-                        self.error(
-                            node,
-                            format!(
-                                "{owner}: `items=` must be a scalar type or \"object\", not \
-                                 `{other}`"
-                            ),
-                        )
-                    })?,
+                    "object" => self.params(node, owner)?,
+                    other => scalar(other)
+                        .ok_or_else(|| {
+                            self.error(
+                                node,
+                                format!(
+                                    "{owner}: `items=` must be a scalar type or \"object\", not \
+                                     `{other}`"
+                                ),
+                            )
+                        })?
+                        .into(),
                 };
-                Ok(Schema::array(element))
+                Ok(Parameters {
+                    schema: Schema::array(element.schema),
+                    descriptions: element.descriptions,
+                })
             }
-            "object" => Ok(object_schema(self.params(node, owner)?)),
+            "object" => self.params(node, owner),
             other => Err(self.error(
                 node,
                 format!(
@@ -888,21 +1070,26 @@ impl Source<'_> {
     }
 }
 
-fn object_schema(params: Vec<Param>) -> Schema {
+fn object_parameters(params: Vec<Param>) -> Parameters {
     let mut properties = IndexMap::new();
     let mut required = IndexSet::new();
+    let mut descriptions = Vec::new();
     for param in params {
         if !param.optional {
             required.insert(param.name.clone());
         }
+        descriptions.extend(param.descriptions);
         properties.insert(param.name, param.schema);
     }
-    Kind::Object(Object {
-        properties,
-        required,
-        closed: true,
-    })
-    .into()
+    Parameters {
+        schema: Kind::Object(Object {
+            properties,
+            required,
+            closed: true,
+        })
+        .into(),
+        descriptions,
+    }
 }
 
 fn format_kdl_error(input: &str, error: &kdl::KdlError) -> String {
@@ -966,7 +1153,7 @@ exit report {
         };
         let doc = source.document().unwrap();
         let exit = source.exit(&doc.nodes()[0], "agent `a`").unwrap();
-        let object = object_of(&exit.parameters);
+        let object = object_of(&exit.parameters.schema);
         assert!(object.required.contains("answer"));
         assert!(!object.required.contains("note"));
         assert_eq!(
@@ -991,7 +1178,7 @@ exit report {
         };
         let doc = source.document().unwrap();
         let exit = source.exit(&doc.nodes()[0], "agent `a`").unwrap();
-        let object = object_of(&exit.parameters);
+        let object = object_of(&exit.parameters.schema);
         let nested = object_of(&object.properties["meta"]);
         assert!(nested.required.contains("name"));
         assert!(!nested.required.contains("count"));
@@ -1013,7 +1200,7 @@ exit report {
         };
         let doc = source.document().unwrap();
         let exit = source.exit(&doc.nodes()[0], "agent `a`").unwrap();
-        let object = object_of(&exit.parameters);
+        let object = object_of(&exit.parameters.schema);
         match &object.properties["items"].kind {
             Kind::Array(element) => assert!(object_of(element).required.contains("id")),
             other => panic!("expected an array schema, found {other:?}"),

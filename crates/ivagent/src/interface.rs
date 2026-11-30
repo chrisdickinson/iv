@@ -17,6 +17,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::template::{Template, TemplateError};
+use crate::text::{Parameters, ProviderPath, Text};
 use crate::tools;
 use crate::world::{Tool, ToolImpl, ToolProfile};
 
@@ -30,7 +31,7 @@ pub struct Interface {
     /// The schema of the config each profile of this interface supplies.
     pub config: Option<Schema>,
     /// Instructions for the interface as a whole.
-    pub instructions: Option<Template>,
+    pub instructions: Option<Text<Template>>,
     pub tools: Vec<ToolSpec>,
 }
 
@@ -40,10 +41,10 @@ pub struct Interface {
 #[derive(Clone, Debug)]
 pub struct ToolSpec {
     pub name: String,
-    pub description: Template,
+    pub description: Text<Template>,
     /// Instructions included only when a profile selects the tool.
-    pub instructions: Option<Template>,
-    pub parameters: Schema,
+    pub instructions: Option<Text<Template>>,
+    pub parameters: Parameters,
 }
 
 /// Which of an interface's tools a profile uses.
@@ -110,8 +111,14 @@ impl ProfileSpec {
             })
             .collect();
         // Renaming changes the names `{{tool.*}}` resolves to, not which
-        // resolve, so rendering once here proves every rename renders.
-        Text::render(self, &selected, None)?;
+        // resolve, so rendering every variant once here proves each renders
+        // under any rename.
+        let renderer = Renderer::new(self, &selected, None);
+        for (text, what) in texts(&self.interface, &selected) {
+            for template in text.values() {
+                renderer.render(template, &what)?;
+            }
+        }
         Ok(selected)
     }
 }
@@ -396,7 +403,7 @@ pub fn satisfies(spec: &[&ToolSpec], provided: &[Provided]) -> Result<(), Vec<Mi
             }),
             Some(candidate) => mismatches.extend(diagnose(
                 &tool.name,
-                &tool.parameters,
+                &tool.parameters.schema,
                 &candidate.parameters,
             )),
         }
@@ -475,96 +482,131 @@ impl fmt::Debug for Linked {
 }
 
 impl Linked {
-    /// Returns the tool profile an agent sees, with its tools renamed by
-    /// `rename` and the interface's text rendered for those names.
-    pub fn instantiate(&self, rename: Option<&Rename>) -> Result<ToolProfile, ProfileError> {
-        let selected = self.profile.check()?;
-        let text = Text::render(&self.profile, &selected, rename)?;
-        let tools = selected
-            .iter()
-            .zip(text.descriptions)
-            .zip(&self.implementations)
-            .map(|((spec, description), implementation)| Tool {
-                definition: ToolDefinition {
-                    name: rename
-                        .map_or_else(|| spec.name.clone(), |rename| rename.apply(&spec.name)),
-                    description,
-                    parameters: spec.parameters.clone(),
-                },
-                implementation: implementation.clone(),
-            })
-            .collect();
-        Ok(ToolProfile {
-            name: self.profile.name.clone(),
-            instructions: text.instructions,
-            tools,
-        })
-    }
-}
-
-/// A profile's model-facing text, rendered.
-struct Text {
-    instructions: Option<String>,
-    /// One per selected tool.
-    descriptions: Vec<String>,
-}
-
-impl Text {
-    fn render(
-        profile: &ProfileSpec,
-        selected: &[&ToolSpec],
+    /// Returns the tool profile an agent bound to a provider at `path` sees,
+    /// with its tools renamed by `rename` and the interface's text resolved
+    /// for `path` and rendered for those names.
+    pub fn instantiate(
+        &self,
         rename: Option<&Rename>,
-    ) -> Result<Self, ProfileError> {
-        let names: serde_json::Map<String, Value> = selected
-            .iter()
-            .map(|tool| {
-                let name =
-                    rename.map_or_else(|| tool.name.clone(), |rename| rename.apply(&tool.name));
-                (tool.name.clone(), Value::String(name))
-            })
-            .collect();
-        let input = json!({"tool": names, "config": profile.config});
-        let render = |template: &Template, what: String| {
-            template
-                .render(&input)
-                .map_err(|source| ProfileError::Text {
-                    profile: profile.name.clone(),
-                    what,
-                    source,
-                })
+        path: &ProviderPath,
+    ) -> Result<ToolProfile, ProfileError> {
+        let selected = self.profile.check()?;
+        let renderer = Renderer::new(&self.profile, &selected, rename);
+        let resolve = |text: &Text<Template>, what: &str| {
+            let template = text.resolve(path).ok_or_else(|| ProfileError::NoVariant {
+                profile: self.profile.name.clone(),
+                what: what.to_owned(),
+                path: path.clone(),
+            })?;
+            renderer.render(template, what)
         };
         // Tool instructions continue the interface's, as one paragraph.
         let mut sections = Vec::new();
-        if let Some(instructions) = &profile.interface.instructions {
-            sections.push(render(instructions, "instructions".to_owned())?);
+        if let Some(instructions) = &self.profile.interface.instructions {
+            sections.push(resolve(instructions, "instructions")?);
         }
-        for tool in selected {
+        for tool in &selected {
             if let Some(instructions) = &tool.instructions {
-                sections.push(render(
+                sections.push(resolve(
                     instructions,
-                    format!("tool `{}` instructions", tool.name),
+                    &format!("tool `{}` instructions", tool.name),
                 )?);
             }
         }
-        let descriptions = selected
-            .iter()
-            .map(|tool| {
-                render(
-                    &tool.description,
-                    format!("tool `{}` description", tool.name),
-                )
-            })
-            .collect::<Result<_, _>>()?;
         let instructions = sections
             .iter()
             .map(|section| section.trim())
             .filter(|section| !section.is_empty())
             .collect::<Vec<_>>()
             .join(" ");
-        Ok(Self {
+        let mut tools = Vec::with_capacity(selected.len());
+        for (spec, implementation) in selected.iter().zip(&self.implementations) {
+            let parameters =
+                spec.parameters
+                    .resolve(path)
+                    .map_err(|parameter| ProfileError::NoVariant {
+                        profile: self.profile.name.clone(),
+                        what: format!("tool `{}` parameter `{parameter}`", spec.name),
+                        path: path.clone(),
+                    })?;
+            tools.push(Tool {
+                definition: ToolDefinition {
+                    name: renderer.name(&spec.name),
+                    description: resolve(
+                        &spec.description,
+                        &format!("tool `{}` description", spec.name),
+                    )?,
+                    parameters,
+                },
+                implementation: implementation.clone(),
+            });
+        }
+        Ok(ToolProfile {
+            name: self.profile.name.clone(),
             instructions: (!instructions.is_empty()).then_some(instructions),
-            descriptions,
+            tools,
         })
+    }
+}
+
+/// Returns each text of `interface` that `selected` tools contribute, with
+/// what it is, for diagnostics.
+fn texts<'i>(
+    interface: &'i Interface,
+    selected: &[&'i ToolSpec],
+) -> Vec<(&'i Text<Template>, String)> {
+    let mut texts = Vec::new();
+    if let Some(instructions) = &interface.instructions {
+        texts.push((instructions, "instructions".to_owned()));
+    }
+    for tool in selected {
+        texts.push((
+            &tool.description,
+            format!("tool `{}` description", tool.name),
+        ));
+        if let Some(instructions) = &tool.instructions {
+            texts.push((instructions, format!("tool `{}` instructions", tool.name)));
+        }
+    }
+    texts
+}
+
+/// Renders a profile's templates over its config and its tools' names.
+struct Renderer<'p> {
+    profile: &'p ProfileSpec,
+    rename: Option<&'p Rename>,
+    input: Value,
+}
+
+impl<'p> Renderer<'p> {
+    fn new(profile: &'p ProfileSpec, selected: &[&ToolSpec], rename: Option<&'p Rename>) -> Self {
+        let mut renderer = Self {
+            profile,
+            rename,
+            input: Value::Null,
+        };
+        let names: serde_json::Map<String, Value> = selected
+            .iter()
+            .map(|tool| (tool.name.clone(), Value::String(renderer.name(&tool.name))))
+            .collect();
+        renderer.input = json!({"tool": names, "config": profile.config});
+        renderer
+    }
+
+    /// Returns the name a tool goes by after renaming.
+    fn name(&self, tool: &str) -> String {
+        self.rename
+            .map_or_else(|| tool.to_owned(), |rename| rename.apply(tool))
+    }
+
+    fn render(&self, template: &Template, what: &str) -> Result<String, ProfileError> {
+        template
+            .render(&self.input)
+            .map_err(|source| ProfileError::Text {
+                profile: self.profile.name.clone(),
+                what: what.to_owned(),
+                source,
+            })
     }
 }
 
@@ -589,6 +631,14 @@ pub enum ProfileError {
         profile: String,
         what: String,
         source: TemplateError,
+    },
+    #[error(
+        "profile `{profile}`: {what} has no variant for provider path `{path}` and no fallback"
+    )]
+    NoVariant {
+        profile: String,
+        what: String,
+        path: ProviderPath,
     },
     #[error("profile `{profile}`: no implementation of interface `{interface}` is registered")]
     NoFactory { profile: String, interface: String },
@@ -639,7 +689,7 @@ mod tests {
     fn test_satisfies_names_each_mismatched_parameter() {
         let spec = ToolSpec {
             name: "get_issue".to_owned(),
-            description: Template::default(),
+            description: Text::default(),
             instructions: None,
             parameters: Schema::try_from(json!({
                 "type": "object",
@@ -650,7 +700,8 @@ mod tests {
                 "required": ["number"],
                 "additionalProperties": false,
             }))
-            .unwrap(),
+            .unwrap()
+            .into(),
         };
         let provided = Provided {
             name: "get_issue".to_owned(),
@@ -676,9 +727,9 @@ mod tests {
     fn test_satisfies_reports_missing_tools() {
         let spec = ToolSpec {
             name: "now".to_owned(),
-            description: Template::default(),
+            description: Text::default(),
             instructions: None,
-            parameters: Schema::object([]),
+            parameters: Schema::object([]).into(),
         };
         assert_eq!(
             satisfies(&[&spec], &[]),

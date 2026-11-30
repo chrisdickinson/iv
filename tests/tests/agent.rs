@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use iv_tests::ScriptedProvider;
 use ivagent::{
-    Agent, AllowAll, ConversationStore, MemoryStore, NewConversation, REPLY, Registry, START,
-    Services, World, tools,
+    Agent, AllowAll, ConversationStore, MemoryStore, NewConversation, ProviderPath, REPLY,
+    Registry, START, Services, World, tools,
 };
 use ivconfig::Config;
 use ivcore::{CallOptions, CallOutcome, RecordId, Schema, SessionId};
@@ -55,7 +55,7 @@ profile time {
                 Registry::builtin()
                     .link(&config.profiles["time"], &config.root)
                     .unwrap()
-                    .instantiate(None)
+                    .instantiate(None, &ProviderPath::default())
                     .unwrap(),
             ],
         },
@@ -392,7 +392,7 @@ profile time {
                 Registry::builtin()
                     .link(&config.profiles["time"], &config.root)
                     .unwrap()
-                    .instantiate(None)
+                    .instantiate(None, &ProviderPath::default())
                     .unwrap(),
             ],
         },
@@ -704,7 +704,7 @@ profile files {{
                 Registry::builtin()
                     .link(&config.profiles["files"], &config.root)
                     .unwrap()
-                    .instantiate(None)
+                    .instantiate(None, &ProviderPath::default())
                     .unwrap(),
             ],
         },

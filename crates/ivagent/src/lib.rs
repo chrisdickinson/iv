@@ -10,6 +10,7 @@ pub mod facilitator;
 pub mod interface;
 pub mod store;
 pub mod template;
+pub mod text;
 pub mod tools;
 pub mod world;
 
@@ -21,6 +22,7 @@ pub use interface::{
 };
 pub use store::{AgentEvent, ConversationStore, Entry, MemoryStore, NewConversation, Session};
 pub use template::{Template, TemplateError};
+pub use text::{Parameters, ProviderPath, Text};
 pub use world::{AllowAll, Proxy, Tool, ToolImpl, ToolProfile, Verdict, World};
 
 /// What facilitators need from their surroundings.
