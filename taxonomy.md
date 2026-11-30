@@ -152,6 +152,8 @@ Terminal Action per exit requirement tool, named after that tool, whose input
 schema is the tool's parameter schema. The agent's outputs are therefore named
 after its exit tools. An agent without an exit requirement has a single
 Terminal Action, `reply`, carrying the final assistant message as `{text}`.
+Terminal schemas carry the exit tools' fallback descriptions; the
+Facilitator, linked for its provider, carries the resolved **Text**.
 
 From a certain point of view, an agent is a sort of virtual machine (in the
 tradition of an OS process), a set of instructions which execute towards an
@@ -321,6 +323,11 @@ An action implemented directly in code rather than by an internal patch. It
 declares its input schema, outputs, and behavior, and runs as a task when
 activated. The Facilitator is an intrinsic.
 
+A patch that is data names its intrinsics, e.g. `iv:render` and
+`iv:facilitator`, with their arguments as JSON. Linking looks each name up in
+a registry and constructs the intrinsic from its arguments and what it links
+against: providers, linked **Tool Profiles**, and other agents' patches.
+
 ---
 
 ## MCP Server
@@ -368,6 +375,11 @@ definition of new patches.
 A patch's interface is its named **Hooks** (inputs) and named **Terminal
 Actions** (outputs). Callers depend only on these names and schemas, so the
 patch's internals may change without breaking them.
+
+A patch spec is a patch as data: nodes, with intrinsics named rather than
+held, and edges. Linking a spec builds the patch; a patch whose intrinsics
+were all linked by name serializes back to its spec. A patch with an
+intrinsic built in code isn't data.
 
 ---
 

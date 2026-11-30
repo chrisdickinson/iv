@@ -14,11 +14,11 @@ use ivcore::schema::Kind;
 use ivcore::{Schema, SchemaError};
 use ivllm::ToolDefinition;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
 
 use crate::template::{Template, TemplateError};
 use crate::text::{Parameters, ProviderPath, Text};
-use crate::tools;
 use crate::world::{Tool, ToolImpl, ToolProfile};
 
 // MARK: Specs
@@ -164,6 +164,21 @@ impl fmt::Display for Rename {
     }
 }
 
+/// Serializes as the pattern.
+impl Serialize for Rename {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for Rename {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
 // MARK: Factories
 
 /// What a factory is asked to build.
@@ -230,51 +245,16 @@ where
     }
 }
 
-/// Factories by interface name.
-#[derive(Clone, Default)]
-pub struct Registry {
-    factories: IndexMap<String, Arc<dyn Factory>>,
-}
-
-impl fmt::Debug for Registry {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_set().entries(self.factories.keys()).finish()
-    }
-}
-
-impl Registry {
-    /// Returns a registry of the built-in factories: `fs`, `command`, and
-    /// `time`.
-    pub fn builtin() -> Self {
-        let mut registry = Self::default();
-        registry
-            .register("fs", tools::fs::provide)
-            .register("command", tools::command::provide)
-            .register("time", tools::time::provide);
-        registry
-    }
-
-    pub fn register(
-        &mut self,
-        interface: impl Into<String>,
-        factory: impl Factory + 'static,
-    ) -> &mut Self {
-        self.factories.insert(interface.into(), Arc::new(factory));
-        self
-    }
-
-    /// Builds `profile`'s tools with the factory for its interface and checks
-    /// them against the interface.
-    pub fn link(&self, profile: &ProfileSpec, base: &Path) -> Result<Linked, ProfileError> {
+impl Linked {
+    /// Builds `profile`'s tools with `factory`, the factory for its
+    /// interface, and checks them against the interface.
+    pub fn link(
+        factory: &dyn Factory,
+        profile: &ProfileSpec,
+        base: &Path,
+    ) -> Result<Self, ProfileError> {
         let selected = profile.check()?;
         let interface = &profile.interface;
-        let factory =
-            self.factories
-                .get(&interface.name)
-                .ok_or_else(|| ProfileError::NoFactory {
-                    profile: profile.name.clone(),
-                    interface: interface.name.clone(),
-                })?;
         let names: Vec<&str> = selected.iter().map(|tool| tool.name.as_str()).collect();
         let provided = factory
             .provide(&Request {
@@ -304,7 +284,7 @@ impl Registry {
                     .expect("satisfaction checks every selected tool is provided")
             })
             .collect();
-        Ok(Linked {
+        Ok(Self {
             profile: profile.clone(),
             implementations,
         })

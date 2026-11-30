@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use indexmap::{IndexMap, IndexSet};
 use ivagent::{
-    Interface, Parameters, ProfileSpec, ProviderPath, Rename, Selection, Template, Text, ToolSpec,
+    ExitSpec, Interface, Parameters, ProfileSpec, ProviderPath, Rename, Selection, Template, Text,
+    ToolSpec, WorldEntry,
 };
 use ivcore::Schema;
 use ivcore::schema::{Kind, Object};
@@ -14,9 +15,7 @@ use ivllm::SendReasoning;
 use kdl::{KdlDocument, KdlNode, KdlValue};
 use serde_json::{Map, Number, Value};
 
-use crate::{
-    AgentConfig, Config, ConfigError, ExitConfig, ProviderConfig, ProviderKind, WorldEntry,
-};
+use crate::{AgentConfig, Config, ConfigError, ProviderConfig, ProviderKind};
 
 /// The interfaces of the built-in tools.
 const PRELUDE: &str = include_str!("std.kdl");
@@ -291,13 +290,13 @@ impl Source<'_> {
                     );
                 }
             };
-        let mut variants: Vec<(ProviderPath, String)> = Vec::new();
+        let mut variants: IndexMap<ProviderPath, String> = IndexMap::new();
         for child in node.iter_children() {
             let path: ProviderPath =
                 child.name().value().parse().map_err(|error| {
                     self.error(child, format!("{owner}: `{key}` variant: {error}"))
                 })?;
-            if variants.iter().any(|(existing, _)| *existing == path) {
+            if variants.contains_key(&path) {
                 return Err(self.error(
                     child,
                     format!("{owner}: `{key}` has two variants for `{path}`"),
@@ -308,7 +307,8 @@ impl Source<'_> {
                     self.error(child, format!("{owner}: a `{key}` variant takes only text"))
                 );
             }
-            variants.push((path, self.string(child)?));
+            let text = self.string(child)?;
+            variants.insert(path, text);
         }
         if fallback.is_none() && variants.is_empty() {
             return Err(self.error(
@@ -861,7 +861,7 @@ impl Source<'_> {
                     WorldEntry::Agent {
                         agent: self.name(child)?,
                         name: prop("as")?,
-                        description: prop("description")?,
+                        description: prop("description")?.map(Text::plain),
                     }
                 }
                 other => {
@@ -879,7 +879,7 @@ impl Source<'_> {
         Ok(entries)
     }
 
-    pub(crate) fn exit(&self, node: &KdlNode, agent: &str) -> Result<ExitConfig, ConfigError> {
+    pub(crate) fn exit(&self, node: &KdlNode, agent: &str) -> Result<ExitSpec, ConfigError> {
         let name = self.name(node)?;
         let owner = format!("{agent} exit `{name}`");
         for child in node.iter_children() {
@@ -892,7 +892,7 @@ impl Source<'_> {
                 }
             }
         }
-        Ok(ExitConfig {
+        Ok(ExitSpec {
             description: self
                 .child_text(node, "description", &owner)?
                 .unwrap_or_default(),

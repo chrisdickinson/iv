@@ -4,8 +4,10 @@
 use std::fmt;
 use std::str::FromStr;
 
+use indexmap::IndexMap;
 use ivcore::Schema;
 use ivcore::schema::Kind;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// Names a provider family, model, and version as `:`-separated segments,
 /// e.g. `anthropic:claude:opus:5.5`. Segments compare as exact strings.
@@ -37,6 +39,20 @@ impl fmt::Display for ProviderPath {
     }
 }
 
+impl Serialize for ProviderPath {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for ProviderPath {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
 impl ProviderPath {
     /// Returns whether this path is a segment-wise prefix of `other`, e.g.
     /// `anthropic:claude` of `anthropic:claude:opus:5.5`.
@@ -48,10 +64,12 @@ impl ProviderPath {
 /// Text with a fallback and variants keyed by provider path. The variant
 /// whose key is the longest prefix of the bound provider's path wins; the
 /// fallback applies when none matches.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Text<T = String> {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback: Option<T>,
-    pub variants: Vec<(ProviderPath, T)>,
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub variants: IndexMap<ProviderPath, T>,
 }
 
 impl<T: Default> Default for Text<T> {
@@ -71,7 +89,7 @@ impl<T> Text<T> {
     pub fn plain(value: T) -> Self {
         Self {
             fallback: Some(value),
-            variants: Vec::new(),
+            variants: IndexMap::new(),
         }
     }
 
@@ -88,9 +106,7 @@ impl<T> Text<T> {
 
     /// Returns the fallback, if any, then every variant.
     pub fn values(&self) -> impl Iterator<Item = &T> {
-        self.fallback
-            .iter()
-            .chain(self.variants.iter().map(|(_, value)| value))
+        self.fallback.iter().chain(self.variants.values())
     }
 
     pub fn try_map<U, E>(self, mut f: impl FnMut(T) -> Result<U, E>) -> Result<Text<U>, E> {
@@ -106,12 +122,13 @@ impl<T> Text<T> {
 }
 
 /// A parameter schema whose descriptions may vary by provider path.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Parameters {
     /// The schema, with plain descriptions.
     pub schema: Schema,
     /// Descriptions that vary, by the path of parameter names leading to
     /// each, e.g. `["meta", "name"]`. Array items are passed through.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub descriptions: Vec<(Vec<String>, Text)>,
 }
 
@@ -163,11 +180,11 @@ mod tests {
     fn test_longest_matching_variant_wins() {
         let text = Text {
             fallback: Some("default"),
-            variants: vec![
+            variants: IndexMap::from([
                 ("anthropic".parse().unwrap(), "anthropic"),
                 ("anthropic:claude:opus:5.5".parse().unwrap(), "opus"),
                 ("openai:gpt".parse().unwrap(), "gpt"),
-            ],
+            ]),
         };
         let resolve = |path: &str| text.resolve(&path.parse().unwrap()).copied();
         assert_eq!(resolve("anthropic:claude:opus:5.5"), Some("opus"));
@@ -179,7 +196,7 @@ mod tests {
     fn test_segments_compare_exactly() {
         let text = Text {
             fallback: None,
-            variants: vec![("anthropic:claude:opus:5".parse().unwrap(), "opus 5")],
+            variants: IndexMap::from([("anthropic:claude:opus:5".parse().unwrap(), "opus 5")]),
         };
         assert_eq!(
             text.resolve(&"anthropic:claude:opus:5.5".parse().unwrap()),
@@ -213,7 +230,10 @@ mod tests {
                 vec!["items".to_owned(), "id".to_owned()],
                 Text {
                     fallback: None,
-                    variants: vec![("openai".parse().unwrap(), "The item's id.".to_owned())],
+                    variants: IndexMap::from([(
+                        "openai".parse().unwrap(),
+                        "The item's id.".to_owned(),
+                    )]),
                 },
             )],
         };

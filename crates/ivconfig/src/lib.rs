@@ -2,21 +2,22 @@
 //! into runnable patches.
 //!
 //! A profile names an interface, from the prelude (`std.kdl`) or the
-//! document. Assembly links each profile to an implementation registered for
-//! its interface, checking that the implementation satisfies it.
+//! document. Each agent becomes an [`AgentSpec`], whose patch is data that
+//! names its intrinsics. Assembly links each profile to an implementation
+//! registered for its interface, checking that the implementation satisfies
+//! it, then links each agent's patch.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use indexmap::{IndexMap, IndexSet};
 use ivagent::interface::ProfileError;
-use ivagent::tools;
 use ivagent::{
-    Agent, AgentError, Interface, Linked, Parameters, ProfileSpec, ProviderPath, Registry, Rename,
-    START, Services, Template, Text, ToolProfile, World,
+    AgentSpec, ExitSpec, Interface, LinkContext, ProfileSpec, ProviderBinding, ProviderPath,
+    Registry, Services, Template, Text, WorldEntry,
 };
-use ivcore::Patch;
-use ivllm::{OpenAiCompatible, OpenAiConfig, Provider, SendReasoning, ToolDefinition};
+use ivcore::{LinkError, Patch};
+use ivllm::{OpenAiCompatible, OpenAiConfig, Provider, SendReasoning};
 
 mod parse;
 
@@ -66,39 +67,15 @@ pub struct AgentConfig {
     /// The prompt template; the agent's input schema is inferred from it,
     /// and every variant infers the same one.
     pub prompt: Text<Template>,
-    /// What the agent can use: profiles and other agents.
+    /// What the agent can use: profiles and other agents. An agent entry's
+    /// description is its `description=` override, if any.
     pub world: Vec<WorldEntry>,
     /// The exit requirement: tools the agent must conclude by calling.
-    pub exits: Vec<ExitConfig>,
+    pub exits: Vec<ExitSpec>,
     pub max_turns: usize,
     /// Describes the agent to callers that use it as a tool, resolved for
     /// each caller's provider.
     pub description: Option<Text>,
-}
-
-/// One item in an agent's `world { }` block.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum WorldEntry {
-    /// A profile's tools, renamed by `as=` for this use.
-    Profile {
-        profile: String,
-        rename: Option<Rename>,
-    },
-    /// One tool that calls an agent, making it a subagent. The tool is named
-    /// after the agent unless `as=` names it, and `description=` overrides
-    /// the agent's description.
-    Agent {
-        agent: String,
-        name: Option<String>,
-        description: Option<String>,
-    },
-}
-
-#[derive(Clone, Debug)]
-pub struct ExitConfig {
-    pub name: String,
-    pub description: Text,
-    pub parameters: Parameters,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -114,26 +91,16 @@ pub enum ConfigError {
     NoAgents,
     #[error("unknown agent `{0}`")]
     UnknownAgent(String),
-    #[error("agent `{agent}` uses unknown provider `{provider}`")]
-    UnknownProvider { agent: String, provider: String },
-    #[error("agent `{agent}` uses unknown profile `{profile}`")]
-    UnknownProfile { agent: String, profile: String },
     #[error("agent `{agent}` uses unknown agent `{callee}`")]
     UnknownCallee { agent: String, callee: String },
     #[error("provider `{provider}` reads its API key from `{var}`, which is not set")]
     MissingKey { provider: String, var: String },
-    #[error("agent `{agent}`: {what} has no variant for provider path `{path}` and no fallback")]
-    NoVariant {
-        agent: String,
-        what: String,
-        path: ProviderPath,
-    },
     #[error("agents call each other in a cycle: {0}")]
     Cycle(String),
     #[error(transparent)]
     Profile(#[from] ProfileError),
     #[error("agent `{agent}`: {source}")]
-    Agent { agent: String, source: AgentError },
+    Link { agent: String, source: LinkError },
 }
 
 impl Config {
@@ -156,6 +123,48 @@ impl Config {
             .unwrap_or_else(|| PathBuf::from("."));
         Ok(config)
     }
+
+    /// Returns each agent as data. An agent used as a tool without a
+    /// `description=` is described by its own `description`.
+    pub fn agent_specs(&self) -> Result<IndexMap<String, AgentSpec>, ConfigError> {
+        let mut specs = IndexMap::with_capacity(self.agents.len());
+        for (name, agent) in &self.agents {
+            let mut world = agent.world.clone();
+            for entry in &mut world {
+                let WorldEntry::Agent {
+                    agent: callee,
+                    description,
+                    ..
+                } = entry
+                else {
+                    continue;
+                };
+                let callee_config =
+                    self.agents
+                        .get(callee)
+                        .ok_or_else(|| ConfigError::UnknownCallee {
+                            agent: name.clone(),
+                            callee: callee.clone(),
+                        })?;
+                if description.is_none() {
+                    description.clone_from(&callee_config.description);
+                }
+            }
+            specs.insert(
+                name.clone(),
+                AgentSpec {
+                    name: name.clone(),
+                    provider: agent.provider.clone(),
+                    system: agent.system.clone(),
+                    prompt: agent.prompt.clone(),
+                    world,
+                    exits: agent.exits.clone(),
+                    max_turns: agent.max_turns,
+                },
+            );
+        }
+        Ok(specs)
+    }
 }
 
 /// The agents a configuration describes, built into patches.
@@ -165,9 +174,10 @@ pub struct Runtime {
     pub default_agent: String,
 }
 
-/// Builds every configured agent, linking each profile to the factory
-/// `registry` holds for its interface. Agents used as tools by other agents
-/// are built first; cycles are rejected.
+/// Builds every configured agent: links each profile to the factory
+/// `registry` holds for its interface, then links each agent's patch against
+/// the providers, the profiles, and the agents it calls, which are linked
+/// first. Cycles are rejected.
 pub fn assemble(
     config: &Config,
     services: &Services,
@@ -176,27 +186,32 @@ pub fn assemble(
     let mut providers = IndexMap::new();
     for (name, provider) in &config.providers {
         providers.insert(
-            name.as_str(),
-            (build_provider(name, &provider.kind)?, &provider.path),
+            name.clone(),
+            ProviderBinding {
+                provider: build_provider(name, &provider.kind)?,
+                path: provider.path.clone(),
+            },
         );
     }
-    let mut linked = IndexMap::new();
+    let mut profiles = IndexMap::new();
     for (name, profile) in &config.profiles {
-        linked.insert(name.as_str(), registry.link(profile, &config.root)?);
+        profiles.insert(name.clone(), registry.link_profile(profile, &config.root)?);
     }
-    let mut assembler = Assembler {
-        config,
+    let specs = config.agent_specs()?;
+    let mut linker = Linker {
+        registry,
         services,
         providers,
-        linked,
-        built: IndexMap::new(),
+        profiles,
+        specs: &specs,
+        linked: IndexMap::new(),
         visiting: IndexSet::new(),
     };
-    for name in config.agents.keys() {
-        assembler.agent(name)?;
+    for name in specs.keys() {
+        linker.agent(name)?;
     }
     let default_agent = match &config.default_agent {
-        Some(name) if assembler.built.contains_key(name) => name.clone(),
+        Some(name) if linker.linked.contains_key(name) => name.clone(),
         Some(name) => return Err(ConfigError::UnknownAgent(name.clone())),
         None => config
             .agents
@@ -205,10 +220,10 @@ pub fn assemble(
             .cloned()
             .ok_or(ConfigError::NoAgents)?,
     };
-    // Report agents in configuration order rather than build order.
+    // Report agents in configuration order rather than link order.
     let mut agents = IndexMap::new();
     for name in config.agents.keys() {
-        agents.insert(name.clone(), assembler.built[name].clone());
+        agents.insert(name.clone(), linker.linked[name].clone());
     }
     Ok(Runtime {
         agents,
@@ -250,19 +265,20 @@ fn build_provider(name: &str, kind: &ProviderKind) -> Result<Arc<dyn Provider>, 
     }
 }
 
-struct Assembler<'a> {
-    config: &'a Config,
+/// Links agents in dependency order.
+struct Linker<'a> {
+    registry: &'a Registry,
     services: &'a Services,
-    /// Each provider, with the path its agents' text is resolved for.
-    providers: IndexMap<&'a str, (Arc<dyn Provider>, &'a ProviderPath)>,
-    linked: IndexMap<&'a str, Linked>,
-    built: IndexMap<String, Arc<Patch>>,
+    providers: IndexMap<String, ProviderBinding>,
+    profiles: IndexMap<String, ivagent::Linked>,
+    specs: &'a IndexMap<String, AgentSpec>,
+    linked: IndexMap<String, Arc<Patch>>,
     visiting: IndexSet<String>,
 }
 
-impl Assembler<'_> {
+impl Linker<'_> {
     fn agent(&mut self, name: &str) -> Result<Arc<Patch>, ConfigError> {
-        if let Some(patch) = self.built.get(name) {
+        if let Some(patch) = self.linked.get(name) {
             return Ok(patch.clone());
         }
         if !self.visiting.insert(name.to_owned()) {
@@ -270,119 +286,31 @@ impl Assembler<'_> {
             chain.push(name);
             return Err(ConfigError::Cycle(chain.join(" -> ")));
         }
-        let config = self
-            .config
-            .agents
+        let specs = self.specs;
+        let spec = specs
             .get(name)
             .ok_or_else(|| ConfigError::UnknownAgent(name.to_owned()))?;
-        let (provider, path) = self
-            .providers
-            .get(config.provider.as_str())
-            .cloned()
-            .ok_or_else(|| ConfigError::UnknownProvider {
-                agent: name.to_owned(),
-                provider: config.provider.clone(),
-            })?;
-        let no_variant = |what: String| ConfigError::NoVariant {
-            agent: name.to_owned(),
-            what,
-            path: path.clone(),
-        };
-        let system = config
-            .system
-            .resolve(path)
-            .ok_or_else(|| no_variant("`system`".to_owned()))?;
-        let prompt = config
-            .prompt
-            .resolve(path)
-            .ok_or_else(|| no_variant("`prompt`".to_owned()))?;
-        let mut exits = Vec::with_capacity(config.exits.len());
-        for exit in &config.exits {
-            exits.push(ToolDefinition {
-                name: exit.name.clone(),
-                description: exit
-                    .description
-                    .resolve(path)
-                    .ok_or_else(|| no_variant(format!("exit `{}` description", exit.name)))?
-                    .clone(),
-                parameters: exit.parameters.resolve(path).map_err(|parameter| {
-                    no_variant(format!("exit `{}` parameter `{parameter}`", exit.name))
-                })?,
-            });
+        for entry in &spec.world {
+            if let WorldEntry::Agent { agent: callee, .. } = entry {
+                self.agent(callee)?;
+            }
         }
-        let mut profiles = Vec::with_capacity(config.world.len());
-        for entry in &config.world {
-            profiles.push(self.entry(name, path, entry)?);
-        }
-        let agent = Agent {
-            name: name.to_owned(),
-            provider,
-            system: system.clone(),
-            prompt: prompt.clone(),
-            world: World { profiles },
-            exits,
-            max_turns: config.max_turns,
+        let ctx = LinkContext {
+            services: self.services,
+            providers: &self.providers,
+            profiles: &self.profiles,
+            agents: &self.linked,
         };
-        let patch = agent
-            .build(self.services.clone())
-            .map_err(|source| ConfigError::Agent {
+        let patch = self
+            .registry
+            .link_patch(&spec.patch(), &ctx)
+            .map_err(|source| ConfigError::Link {
                 agent: name.to_owned(),
                 source,
             })?;
         self.visiting.shift_remove(name);
-        self.built.insert(name.to_owned(), patch.clone());
+        self.linked.insert(name.to_owned(), patch.clone());
         Ok(patch)
-    }
-
-    /// Returns the tool profile `agent`, bound to a provider at `path`, gets
-    /// for one item of its world.
-    fn entry(
-        &mut self,
-        agent: &str,
-        path: &ProviderPath,
-        entry: &WorldEntry,
-    ) -> Result<ToolProfile, ConfigError> {
-        match entry {
-            WorldEntry::Profile { profile, rename } => {
-                let linked = self.linked.get(profile.as_str()).ok_or_else(|| {
-                    ConfigError::UnknownProfile {
-                        agent: agent.to_owned(),
-                        profile: profile.clone(),
-                    }
-                })?;
-                Ok(linked.instantiate(rename.as_ref(), path)?)
-            }
-            WorldEntry::Agent {
-                agent: callee,
-                name,
-                description,
-            } => {
-                let Some(callee_config) = self.config.agents.get(callee) else {
-                    return Err(ConfigError::UnknownCallee {
-                        agent: agent.to_owned(),
-                        callee: callee.clone(),
-                    });
-                };
-                let description = match (description, &callee_config.description) {
-                    (Some(description), _) => description.clone(),
-                    (None, Some(text)) => text
-                        .resolve(path)
-                        .ok_or_else(|| ConfigError::NoVariant {
-                            agent: agent.to_owned(),
-                            what: format!("the description of agent `{callee}`"),
-                            path: path.clone(),
-                        })?
-                        .clone(),
-                    (None, None) => format!("Delegates to the `{callee}` agent."),
-                };
-                let patch = self.agent(callee)?;
-                let tool = name.as_deref().unwrap_or(callee);
-                Ok(
-                    tools::patch::profile(tool, description, patch, START.into())
-                        .expect("every agent's patch has a `start` hook"),
-                )
-            }
-        }
     }
 }
 
@@ -394,7 +322,9 @@ mod tests {
     use ivagent::{AllowAll, MemoryStore, ProviderPath, Registry, Services, World, tools};
     use serde_json::json;
 
-    use super::{Config, ConfigError, WorldEntry, assemble};
+    use ivcore::PatchSpec;
+
+    use super::{Config, ConfigError, Text, WorldEntry, assemble};
 
     // MARK: Linking
 
@@ -494,7 +424,7 @@ profile reader {
         )
         .unwrap();
         let linked = Registry::builtin()
-            .link(&config.profiles["reader"], &config.root)
+            .link_profile(&config.profiles["reader"], &config.root)
             .unwrap();
         let profile = linked.instantiate(None, &ProviderPath::default()).unwrap();
         let instructions = profile.instructions.clone().unwrap();
@@ -526,7 +456,7 @@ profile deps {
         )
         .unwrap();
         let linked = Registry::builtin()
-            .link(&config.profiles["deps"], &config.root)
+            .link_profile(&config.profiles["deps"], &config.root)
             .unwrap();
         let profile = linked
             .instantiate(Some(&"deps_*".parse().unwrap()), &ProviderPath::default())
@@ -562,7 +492,7 @@ profile workspace {
         )
         .unwrap();
         let linked = Registry::builtin()
-            .link(&config.profiles["workspace"], &config.root)
+            .link_profile(&config.profiles["workspace"], &config.root)
             .unwrap();
         let instructions = linked
             .instantiate(None, &ProviderPath::default())
@@ -600,7 +530,7 @@ profile cargo {
             json!({"root": ".", "allow": ["cargo check", "cargo test"]})
         );
         let linked = Registry::builtin()
-            .link(&config.profiles["cargo"], &config.root)
+            .link_profile(&config.profiles["cargo"], &config.root)
             .unwrap();
         let profile = linked.instantiate(None, &ProviderPath::default()).unwrap();
         assert_eq!(
@@ -658,7 +588,7 @@ agent a {
                 WorldEntry::Agent {
                     agent: "b".to_owned(),
                     name: Some("ask".to_owned()),
-                    description: Some("Asks b.".to_owned()),
+                    description: Some(Text::plain("Asks b.".to_owned())),
                 },
             ]
         );
@@ -847,14 +777,22 @@ agent researcher {
             proxy: Arc::new(AllowAll),
         };
         let runtime = assemble(&config, &services, &Registry::builtin()).unwrap();
-        let (_, report) = runtime.agents["researcher"]
-            .terminals()
-            .find(|(terminal, _)| terminal.as_str() == "report")
-            .unwrap();
-        let report = serde_json::to_value(report).unwrap();
+        let patch = &runtime.agents["researcher"];
+        // The image is provider-agnostic: terminals keep the fallbacks, and
+        // the facilitator, linked for the provider, carries the variants.
+        let terminal = |id: &str| {
+            let (_, schema) = patch.terminals().find(|(t, _)| t.as_str() == id).unwrap();
+            serde_json::to_value(schema).unwrap()
+        };
+        let facilitator = patch.node(&"facilitator".into()).unwrap();
+        let report = serde_json::to_value(&facilitator.outputs["report"]).unwrap();
         assert_eq!(
             report["properties"]["answer"]["description"],
             "The answer, in at most three sentences."
+        );
+        assert_eq!(
+            terminal("report")["properties"]["answer"]["description"],
+            "The answer, in a few sentences."
         );
         assert_eq!(
             report["properties"]["sources"]["description"],
@@ -890,7 +828,8 @@ agent a {
         let error = assemble(&config, &services, &Registry::builtin()).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "agent `a`: `system` has no variant for provider path `openai:gpt` and no fallback"
+            "agent `a`: node `facilitator` (`iv:facilitator`): `system` has no variant for \
+             provider path `openai:gpt` and no fallback"
         );
     }
 
@@ -918,7 +857,7 @@ profile clock {
         let mut registry = Registry::builtin();
         registry.register("clock", tools::time::provide);
         let linked = registry
-            .link(&config.profiles["clock"], &config.root)
+            .link_profile(&config.profiles["clock"], &config.root)
             .unwrap();
         let profile = linked
             .instantiate(
@@ -999,5 +938,55 @@ agent a {
         };
         let runtime = assemble(&config, &services, &Registry::builtin()).unwrap();
         assert!(runtime.agents.contains_key(&runtime.default_agent));
+    }
+
+    // MARK: Patches as data
+
+    #[test]
+    fn test_assembled_patches_are_their_specs() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../iv.kdl");
+        let config = Config::load(&path).unwrap();
+        let services = Services {
+            store: Arc::new(MemoryStore::default()),
+            events: tokio::sync::broadcast::channel(1).0,
+            proxy: Arc::new(AllowAll),
+        };
+        let runtime = assemble(&config, &services, &Registry::builtin()).unwrap();
+        let specs = config.agent_specs().unwrap();
+        for (name, patch) in &runtime.agents {
+            let spec = specs[name].patch();
+            assert_eq!(patch.spec().unwrap(), spec, "{name}");
+            let json = serde_json::to_value(&**patch).unwrap();
+            assert_eq!(serde_json::from_value::<PatchSpec>(json).unwrap(), spec);
+        }
+    }
+
+    #[test]
+    fn test_unregistered_intrinsic_fails_assemble() {
+        let config = Config::parse(
+            r#"
+provider local {
+    kind "openai"
+    base_url "http://localhost:1234/v1"
+    model "m"
+}
+agent a {
+    provider "local"
+    system "Hi."
+}
+"#,
+            Path::new("iv.kdl"),
+        )
+        .unwrap();
+        let services = Services {
+            store: Arc::new(MemoryStore::default()),
+            events: tokio::sync::broadcast::channel(1).0,
+            proxy: Arc::new(AllowAll),
+        };
+        let error = assemble(&config, &services, &Registry::default()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "agent `a`: node `render` (`iv:render`): no intrinsic named `iv:render` is registered"
+        );
     }
 }

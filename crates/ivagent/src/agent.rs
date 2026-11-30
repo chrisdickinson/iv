@@ -1,21 +1,63 @@
 //! Agents: actions defined by the internal patch
 //! `start → render → facilitator → Terminal Actions`.
+//!
+//! An [`AgentSpec`] is an agent as data. Its patch names its intrinsics,
+//! [`RENDER`] and [`FACILITATOR`], with their arguments; linking constructs
+//! them against a provider, profiles, and the agents it calls. An [`Agent`]
+//! is built directly from live parts instead, e.g. in tests, and its patch
+//! isn't data.
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use ivcore::{ActionContext, BuildError, Emission, Intrinsic, OUT, Patch, Signature};
+use indexmap::IndexMap;
+use ivcore::{
+    ActionContext, BuildError, Emission, Intrinsic, IntrinsicRef, NodeSpec, OUT, Patch, PatchSpec,
+    Signature,
+};
 use ivllm::{Provider, ToolDefinition};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::Services;
-use crate::facilitator::Facilitator;
+use crate::facilitator::{Facilitator, FacilitatorParts, REPLY};
+use crate::interface::{ProfileError, Rename};
+use crate::link::LinkContext;
 use crate::template::Template;
-use crate::world::{DuplicateTool, World};
+use crate::text::{Parameters, ProviderPath, Text};
+use crate::tools;
+use crate::world::{DuplicateTool, ToolProfile, World};
 
 /// The hook every agent is entered through.
 pub const START: &str = "start";
+/// The intrinsic that renders an agent's prompt.
+pub const RENDER: &str = "iv:render";
+/// The intrinsic that drives an agent's conversation.
+pub const FACILITATOR: &str = "iv:facilitator";
 
+#[derive(Debug, thiserror::Error)]
+pub enum AgentError {
+    #[error(transparent)]
+    DuplicateTool(#[from] DuplicateTool),
+    #[error("exit tool `{0}` shadows a tool in the agent's world")]
+    ShadowedExit(String),
+    #[error("unknown provider `{0}`")]
+    UnknownProvider(String),
+    #[error("unknown profile `{0}`")]
+    UnknownProfile(String),
+    #[error("agent `{0}` isn't linked; link the agents an agent calls before it")]
+    UnknownAgent(String),
+    #[error("{what} has no variant for provider path `{path}` and no fallback")]
+    NoVariant { what: String, path: ProviderPath },
+    #[error(transparent)]
+    Profile(#[from] ProfileError),
+    #[error(transparent)]
+    Build(#[from] BuildError),
+}
+
+// MARK: Live agents
+
+/// An agent built from live parts.
 #[derive(Clone)]
 pub struct Agent {
     pub name: String,
@@ -30,44 +72,20 @@ pub struct Agent {
     pub max_turns: usize,
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum AgentError {
-    #[error(transparent)]
-    DuplicateTool(#[from] DuplicateTool),
-    #[error("exit tool `{0}` shadows a tool in the agent's world")]
-    ShadowedExit(String),
-    #[error(transparent)]
-    Build(#[from] BuildError),
-}
-
 impl Agent {
     /// Builds the agent's internal patch.
     pub fn build(self, services: Services) -> Result<Arc<Patch>, AgentError> {
-        let (spec, binding) = self.world.bind()?;
-        if let Some(exit) = self
-            .exits
-            .iter()
-            .find(|exit| spec.find(&exit.name).is_some())
-        {
-            return Err(AgentError::ShadowedExit(exit.name.clone()));
-        }
-        // The context is the system prompt plus every profile's instructions.
-        let system = std::iter::once(self.system.as_str())
-            .chain(spec.instructions.iter().map(String::as_str))
-            .map(str::trim)
-            .filter(|section| !section.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        let facilitator = Facilitator {
-            agent: self.name.as_str().into(),
-            provider: self.provider,
-            system,
-            spec,
-            binding,
-            exits: self.exits,
-            max_turns: self.max_turns,
+        let facilitator = Facilitator::new(
+            FacilitatorParts {
+                agent: &self.name,
+                provider: self.provider,
+                system: &self.system,
+                world: &self.world,
+                exits: self.exits,
+                max_turns: self.max_turns,
+            },
             services,
-        };
+        )?;
         let outputs = facilitator.signature().outputs;
 
         let mut builder = Patch::builder(self.name);
@@ -101,4 +119,234 @@ impl Intrinsic for Render {
         let prompt = self.0.render(&input)?;
         Ok(vec![Emission::new(OUT, json!({"prompt": prompt}))])
     }
+}
+
+// MARK: Agents as data
+
+/// An agent as data.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AgentSpec {
+    pub name: String,
+    /// The provider the agent runs on, by name.
+    pub provider: String,
+    pub system: Text,
+    /// Every variant infers the same input schema, the agent's hook schema.
+    pub prompt: Text<Template>,
+    /// What the agent can use: profiles and other agents.
+    pub world: Vec<WorldEntry>,
+    /// The exit requirement: tools the agent must conclude by calling.
+    pub exits: Vec<ExitSpec>,
+    pub max_turns: usize,
+}
+
+/// One item of an agent's world.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WorldEntry {
+    /// A profile's tools, renamed by `rename` for this use.
+    Profile {
+        profile: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rename: Option<Rename>,
+    },
+    /// One tool that calls an agent, making it a subagent. The tool is named
+    /// after the agent unless `name` is given.
+    Agent {
+        agent: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<Text>,
+    },
+}
+
+/// A tool an agent concludes by calling.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ExitSpec {
+    pub name: String,
+    pub description: Text,
+    pub parameters: Parameters,
+}
+
+/// The arguments of [`RENDER`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct RenderArgs {
+    provider: String,
+    prompt: Text<Template>,
+}
+
+/// The arguments of [`FACILITATOR`]: an agent but its prompt.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct FacilitatorArgs {
+    agent: String,
+    provider: String,
+    system: Text,
+    world: Vec<WorldEntry>,
+    exits: Vec<ExitSpec>,
+    max_turns: usize,
+}
+
+impl AgentSpec {
+    /// Returns the agent's internal patch as data. Its terminals carry the
+    /// exits' fallback descriptions; the facilitator's outputs carry those
+    /// resolved for its provider.
+    pub fn patch(&self) -> PatchSpec {
+        let hook = self
+            .prompt
+            .values()
+            .next()
+            .map(Template::schema)
+            .unwrap_or_default();
+        let render = RenderArgs {
+            provider: self.provider.clone(),
+            prompt: self.prompt.clone(),
+        };
+        let facilitator = FacilitatorArgs {
+            agent: self.name.clone(),
+            provider: self.provider.clone(),
+            system: self.system.clone(),
+            world: self.world.clone(),
+            exits: self.exits.clone(),
+            max_turns: self.max_turns,
+        };
+        let intrinsic = |name: &str, args: Value| {
+            NodeSpec::Intrinsic(IntrinsicRef {
+                name: name.to_owned(),
+                args,
+            })
+        };
+        let mut nodes = IndexMap::new();
+        nodes.insert(START.into(), NodeSpec::Hook { schema: hook });
+        nodes.insert("render".into(), intrinsic(RENDER, to_value(&render)));
+        nodes.insert(
+            "facilitator".into(),
+            intrinsic(FACILITATOR, to_value(&facilitator)),
+        );
+        let mut edges = vec![
+            edge(START, OUT, "render"),
+            edge("render", OUT, "facilitator"),
+        ];
+        let terminals = if self.exits.is_empty() {
+            vec![(REPLY.to_owned(), Facilitator::reply_schema())]
+        } else {
+            self.exits
+                .iter()
+                .map(|exit| (exit.name.clone(), exit.parameters.schema.clone()))
+                .collect()
+        };
+        for (terminal, schema) in terminals {
+            edges.push(edge("facilitator", &terminal, &terminal));
+            nodes.insert(terminal.into(), NodeSpec::Terminal { schema });
+        }
+        PatchSpec {
+            name: self.name.as_str().into(),
+            nodes,
+            edges,
+        }
+    }
+}
+
+fn edge(from: &str, output: &str, to: &str) -> ivcore::Edge {
+    ivcore::Edge {
+        from: from.into(),
+        output: output.into(),
+        to: to.into(),
+    }
+}
+
+fn to_value(args: &impl Serialize) -> Value {
+    serde_json::to_value(args).expect("intrinsic arguments serialize to JSON")
+}
+
+// MARK: Intrinsic factories
+
+/// Constructs [`RENDER`]: the prompt variant for the agent's provider.
+pub(crate) fn render(args: &Value, ctx: &LinkContext<'_>) -> anyhow::Result<Arc<dyn Intrinsic>> {
+    let args: RenderArgs = serde_json::from_value(args.clone())?;
+    let path = &ctx.provider(&args.provider)?.path;
+    let prompt = args
+        .prompt
+        .resolve(path)
+        .ok_or_else(|| AgentError::NoVariant {
+            what: "`prompt`".to_owned(),
+            path: path.clone(),
+        })?;
+    Ok(Arc::new(Render(prompt.clone())))
+}
+
+/// Constructs [`FACILITATOR`]: resolves the agent's text for its provider
+/// and gathers its world from linked profiles and agents.
+pub(crate) fn facilitator(
+    args: &Value,
+    ctx: &LinkContext<'_>,
+) -> anyhow::Result<Arc<dyn Intrinsic>> {
+    let args: FacilitatorArgs = serde_json::from_value(args.clone())?;
+    let binding = ctx.provider(&args.provider)?;
+    let path = &binding.path;
+    let no_variant = |what: String| AgentError::NoVariant {
+        what,
+        path: path.clone(),
+    };
+    let system = args
+        .system
+        .resolve(path)
+        .ok_or_else(|| no_variant("`system`".to_owned()))?;
+    let mut exits = Vec::with_capacity(args.exits.len());
+    for exit in &args.exits {
+        exits.push(ToolDefinition {
+            name: exit.name.clone(),
+            description: exit
+                .description
+                .resolve(path)
+                .ok_or_else(|| no_variant(format!("exit `{}` description", exit.name)))?
+                .clone(),
+            parameters: exit.parameters.resolve(path).map_err(|parameter| {
+                no_variant(format!("exit `{}` parameter `{parameter}`", exit.name))
+            })?,
+        });
+    }
+    let mut profiles: Vec<ToolProfile> = Vec::with_capacity(args.world.len());
+    for entry in &args.world {
+        profiles.push(match entry {
+            WorldEntry::Profile { profile, rename } => ctx
+                .profiles
+                .get(profile)
+                .ok_or_else(|| AgentError::UnknownProfile(profile.clone()))?
+                .instantiate(rename.as_ref(), path)
+                .map_err(AgentError::from)?,
+            WorldEntry::Agent {
+                agent,
+                name,
+                description,
+            } => {
+                let patch = ctx
+                    .agents
+                    .get(agent)
+                    .ok_or_else(|| AgentError::UnknownAgent(agent.clone()))?;
+                let description = match description {
+                    Some(text) => text
+                        .resolve(path)
+                        .ok_or_else(|| no_variant(format!("the description of agent `{agent}`")))?
+                        .clone(),
+                    None => format!("Delegates to the `{agent}` agent."),
+                };
+                let tool = name.as_deref().unwrap_or(agent);
+                tools::patch::profile(tool, description, patch.clone(), START.into())
+                    .expect("every agent's patch has a `start` hook")
+            }
+        });
+    }
+    let world = World { profiles };
+    let facilitator = Facilitator::new(
+        FacilitatorParts {
+            agent: &args.agent,
+            provider: binding.provider.clone(),
+            system,
+            world: &world,
+            exits,
+            max_turns: args.max_turns,
+        },
+        ctx.services.clone(),
+    )?;
+    Ok(Arc::new(facilitator))
 }

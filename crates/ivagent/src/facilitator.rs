@@ -14,8 +14,9 @@ use ivllm::{
 use serde_json::{Value, json};
 
 use crate::Services;
+use crate::agent::AgentError;
 use crate::store::{AgentEvent, NewConversation};
-use crate::world::{Verdict, WorldBinding, WorldSpec};
+use crate::world::{Verdict, World, WorldBinding, WorldSpec};
 
 /// The output of an agent without an exit requirement.
 pub const REPLY: &str = "reply";
@@ -40,7 +41,48 @@ pub struct Facilitator {
     pub(crate) services: Services,
 }
 
+/// What a facilitator is built from: everything about an agent but its
+/// prompt, which Render handles.
+pub struct FacilitatorParts<'a> {
+    pub agent: &'a str,
+    pub provider: Arc<dyn Provider>,
+    pub system: &'a str,
+    pub world: &'a World,
+    pub exits: Vec<ToolDefinition>,
+    pub max_turns: usize,
+}
+
 impl Facilitator {
+    /// Binds the world in `parts`, whose profiles' instructions follow the
+    /// system prompt. Fails if two profiles define the same tool or an exit
+    /// shadows a tool.
+    pub fn new(parts: FacilitatorParts<'_>, services: Services) -> Result<Self, AgentError> {
+        let (spec, binding) = parts.world.bind()?;
+        if let Some(exit) = parts
+            .exits
+            .iter()
+            .find(|exit| spec.find(&exit.name).is_some())
+        {
+            return Err(AgentError::ShadowedExit(exit.name.clone()));
+        }
+        let system = std::iter::once(parts.system)
+            .chain(spec.instructions.iter().map(String::as_str))
+            .map(str::trim)
+            .filter(|section| !section.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        Ok(Self {
+            agent: parts.agent.into(),
+            provider: parts.provider,
+            system,
+            spec,
+            binding,
+            exits: parts.exits,
+            max_turns: parts.max_turns,
+            services,
+        })
+    }
+
     /// Returns the schema of a facilitator's input: a rendered prompt.
     pub fn input_schema() -> Schema {
         Schema::object([("prompt", Schema::string())])

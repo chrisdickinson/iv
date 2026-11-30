@@ -7,6 +7,7 @@ use std::str::FromStr;
 use indexmap::IndexMap;
 use ivcore::Schema;
 use ivcore::schema::{Kind, Object};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -101,6 +102,40 @@ impl FromStr for Template {
             parts.push(Part::Text(rest.to_owned()));
         }
         Ok(Self { parts })
+    }
+}
+
+/// Writes the template's source, normalizing whitespace in substitutions.
+impl fmt::Display for Template {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for part in &self.parts {
+            match part {
+                Part::Text(text) => f.write_str(text)?,
+                Part::Var { path, filters } => {
+                    write!(f, "{{{{{}", path.join("."))?;
+                    for filter in filters {
+                        write!(f, " | {filter}")?;
+                    }
+                    f.write_str("}}")?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Serializes as the template's source.
+impl Serialize for Template {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for Template {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -258,6 +293,18 @@ mod tests {
             template.render(&json!({"a": {}})),
             Err(TemplateError::Missing("a.b".to_owned()))
         );
+    }
+
+    #[test]
+    fn test_round_trips_through_its_source() {
+        let template: Template = "Use {{ allow | code | join }} on {{a.b}} }} {"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            template.to_string(),
+            "Use {{allow | code | join}} on {{a.b}} }} {"
+        );
+        assert_eq!(template.to_string().parse::<Template>().unwrap(), template);
     }
 
     #[test]
