@@ -1,38 +1,67 @@
-//! Configuration: loads `iv.kdl` and assembles providers, worlds, and agents
-//! into runnable patches.
+//! Configuration: builds `iv.kdl` into an image, and loads `runner.kdl`, the
+//! deployment an image is linked against.
 //!
-//! A profile names an interface, from the prelude (`std.kdl`) or the
-//! document. Each agent becomes an [`AgentSpec`], whose patch is data that
-//! names its intrinsics. Assembly links each profile to an implementation
-//! registered for its interface, checking that the implementation satisfies
-//! it, then links each agent's patch.
+//! `iv.kdl` says what the harness is. A profile names an interface, from the
+//! prelude (`std.kdl`) or the document; an agent names a provider slot. The
+//! [`build`] validates the graph and emits an [`Image`]. `runner.kdl` says
+//! where the harness runs: the provider filling each slot, the database, and
+//! the root relative profile paths resolve against.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use indexmap::{IndexMap, IndexSet};
 use ivagent::interface::ProfileError;
 use ivagent::{
-    AgentSpec, ExitSpec, Interface, LinkContext, ProfileSpec, ProviderBinding, ProviderPath,
-    Registry, Services, Template, Text, WorldEntry,
+    AgentSpec, Capability, Deployment, ExitSpec, Image, ImageAgent, ImageProfile, Interface,
+    LinkFailure, ProfileSpec, ProviderBinding, ProviderPath, Registry, Runtime, Services, Slot,
+    Template, Text, WorldEntry,
 };
-use ivcore::{LinkError, Patch};
 use ivllm::{OpenAiCompatible, OpenAiConfig, Provider, SendReasoning};
 
 mod parse;
 
+/// What the harness is: `iv.kdl`, parsed.
 #[derive(Clone, Debug)]
 pub struct Config {
-    pub database_url: Option<String>,
     /// The agent the TUI opens with. Defaults to the first agent.
     pub default_agent: Option<String>,
-    pub providers: IndexMap<String, ProviderConfig>,
+    /// Provider requirement slots, with the requirements they declare.
+    pub slots: IndexMap<String, Slot>,
     /// The prelude's interfaces, then the document's.
     pub interfaces: IndexMap<String, Arc<Interface>>,
     pub profiles: IndexMap<String, ProfileSpec>,
     pub agents: IndexMap<String, AgentConfig>,
-    /// The directory relative paths are resolved against.
+}
+
+#[derive(Clone, Debug)]
+pub struct AgentConfig {
+    /// The provider slot the agent runs on.
+    pub provider: String,
+    pub system: Text,
+    /// The prompt template; the agent's input schema is inferred from it,
+    /// and every variant infers the same one.
+    pub prompt: Text<Template>,
+    /// What the agent can use: profiles and other agents. An agent entry's
+    /// description is its `description=` override, if any.
+    pub world: Vec<WorldEntry>,
+    /// The exit requirement: tools the agent must conclude by calling.
+    pub exits: Vec<ExitSpec>,
+    pub max_turns: usize,
+    /// Describes the agent to callers that use it as a tool, resolved for
+    /// each caller's provider.
+    pub description: Option<Text>,
+}
+
+/// Where the harness runs: `runner.kdl`, parsed.
+#[derive(Clone, Debug)]
+pub struct RunnerConfig {
+    pub database_url: Option<String>,
+    /// The directory relative paths in profile config resolve against.
     pub root: PathBuf,
+    /// Providers by the slot each fills.
+    pub providers: IndexMap<String, ProviderConfig>,
 }
 
 #[derive(Clone, Debug)]
@@ -40,6 +69,8 @@ pub struct ProviderConfig {
     /// Selects text variants for agents bound to this provider. With none,
     /// only fallbacks apply.
     pub path: ProviderPath,
+    /// What the provider can do, checked against its slot's requirements.
+    pub capabilities: IndexSet<Capability>,
     pub kind: ProviderKind,
 }
 
@@ -60,24 +91,6 @@ pub enum ProviderKind {
     },
 }
 
-#[derive(Clone, Debug)]
-pub struct AgentConfig {
-    pub provider: String,
-    pub system: Text,
-    /// The prompt template; the agent's input schema is inferred from it,
-    /// and every variant infers the same one.
-    pub prompt: Text<Template>,
-    /// What the agent can use: profiles and other agents. An agent entry's
-    /// description is its `description=` override, if any.
-    pub world: Vec<WorldEntry>,
-    /// The exit requirement: tools the agent must conclude by calling.
-    pub exits: Vec<ExitSpec>,
-    pub max_turns: usize,
-    /// Describes the agent to callers that use it as a tool, resolved for
-    /// each caller's provider.
-    pub description: Option<Text>,
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("reading `{path}`: {source}")]
@@ -93,35 +106,32 @@ pub enum ConfigError {
     UnknownAgent(String),
     #[error("agent `{agent}` uses unknown agent `{callee}`")]
     UnknownCallee { agent: String, callee: String },
-    #[error("provider `{provider}` reads its API key from `{var}`, which is not set")]
-    MissingKey { provider: String, var: String },
+    #[error("agent `{agent}` uses unknown provider slot `{slot}`")]
+    UnknownSlot { agent: String, slot: String },
+    #[error("agent `{agent}` uses unknown profile `{profile}`")]
+    UnknownProfile { agent: String, profile: String },
+    #[error("agent `{agent}` has two tools named `{tool}`")]
+    DuplicateTool { agent: String, tool: String },
+    #[error("agent `{agent}`: exit `{exit}` shadows a tool in its world")]
+    ShadowedExit { agent: String, exit: String },
     #[error("agents call each other in a cycle: {0}")]
     Cycle(String),
     #[error(transparent)]
     Profile(#[from] ProfileError),
-    #[error("agent `{agent}`: {source}")]
-    Link { agent: String, source: LinkError },
+    #[error("provider `{provider}` reads its API key from `{var}`, which is not set")]
+    MissingKey { provider: String, var: String },
+    #[error(transparent)]
+    Link(#[from] LinkFailure),
 }
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
-            path: path.to_owned(),
-            source,
-        })?;
-        Self::parse(&text, path)
+        Self::parse(&read(path)?, path)
     }
 
-    /// Parses `text` as if read from `path`, against whose directory
-    /// relative paths resolve.
+    /// Parses `text` as if read from `path`.
     pub fn parse(text: &str, path: &Path) -> Result<Self, ConfigError> {
-        let mut config = parse::config(text, path)?;
-        config.root = path
-            .parent()
-            .map(Path::to_owned)
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| PathBuf::from("."));
-        Ok(config)
+        parse::config(text, path)
     }
 
     /// Returns each agent as data. An agent used as a tool without a
@@ -167,51 +177,60 @@ impl Config {
     }
 }
 
-/// The agents a configuration describes, built into patches.
-#[derive(Debug)]
-pub struct Runtime {
-    pub agents: IndexMap<String, Arc<Patch>>,
-    pub default_agent: String,
+impl RunnerConfig {
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        Self::parse(&read(path)?, path)
+    }
+
+    /// Parses `text` as if read from `path`. The `root` resolves against
+    /// the file's directory, and is that directory when unset.
+    pub fn parse(text: &str, path: &Path) -> Result<Self, ConfigError> {
+        let mut runner = parse::runner(text, path)?;
+        let dir = path
+            .parent()
+            .map(Path::to_owned)
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| PathBuf::from("."));
+        runner.root = if runner.root.as_os_str().is_empty() {
+            dir
+        } else {
+            dir.join(&runner.root)
+        };
+        Ok(runner)
+    }
+
+    /// Builds each provider, reading API keys from the environment.
+    pub fn providers(&self) -> Result<IndexMap<String, ProviderBinding>, ConfigError> {
+        let mut providers = IndexMap::with_capacity(self.providers.len());
+        for (name, provider) in &self.providers {
+            providers.insert(
+                name.clone(),
+                ProviderBinding {
+                    provider: build_provider(name, &provider.kind)?,
+                    path: provider.path.clone(),
+                    capabilities: provider.capabilities.clone(),
+                },
+            );
+        }
+        Ok(providers)
+    }
 }
 
-/// Builds every configured agent: links each profile to the factory
-/// `registry` holds for its interface, then links each agent's patch against
-/// the providers, the profiles, and the agents it calls, which are linked
-/// first. Cycles are rejected.
-pub fn assemble(
-    config: &Config,
-    services: &Services,
-    registry: &Registry,
-) -> Result<Runtime, ConfigError> {
-    let mut providers = IndexMap::new();
-    for (name, provider) in &config.providers {
-        providers.insert(
-            name.clone(),
-            ProviderBinding {
-                provider: build_provider(name, &provider.kind)?,
-                path: provider.path.clone(),
-            },
-        );
-    }
-    let mut profiles = IndexMap::new();
-    for (name, profile) in &config.profiles {
-        profiles.insert(name.clone(), registry.link_profile(profile, &config.root)?);
-    }
-    let specs = config.agent_specs()?;
-    let mut linker = Linker {
-        registry,
-        services,
-        providers,
-        profiles,
-        specs: &specs,
-        linked: IndexMap::new(),
-        visiting: IndexSet::new(),
-    };
-    for name in specs.keys() {
-        linker.agent(name)?;
-    }
+fn read(path: &Path) -> Result<String, ConfigError> {
+    std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+        path: path.to_owned(),
+        source,
+    })
+}
+
+// MARK: Building
+
+/// Validates `config` and builds its image. Each slot's requirements are
+/// those it declares plus those its agents imply, e.g. forced tool choice
+/// for an agent with exits.
+pub fn build(config: &Config) -> Result<Image, ConfigError> {
     let default_agent = match &config.default_agent {
-        Some(name) if linker.linked.contains_key(name) => name.clone(),
+        Some(name) if config.agents.contains_key(name) => name.clone(),
         Some(name) => return Err(ConfigError::UnknownAgent(name.clone())),
         None => config
             .agents
@@ -220,15 +239,157 @@ pub fn assemble(
             .cloned()
             .ok_or(ConfigError::NoAgents)?,
     };
-    // Report agents in configuration order rather than link order.
-    let mut agents = IndexMap::new();
-    for name in config.agents.keys() {
-        agents.insert(name.clone(), linker.linked[name].clone());
+    let mut selected = IndexMap::with_capacity(config.profiles.len());
+    for (name, profile) in &config.profiles {
+        let tools: Vec<&str> = profile
+            .check()?
+            .into_iter()
+            .map(|tool| tool.name.as_str())
+            .collect();
+        selected.insert(name.as_str(), tools);
     }
-    Ok(Runtime {
-        agents,
+    let specs = config.agent_specs()?;
+    let mut slots = config.slots.clone();
+    for spec in specs.values() {
+        check_world(spec, &selected)?;
+        let slot = slots
+            .get_mut(&spec.provider)
+            .ok_or_else(|| ConfigError::UnknownSlot {
+                agent: spec.name.clone(),
+                slot: spec.provider.clone(),
+            })?;
+        for requirement in spec.requirements() {
+            if !slot.requires.contains(&requirement) {
+                slot.requires.push(requirement);
+            }
+        }
+    }
+    let mut order = Order {
+        specs: &specs,
+        done: HashSet::new(),
+        visiting: IndexSet::new(),
+    };
+    for name in specs.keys() {
+        order.visit(name)?;
+    }
+    let used: HashSet<&str> = config
+        .profiles
+        .values()
+        .map(|profile| profile.interface.name.as_str())
+        .collect();
+    Ok(Image {
         default_agent,
+        slots,
+        interfaces: config
+            .interfaces
+            .iter()
+            .filter(|(name, _)| used.contains(name.as_str()))
+            .map(|(name, interface)| (name.clone(), Interface::clone(interface)))
+            .collect(),
+        profiles: config
+            .profiles
+            .iter()
+            .map(|(name, profile)| (name.clone(), ImageProfile::from(profile)))
+            .collect(),
+        agents: specs
+            .iter()
+            .map(|(name, spec)| (name.clone(), ImageAgent::from(spec)))
+            .collect(),
     })
+}
+
+/// Checks that `spec`'s world names known profiles, that its tools have
+/// distinct names after renaming, and that no exit shadows one. `selected`
+/// holds each profile's tools.
+fn check_world(spec: &AgentSpec, selected: &IndexMap<&str, Vec<&str>>) -> Result<(), ConfigError> {
+    let mut names = HashSet::new();
+    let mut add = |tool: String| {
+        if names.insert(tool.clone()) {
+            Ok(())
+        } else {
+            Err(ConfigError::DuplicateTool {
+                agent: spec.name.clone(),
+                tool,
+            })
+        }
+    };
+    for entry in &spec.world {
+        match entry {
+            WorldEntry::Profile { profile, rename } => {
+                let tools =
+                    selected
+                        .get(profile.as_str())
+                        .ok_or_else(|| ConfigError::UnknownProfile {
+                            agent: spec.name.clone(),
+                            profile: profile.clone(),
+                        })?;
+                for tool in tools {
+                    add(rename
+                        .as_ref()
+                        .map_or_else(|| (*tool).to_owned(), |rename| rename.apply(tool)))?;
+                }
+            }
+            WorldEntry::Agent { agent, name, .. } => {
+                add(name.clone().unwrap_or_else(|| agent.clone()))?;
+            }
+        }
+    }
+    match spec.exits.iter().find(|exit| names.contains(&exit.name)) {
+        Some(exit) => Err(ConfigError::ShadowedExit {
+            agent: spec.name.clone(),
+            exit: exit.name.clone(),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// Visits agents callees-first, rejecting cycles.
+struct Order<'a> {
+    specs: &'a IndexMap<String, AgentSpec>,
+    done: HashSet<&'a str>,
+    visiting: IndexSet<&'a str>,
+}
+
+impl<'a> Order<'a> {
+    fn visit(&mut self, name: &'a str) -> Result<(), ConfigError> {
+        if self.done.contains(name) {
+            return Ok(());
+        }
+        if !self.visiting.insert(name) {
+            let mut chain: Vec<&str> = self.visiting.iter().copied().collect();
+            chain.push(name);
+            return Err(ConfigError::Cycle(chain.join(" -> ")));
+        }
+        let spec = &self.specs[name];
+        for entry in &spec.world {
+            if let WorldEntry::Agent { agent, .. } = entry {
+                self.visit(agent)?;
+            }
+        }
+        self.visiting.shift_remove(name);
+        self.done.insert(name);
+        Ok(())
+    }
+}
+
+// MARK: Loading
+
+/// Builds `config` and links its image against `runner`, as a runner given
+/// the source rather than a built image does.
+pub fn assemble(
+    config: &Config,
+    runner: &RunnerConfig,
+    services: &Services,
+    registry: &Registry,
+) -> Result<Runtime, ConfigError> {
+    let image = build(config)?;
+    let providers = runner.providers()?;
+    Ok(image.link(Deployment {
+        registry,
+        services,
+        providers: &providers,
+        root: &runner.root,
+    })?)
 }
 
 fn build_provider(name: &str, kind: &ProviderKind) -> Result<Arc<dyn Provider>, ConfigError> {
@@ -265,66 +426,20 @@ fn build_provider(name: &str, kind: &ProviderKind) -> Result<Arc<dyn Provider>, 
     }
 }
 
-/// Links agents in dependency order.
-struct Linker<'a> {
-    registry: &'a Registry,
-    services: &'a Services,
-    providers: IndexMap<String, ProviderBinding>,
-    profiles: IndexMap<String, ivagent::Linked>,
-    specs: &'a IndexMap<String, AgentSpec>,
-    linked: IndexMap<String, Arc<Patch>>,
-    visiting: IndexSet<String>,
-}
-
-impl Linker<'_> {
-    fn agent(&mut self, name: &str) -> Result<Arc<Patch>, ConfigError> {
-        if let Some(patch) = self.linked.get(name) {
-            return Ok(patch.clone());
-        }
-        if !self.visiting.insert(name.to_owned()) {
-            let mut chain: Vec<&str> = self.visiting.iter().map(String::as_str).collect();
-            chain.push(name);
-            return Err(ConfigError::Cycle(chain.join(" -> ")));
-        }
-        let specs = self.specs;
-        let spec = specs
-            .get(name)
-            .ok_or_else(|| ConfigError::UnknownAgent(name.to_owned()))?;
-        for entry in &spec.world {
-            if let WorldEntry::Agent { agent: callee, .. } = entry {
-                self.agent(callee)?;
-            }
-        }
-        let ctx = LinkContext {
-            services: self.services,
-            providers: &self.providers,
-            profiles: &self.profiles,
-            agents: &self.linked,
-        };
-        let patch = self
-            .registry
-            .link_patch(&spec.patch(), &ctx)
-            .map_err(|source| ConfigError::Link {
-                agent: name.to_owned(),
-                source,
-            })?;
-        self.visiting.shift_remove(name);
-        self.linked.insert(name.to_owned(), patch.clone());
-        Ok(patch)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::Path;
     use std::sync::Arc;
 
-    use ivagent::{AllowAll, MemoryStore, ProviderPath, Registry, Services, World, tools};
+    use ivagent::{
+        AllowAll, Image, ImageError, LinkProblem, MemoryStore, ProviderPath, Registry, Services,
+        World, tools,
+    };
     use serde_json::json;
 
     use ivcore::PatchSpec;
 
-    use super::{Config, ConfigError, Text, WorldEntry, assemble};
+    use super::{Config, ConfigError, RunnerConfig, Text, WorldEntry, assemble, build};
 
     // MARK: Linking
 
@@ -332,11 +447,7 @@ mod tests {
     fn test_assemble_names_the_mismatched_tool_and_parameter() {
         let config = Config::parse(
             r#"
-provider local {
-    kind "openai"
-    base_url "http://localhost:1234/v1"
-    model "m"
-}
+provider local
 interface shell {
     config {
         param root "string"
@@ -363,6 +474,18 @@ agent a {
             Path::new("iv.kdl"),
         )
         .unwrap();
+        let runner = RunnerConfig::parse(
+            r#"
+provider local {
+    kind "openai"
+    capabilities "tools" "tool_choice"
+    base_url "http://localhost:1234/v1"
+    model "m"
+}
+"#,
+            Path::new("runner.kdl"),
+        )
+        .unwrap();
         let services = Services {
             store: Arc::new(MemoryStore::default()),
             events: tokio::sync::broadcast::channel(1).0,
@@ -370,10 +493,16 @@ agent a {
         };
         let mut registry = Registry::builtin();
         registry.register("shell", tools::command::provide);
-        let error = assemble(&config, &services, &registry).unwrap_err();
-        assert!(matches!(error, ConfigError::Profile(_)), "{error:?}");
+        let error = assemble(&config, &runner, &services, &registry).unwrap_err();
+        let ConfigError::Link(failure) = error else {
+            panic!("{error:?}");
+        };
+        assert!(
+            matches!(failure.problems[..], [LinkProblem::Profile(_)]),
+            "{failure:?}"
+        );
         assert_eq!(
-            error.to_string(),
+            failure.problems[0].to_string(),
             "profile `shell` doesn't satisfy interface `shell` (1 problem):\n  tool `run`, \
              parameter `args`: the spec allows string; the implementation accepts only \
              array<string>"
@@ -392,8 +521,27 @@ interface issues {
 profile tracker {
     interface "issues"
 }
+provider local
+agent a {
+    provider "local"
+    world {
+        profile "tracker"
+    }
+}
 "#,
             Path::new("iv.kdl"),
+        )
+        .unwrap();
+        let runner = RunnerConfig::parse(
+            r#"
+provider local {
+    kind "openai"
+    capabilities "tools" "tool_choice"
+    base_url "http://localhost:1234/v1"
+    model "m"
+}
+"#,
+            Path::new("runner.kdl"),
         )
         .unwrap();
         let services = Services {
@@ -401,10 +549,15 @@ profile tracker {
             events: tokio::sync::broadcast::channel(1).0,
             proxy: Arc::new(AllowAll),
         };
-        let error = assemble(&config, &services, &Registry::builtin()).unwrap_err();
+        let error = assemble(&config, &runner, &services, &Registry::builtin()).unwrap_err();
+        let ConfigError::Link(failure) = error else {
+            panic!("{error:?}");
+        };
+        // The agent using the failed profile is skipped, not reported again.
+        let problems: Vec<String> = failure.problems.iter().map(ToString::to_string).collect();
         assert_eq!(
-            error.to_string(),
-            "profile `tracker`: no implementation of interface `issues` is registered"
+            problems,
+            ["profile `tracker`: no implementation of interface `issues` is registered"]
         );
     }
 
@@ -424,7 +577,7 @@ profile reader {
         )
         .unwrap();
         let linked = Registry::builtin()
-            .link_profile(&config.profiles["reader"], &config.root)
+            .link_profile(&config.profiles["reader"], Path::new("."))
             .unwrap();
         let profile = linked.instantiate(None, &ProviderPath::default()).unwrap();
         let instructions = profile.instructions.clone().unwrap();
@@ -456,7 +609,7 @@ profile deps {
         )
         .unwrap();
         let linked = Registry::builtin()
-            .link_profile(&config.profiles["deps"], &config.root)
+            .link_profile(&config.profiles["deps"], Path::new("."))
             .unwrap();
         let profile = linked
             .instantiate(Some(&"deps_*".parse().unwrap()), &ProviderPath::default())
@@ -492,7 +645,7 @@ profile workspace {
         )
         .unwrap();
         let linked = Registry::builtin()
-            .link_profile(&config.profiles["workspace"], &config.root)
+            .link_profile(&config.profiles["workspace"], Path::new("."))
             .unwrap();
         let instructions = linked
             .instantiate(None, &ProviderPath::default())
@@ -530,7 +683,7 @@ profile cargo {
             json!({"root": ".", "allow": ["cargo check", "cargo test"]})
         );
         let linked = Registry::builtin()
-            .link_profile(&config.profiles["cargo"], &config.root)
+            .link_profile(&config.profiles["cargo"], Path::new("."))
             .unwrap();
         let profile = linked.instantiate(None, &ProviderPath::default()).unwrap();
         assert_eq!(
@@ -742,12 +895,7 @@ profile tracker {
     fn test_variants_resolve_for_the_agents_provider() {
         let config = Config::parse(
             r#"
-provider local {
-    kind "openai"
-    base_url "http://localhost:1234/v1"
-    model "thinkingmachines/inkling-2-mini"
-    path "thinkingmachines:inkling:2-mini"
-}
+provider local
 agent researcher {
     provider "local"
     system "Be thorough." {
@@ -771,12 +919,25 @@ agent researcher {
             Path::new("iv.kdl"),
         )
         .unwrap();
+        let runner = RunnerConfig::parse(
+            r#"
+provider local {
+    kind "openai"
+    capabilities "tools" "tool_choice"
+    base_url "http://localhost:1234/v1"
+    model "thinkingmachines/inkling-2-mini"
+    path "thinkingmachines:inkling:2-mini"
+}
+"#,
+            Path::new("runner.kdl"),
+        )
+        .unwrap();
         let services = Services {
             store: Arc::new(MemoryStore::default()),
             events: tokio::sync::broadcast::channel(1).0,
             proxy: Arc::new(AllowAll),
         };
-        let runtime = assemble(&config, &services, &Registry::builtin()).unwrap();
+        let runtime = assemble(&config, &runner, &services, &Registry::builtin()).unwrap();
         let patch = &runtime.agents["researcher"];
         // The image is provider-agnostic: terminals keep the fallbacks, and
         // the facilitator, linked for the provider, carries the variants.
@@ -804,12 +965,7 @@ agent researcher {
     fn test_text_without_a_match_or_fallback_fails_assemble() {
         let config = Config::parse(
             r#"
-provider local {
-    kind "openai"
-    base_url "http://localhost:1234/v1"
-    model "gpt"
-    path "openai:gpt"
-}
+provider local
 agent a {
     provider "local"
     system {
@@ -820,14 +976,31 @@ agent a {
             Path::new("iv.kdl"),
         )
         .unwrap();
+        let runner = RunnerConfig::parse(
+            r#"
+provider local {
+    kind "openai"
+    capabilities "tools" "tool_choice"
+    base_url "http://localhost:1234/v1"
+    model "gpt"
+    path "openai:gpt"
+}
+"#,
+            Path::new("runner.kdl"),
+        )
+        .unwrap();
         let services = Services {
             store: Arc::new(MemoryStore::default()),
             events: tokio::sync::broadcast::channel(1).0,
             proxy: Arc::new(AllowAll),
         };
-        let error = assemble(&config, &services, &Registry::builtin()).unwrap_err();
+        let error = assemble(&config, &runner, &services, &Registry::builtin()).unwrap_err();
+        let ConfigError::Link(failure) = error else {
+            panic!("{error:?}");
+        };
+        assert_eq!(failure.problems.len(), 1, "{failure}");
         assert_eq!(
-            error.to_string(),
+            failure.problems[0].to_string(),
             "agent `a`: node `facilitator` (`iv:facilitator`): `system` has no variant for \
              provider path `openai:gpt` and no fallback"
         );
@@ -857,7 +1030,7 @@ profile clock {
         let mut registry = Registry::builtin();
         registry.register("clock", tools::time::provide);
         let linked = registry
-            .link_profile(&config.profiles["clock"], &config.root)
+            .link_profile(&config.profiles["clock"], Path::new("."))
             .unwrap();
         let profile = linked
             .instantiate(
@@ -931,12 +1104,15 @@ agent a {
     fn test_iv_kdl_assembles() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../iv.kdl");
         let config = Config::load(&path).unwrap();
+        let runner =
+            RunnerConfig::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runner.kdl"))
+                .unwrap();
         let services = Services {
             store: Arc::new(MemoryStore::default()),
             events: tokio::sync::broadcast::channel(1).0,
             proxy: Arc::new(AllowAll),
         };
-        let runtime = assemble(&config, &services, &Registry::builtin()).unwrap();
+        let runtime = assemble(&config, &runner, &services, &Registry::builtin()).unwrap();
         assert!(runtime.agents.contains_key(&runtime.default_agent));
     }
 
@@ -946,12 +1122,15 @@ agent a {
     fn test_assembled_patches_are_their_specs() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../iv.kdl");
         let config = Config::load(&path).unwrap();
+        let runner =
+            RunnerConfig::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runner.kdl"))
+                .unwrap();
         let services = Services {
             store: Arc::new(MemoryStore::default()),
             events: tokio::sync::broadcast::channel(1).0,
             proxy: Arc::new(AllowAll),
         };
-        let runtime = assemble(&config, &services, &Registry::builtin()).unwrap();
+        let runtime = assemble(&config, &runner, &services, &Registry::builtin()).unwrap();
         let specs = config.agent_specs().unwrap();
         for (name, patch) in &runtime.agents {
             let spec = specs[name].patch();
@@ -965,11 +1144,7 @@ agent a {
     fn test_unregistered_intrinsic_fails_assemble() {
         let config = Config::parse(
             r#"
-provider local {
-    kind "openai"
-    base_url "http://localhost:1234/v1"
-    model "m"
-}
+provider local
 agent a {
     provider "local"
     system "Hi."
@@ -978,15 +1153,322 @@ agent a {
             Path::new("iv.kdl"),
         )
         .unwrap();
+        let runner = RunnerConfig::parse(
+            r#"
+provider local {
+    kind "openai"
+    capabilities "tools" "tool_choice"
+    base_url "http://localhost:1234/v1"
+    model "m"
+}
+"#,
+            Path::new("runner.kdl"),
+        )
+        .unwrap();
         let services = Services {
             store: Arc::new(MemoryStore::default()),
             events: tokio::sync::broadcast::channel(1).0,
             proxy: Arc::new(AllowAll),
         };
-        let error = assemble(&config, &services, &Registry::default()).unwrap_err();
+        let error = assemble(&config, &runner, &services, &Registry::default()).unwrap_err();
+        let ConfigError::Link(failure) = error else {
+            panic!("{error:?}");
+        };
+        assert_eq!(failure.problems.len(), 1, "{failure}");
         assert_eq!(
-            error.to_string(),
+            failure.problems[0].to_string(),
             "agent `a`: node `render` (`iv:render`): no intrinsic named `iv:render` is registered"
         );
+    }
+
+    // MARK: Images
+
+    #[test]
+    fn test_image_round_trips_through_json() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../iv.kdl");
+        let image = build(&Config::load(&path).unwrap()).unwrap();
+        let text = image.to_json();
+        let read = Image::from_json(&text).unwrap();
+        assert_eq!(read, image);
+        assert_eq!(read.hash(), image.hash());
+        let file: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(file["format"], 1);
+        assert_eq!(file["hash"], image.hash().to_string());
+    }
+
+    #[test]
+    fn test_edited_image_fails_its_hash() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../iv.kdl");
+        let image = build(&Config::load(&path).unwrap()).unwrap();
+        let text = image
+            .to_json()
+            .replace("\"max_turns\": 80", "\"max_turns\": 81");
+        let error = Image::from_json(&text).unwrap_err();
+        assert!(matches!(error, ImageError::Hash { .. }), "{error}");
+    }
+
+    #[test]
+    fn test_image_of_another_format_is_rejected() {
+        let error =
+            Image::from_json(r#"{"format": 2, "hash": "?", "image": {"next": true}}"#).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "the image is format 2; this runner reads format 1"
+        );
+    }
+
+    #[test]
+    fn test_build_derives_slot_requirements() {
+        let config = Config::parse(
+            r#"
+provider main {
+    requires "tools"
+}
+agent a {
+    provider "main"
+    world {
+        agent "b"
+    }
+}
+agent b {
+    provider "main"
+    exit done {
+        description "Finishes."
+    }
+}
+"#,
+            Path::new("iv.kdl"),
+        )
+        .unwrap();
+        let image = build(&config).unwrap();
+        let requires: Vec<String> = image.slots["main"]
+            .requires
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            requires,
+            [
+                "the slot requires `tools`",
+                "agent `a` has tools and requires `tools`",
+                "agent `b` has tools and requires `tools`",
+                "agent `b` has exits and requires `tool_choice`",
+            ]
+        );
+        assert_eq!(image.agents["a"].agents, ["b"]);
+    }
+
+    #[test]
+    fn test_link_reports_every_problem() {
+        let config = Config::parse(
+            r#"
+interface issues {
+    tool search_issues {
+        param query "string"
+    }
+}
+profile tracker {
+    interface "issues"
+}
+provider main
+provider spare
+agent a {
+    provider "main"
+    world {
+        profile "tracker"
+    }
+}
+agent b {
+    provider "spare"
+}
+agent c {
+    provider "main"
+    exit done {
+        description "Finishes."
+    }
+}
+"#,
+            Path::new("iv.kdl"),
+        )
+        .unwrap();
+        let runner = RunnerConfig::parse(
+            r#"
+provider main {
+    kind "openai"
+    path "thinkingmachines:inkling:2-mini"
+    capabilities "tools"
+    base_url "http://localhost:1234/v1"
+    model "m"
+}
+"#,
+            Path::new("runner.kdl"),
+        )
+        .unwrap();
+        let services = Services {
+            store: Arc::new(MemoryStore::default()),
+            events: tokio::sync::broadcast::channel(1).0,
+            proxy: Arc::new(AllowAll),
+        };
+        let error = assemble(&config, &runner, &services, &Registry::builtin()).unwrap_err();
+        let ConfigError::Link(failure) = error else {
+            panic!("{error:?}");
+        };
+        let text = failure.to_string();
+        let (header, problems) = text.split_once('\n').unwrap();
+        assert_eq!(
+            header,
+            format!(
+                "image {} failed to link (3 problems)",
+                failure.image.abbrev()
+            )
+        );
+        assert_eq!(
+            problems,
+            "  provider slot `main` (thinkingmachines:inkling:2-mini):\n    agent `c` has exits \
+             and requires `tool_choice`; the provider doesn't declare it\n  provider slot \
+             `spare`: the runner doesn't fill it\n  profile `tracker`: no implementation of \
+             interface `issues` is registered"
+        );
+    }
+
+    #[test]
+    fn test_linked_patches_record_their_image() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../iv.kdl");
+        let config = Config::load(&path).unwrap();
+        let runner =
+            RunnerConfig::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runner.kdl"))
+                .unwrap();
+        let services = Services {
+            store: Arc::new(MemoryStore::default()),
+            events: tokio::sync::broadcast::channel(1).0,
+            proxy: Arc::new(AllowAll),
+        };
+        let runtime = assemble(&config, &runner, &services, &Registry::builtin()).unwrap();
+        assert_eq!(runtime.image, build(&config).unwrap().hash());
+        for patch in runtime.agents.values() {
+            assert_eq!(patch.image(), Some(runtime.image));
+        }
+    }
+
+    // MARK: Build validation
+
+    #[test]
+    fn test_build_rejects_an_unknown_slot() {
+        let config =
+            Config::parse("agent a {\n    provider \"main\"\n}\n", Path::new("iv.kdl")).unwrap();
+        assert_eq!(
+            build(&config).unwrap_err().to_string(),
+            "agent `a` uses unknown provider slot `main`"
+        );
+    }
+
+    #[test]
+    fn test_build_rejects_an_unknown_profile() {
+        let config = Config::parse(
+            r#"
+provider main
+agent a {
+    provider "main"
+    world {
+        profile "nope"
+    }
+}
+"#,
+            Path::new("iv.kdl"),
+        )
+        .unwrap();
+        assert_eq!(
+            build(&config).unwrap_err().to_string(),
+            "agent `a` uses unknown profile `nope`"
+        );
+    }
+
+    #[test]
+    fn test_build_rejects_tools_that_collide_after_renaming() {
+        let config = Config::parse(
+            r#"
+provider main
+profile a {
+    interface "time"
+}
+profile b {
+    interface "time"
+}
+agent x {
+    provider "main"
+    world {
+        profile "a" as="clock_*"
+        profile "b" as="clock_*"
+    }
+}
+"#,
+            Path::new("iv.kdl"),
+        )
+        .unwrap();
+        assert_eq!(
+            build(&config).unwrap_err().to_string(),
+            "agent `x` has two tools named `clock_now`"
+        );
+    }
+
+    #[test]
+    fn test_build_rejects_an_exit_shadowing_a_tool() {
+        let config = Config::parse(
+            r#"
+provider main
+profile time {
+    interface "time"
+}
+agent x {
+    provider "main"
+    world {
+        profile "time"
+    }
+    exit now {
+        description "Ends."
+    }
+}
+"#,
+            Path::new("iv.kdl"),
+        )
+        .unwrap();
+        assert_eq!(
+            build(&config).unwrap_err().to_string(),
+            "agent `x`: exit `now` shadows a tool in its world"
+        );
+    }
+
+    // MARK: Harness and runner
+
+    #[test]
+    fn test_provider_settings_in_iv_kdl_point_to_runner_kdl() {
+        let error = Config::parse(
+            "provider main {\n    kind \"openai\"\n}\n",
+            Path::new("iv.kdl"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "parsing `iv.kdl`: line 2: provider slot `main`: `kind` configures the provider that \
+             fills the slot, so it belongs in runner.kdl"
+        );
+    }
+
+    #[test]
+    fn test_harness_nodes_in_runner_kdl_point_to_iv_kdl() {
+        let error = RunnerConfig::parse("agent a {\n}\n", Path::new("runner.kdl")).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "parsing `runner.kdl`: line 1: `agent` describes the harness: it belongs in iv.kdl"
+        );
+    }
+
+    #[test]
+    fn test_runner_root_resolves_against_its_file() {
+        let runner = RunnerConfig::parse("", Path::new("deploy/runner.kdl")).unwrap();
+        assert_eq!(runner.root, Path::new("deploy"));
+        let runner =
+            RunnerConfig::parse("root \"../..\"\n", Path::new("deploy/runner.kdl")).unwrap();
+        assert_eq!(runner.root, Path::new("deploy/../.."));
     }
 }

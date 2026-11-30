@@ -5,8 +5,11 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
-use ivagent::{AgentEvent, AllowAll, ConversationStore, MemoryStore, Registry, START, Services};
-use ivconfig::Config;
+use ivagent::{
+    AgentEvent, AllowAll, ConversationStore, Deployment, Image, MemoryStore, Registry, START,
+    Services,
+};
+use ivconfig::{Config, RunnerConfig};
 use ivcore::{CallOptions, SessionId, TreeStore};
 use ivllm::Message;
 use ivstore::PgStore;
@@ -15,9 +18,16 @@ use tokio::sync::broadcast;
 #[derive(Parser)]
 #[command(version, about = "An agent harness.")]
 struct Cli {
+    /// The harness source, built in memory unless `--image` is given.
     #[arg(long, short, env = "IV_CONFIG", default_value = "iv.kdl")]
     config: PathBuf,
-    /// Overrides the configuration's `database_url`.
+    /// Runs a built image instead of building `--config`.
+    #[arg(long, env = "IV_IMAGE", conflicts_with = "config")]
+    image: Option<PathBuf>,
+    /// Where the harness runs: providers for its slots, and the database.
+    #[arg(long, short, env = "IV_RUNNER", default_value = "runner.kdl")]
+    runner: PathBuf,
+    /// Overrides the runner's `database_url`.
     #[arg(long, env = "DATABASE_URL")]
     database_url: Option<String>,
     /// Keeps conversations in memory instead of Postgres.
@@ -32,6 +42,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Builds `--config` into an image, printing its hash to stderr.
+    Build {
+        /// Where to write the image; stdout by default.
+        #[arg(long, short)]
+        output: Option<PathBuf>,
+    },
     /// Opens the TUI (the default).
     Tui {
         /// The agent new sessions talk to.
@@ -75,14 +91,37 @@ async fn main() -> anyhow::Result<()> {
         .with_ansi(false)
         .init();
 
-    let config = Config::load(&cli.config)?;
+    let command = cli.command.unwrap_or(Command::Tui { agent: None });
+    let image = match &cli.image {
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("reading image `{}`", path.display()))?;
+            Image::from_json(&text).with_context(|| format!("loading `{}`", path.display()))?
+        }
+        None => ivconfig::build(&Config::load(&cli.config)?)?,
+    };
+    if let Command::Build { output } = &command {
+        let json = image.to_json();
+        match output {
+            Some(path) => std::fs::write(path, json + "\n")
+                .with_context(|| format!("writing `{}`", path.display()))?,
+            None => println!("{json}"),
+        }
+        eprintln!("{}", image.hash());
+        return Ok(());
+    }
+
+    let runner = RunnerConfig::load(&cli.runner)?;
     let (store, tree): (Arc<dyn ConversationStore>, Option<Arc<dyn TreeStore>>) = if cli.memory {
         (Arc::new(MemoryStore::default()), None)
     } else {
         let url = cli
             .database_url
-            .or_else(|| config.database_url.clone())
-            .context("no database configured: set `database_url`, DATABASE_URL, or --memory")?;
+            .or_else(|| runner.database_url.clone())
+            .context(
+                "no database configured: set `database_url` in the runner, DATABASE_URL, or \
+                 --memory",
+            )?;
         let store = PgStore::connect(&url)
             .await
             .context("connecting to postgres (is it running? try `just setup`, or --memory)")?;
@@ -106,9 +145,17 @@ async fn main() -> anyhow::Result<()> {
         events: events.clone(),
         proxy: Arc::new(AllowAll),
     };
-    let runtime = ivconfig::assemble(&config, &services, &Registry::builtin())?;
+    let providers = runner.providers()?;
+    let runtime = image.link(Deployment {
+        registry: &Registry::builtin(),
+        services: &services,
+        providers: &providers,
+        root: &runner.root,
+    })?;
+    tracing::info!(image = %runtime.image, "linked");
 
-    match cli.command.unwrap_or(Command::Tui { agent: None }) {
+    match command {
+        Command::Build { .. } => unreachable!("handled before connecting"),
         Command::Tui { agent } => {
             let agent = agent.unwrap_or(runtime.default_agent);
             anyhow::ensure!(
@@ -160,6 +207,7 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Command::Agents => {
+            println!("image {}", runtime.image);
             for (name, patch) in &runtime.agents {
                 println!("{name}");
                 for (hook, schema) in patch.hooks() {

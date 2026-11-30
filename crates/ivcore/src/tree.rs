@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::harness::CallOptions;
-use crate::name::{NodeId, PatchName, RecordId, SessionId};
+use crate::name::{ImageHash, NodeId, PatchName, RecordId, SessionId};
 use crate::patch::{Edge, Patch};
 
 /// What a record is a frame for.
@@ -218,6 +218,8 @@ pub struct StoredRecord {
     pub node: Option<NodeId>,
     /// The hook entered, for Root Frames.
     pub hook: Option<NodeId>,
+    /// The image the Root Frame's patch was linked from.
+    pub image: Option<ImageHash>,
     pub session: Option<SessionId>,
     pub caller: Option<String>,
     pub input: Value,
@@ -232,12 +234,17 @@ impl From<&ActivationRecord> for StoredRecord {
             Frame::Root { hook, options, .. } => (None, Some(hook.clone()), Some(options)),
             Frame::Action { node, .. } => (Some(node.clone()), None, None),
         };
+        let image = match &record.frame {
+            Frame::Root { patch, .. } => patch.image(),
+            Frame::Action { .. } => None,
+        };
         Self {
             id: record.id,
             parent: record.parent,
             patch: record.frame.patch().name().clone(),
             node,
             hook,
+            image,
             session: options.and_then(|options| options.session),
             caller: options.and_then(|options| options.caller.clone()),
             input: record.input.clone(),

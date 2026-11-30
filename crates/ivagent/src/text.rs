@@ -54,6 +54,12 @@ impl<'de> Deserialize<'de> for ProviderPath {
 }
 
 impl ProviderPath {
+    /// Returns whether the path has no segments, so only fallbacks apply.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// Returns whether this path is a segment-wise prefix of `other`, e.g.
     /// `anthropic:claude` of `anthropic:claude:opus:5.5`.
     pub fn is_prefix_of(&self, other: &ProviderPath) -> bool {

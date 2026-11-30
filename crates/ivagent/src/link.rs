@@ -7,22 +7,25 @@ use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 
-use indexmap::IndexMap;
-use ivcore::{Intrinsic, LinkError, Patch, PatchSpec};
+use indexmap::{IndexMap, IndexSet};
+use ivcore::{ImageHash, Intrinsic, LinkError, Patch, PatchSpec};
 use ivllm::Provider;
 use serde_json::Value;
 
 use crate::Services;
 use crate::agent::{self, AgentError, FACILITATOR, RENDER};
+use crate::image::Capability;
 use crate::interface::{Factory, Linked, ProfileError, ProfileSpec};
 use crate::text::ProviderPath;
 use crate::tools;
 
-/// A provider agents run on, with the path their text is resolved for.
+/// A provider agents run on, with the path their text is resolved for and
+/// the capabilities the runner declares for it.
 #[derive(Clone)]
 pub struct ProviderBinding {
     pub provider: Arc<dyn Provider>,
     pub path: ProviderPath,
+    pub capabilities: IndexSet<Capability>,
 }
 
 impl fmt::Debug for ProviderBinding {
@@ -30,6 +33,7 @@ impl fmt::Debug for ProviderBinding {
         f.debug_struct("ProviderBinding")
             .field("provider", &self.provider.name())
             .field("path", &self.path)
+            .field("capabilities", &self.capabilities)
             .finish()
     }
 }
@@ -44,6 +48,8 @@ pub struct LinkContext<'a> {
     pub profiles: &'a IndexMap<String, Linked>,
     /// Agents linked so far, by name, for the agents that call them.
     pub agents: &'a IndexMap<String, Arc<Patch>>,
+    /// The image being linked, recorded on each patch.
+    pub image: Option<ImageHash>,
 }
 
 impl LinkContext<'_> {
@@ -137,7 +143,7 @@ impl Registry {
         spec: &PatchSpec,
         ctx: &LinkContext<'_>,
     ) -> Result<Arc<Patch>, LinkError> {
-        spec.link(&mut |source| {
+        spec.link(ctx.image, &mut |source| {
             let factory = self.intrinsics.get(&source.name).ok_or_else(|| {
                 anyhow::anyhow!("no intrinsic named `{}` is registered", source.name)
             })?;

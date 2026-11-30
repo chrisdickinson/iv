@@ -1,4 +1,5 @@
-//! Parsing: `iv.kdl`, with the prelude's interfaces, into a [`Config`].
+//! Parsing: `iv.kdl`, with the prelude's interfaces, into a [`Config`], and
+//! `runner.kdl` into a [`RunnerConfig`].
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -6,8 +7,8 @@ use std::sync::Arc;
 
 use indexmap::{IndexMap, IndexSet};
 use ivagent::{
-    ExitSpec, Interface, Parameters, ProfileSpec, ProviderPath, Rename, Selection, Template, Text,
-    ToolSpec, WorldEntry,
+    Capability, ExitSpec, Interface, Parameters, ProfileSpec, ProviderPath, Reason, Rename,
+    Requirement, Selection, Slot, Template, Text, ToolSpec, WorldEntry,
 };
 use ivcore::Schema;
 use ivcore::schema::{Kind, Object};
@@ -15,7 +16,7 @@ use ivllm::SendReasoning;
 use kdl::{KdlDocument, KdlNode, KdlValue};
 use serde_json::{Map, Number, Value};
 
-use crate::{AgentConfig, Config, ConfigError, ProviderConfig, ProviderKind};
+use crate::{AgentConfig, Config, ConfigError, ProviderConfig, ProviderKind, RunnerConfig};
 
 /// The interfaces of the built-in tools.
 const PRELUDE: &str = include_str!("std.kdl");
@@ -23,8 +24,7 @@ const PRELUDE: &str = include_str!("std.kdl");
 const DEFAULT_PROMPT: &str = "{{message}}";
 const DEFAULT_MAX_TURNS: usize = 16;
 
-/// Parses `text`, read from `path`, into a configuration whose `root` is
-/// unset.
+/// Parses `text`, read from `path`, into a configuration.
 pub(crate) fn config(text: &str, path: &Path) -> Result<Config, ConfigError> {
     let prelude = Source {
         path: Path::new("std.kdl"),
@@ -67,20 +67,24 @@ pub(crate) fn config(text: &str, path: &Path) -> Result<Config, ConfigError> {
         }
     }
 
-    let mut database_url = None;
     let mut default_agent = None;
-    let mut providers = IndexMap::new();
+    let mut slots = IndexMap::new();
     let mut profiles = IndexMap::new();
     let mut agents = IndexMap::new();
     for node in doc.nodes() {
         match node.name().value() {
             "interface" => {}
-            "database_url" => database_url = Some(source.string(node)?),
+            "database_url" => {
+                return Err(source.error(
+                    node,
+                    "`database_url` is the runner's: it belongs in runner.kdl",
+                ));
+            }
             "default_agent" => default_agent = Some(source.string(node)?),
             "provider" => {
                 let name = source.name(node)?;
-                let provider = source.provider(node, &name)?;
-                source.insert(&mut providers, node, "provider", name, provider)?;
+                let slot = source.slot(node, &name)?;
+                source.insert(&mut slots, node, "provider slot", name, slot)?;
             }
             "profile" => {
                 let name = source.name(node)?;
@@ -98,13 +102,46 @@ pub(crate) fn config(text: &str, path: &Path) -> Result<Config, ConfigError> {
         }
     }
     Ok(Config {
-        database_url,
         default_agent,
-        providers,
+        slots,
         interfaces,
         profiles,
         agents,
-        root: PathBuf::new(),
+    })
+}
+
+/// Parses `text`, read from `path`, into a runner configuration whose `root`
+/// is as written.
+pub(crate) fn runner(text: &str, path: &Path) -> Result<RunnerConfig, ConfigError> {
+    let source = Source { path, text };
+    let doc = source.document()?;
+    let mut database_url = None;
+    let mut root = None;
+    let mut providers = IndexMap::new();
+    for node in doc.nodes() {
+        match node.name().value() {
+            "database_url" => database_url = Some(source.string(node)?),
+            "root" => root = Some(PathBuf::from(source.string(node)?)),
+            "provider" => {
+                let name = source.name(node)?;
+                let provider = source.provider(node, &name)?;
+                source.insert(&mut providers, node, "provider", name, provider)?;
+            }
+            name @ ("default_agent" | "interface" | "profile" | "agent") => {
+                return Err(source.error(
+                    node,
+                    format!("`{name}` describes the harness: it belongs in iv.kdl"),
+                ));
+            }
+            other => {
+                return Err(source.error(node, format!("unknown top-level node `{other}`")));
+            }
+        }
+    }
+    Ok(RunnerConfig {
+        database_url,
+        root: root.unwrap_or_default(),
+        providers,
     })
 }
 
@@ -361,12 +398,71 @@ impl Source<'_> {
 
 // MARK: Providers
 
+/// The children of a runner's `provider`, which say how to reach it.
+const PROVIDER_KEYS: &[&str] = &[
+    "kind",
+    "path",
+    "capabilities",
+    "base_url",
+    "model",
+    "api_key_env",
+    "max_tokens",
+    "temperature",
+    "reasoning_effort",
+    "send_reasoning",
+];
+
 impl Source<'_> {
+    /// Parses a provider requirement slot in `iv.kdl`.
+    fn slot(&self, node: &KdlNode, name: &str) -> Result<Slot, ConfigError> {
+        let mut requires = Vec::new();
+        for child in node.iter_children() {
+            match child.name().value() {
+                "requires" => {
+                    for capability in self.strings(child)? {
+                        let capability: Capability = capability.parse().map_err(|error| {
+                            self.error(child, format!("provider slot `{name}`: {error}"))
+                        })?;
+                        requires.push(Requirement {
+                            capability,
+                            reason: Reason::Declared,
+                        });
+                    }
+                }
+                key if PROVIDER_KEYS.contains(&key) => {
+                    return Err(self.error(
+                        child,
+                        format!(
+                            "provider slot `{name}`: `{key}` configures the provider that fills \
+                             the slot, so it belongs in runner.kdl"
+                        ),
+                    ));
+                }
+                other => {
+                    return Err(self.error(
+                        child,
+                        format!("provider slot `{name}` has unknown child node `{other}`"),
+                    ));
+                }
+            }
+        }
+        Ok(Slot { requires })
+    }
+
+    /// Parses a provider in `runner.kdl`.
     fn provider(&self, node: &KdlNode, name: &str) -> Result<ProviderConfig, ConfigError> {
         for child in node.iter_children() {
             match child.name().value() {
-                "kind" | "path" | "base_url" | "model" | "api_key_env" | "max_tokens"
-                | "temperature" | "reasoning_effort" | "send_reasoning" => {}
+                key if PROVIDER_KEYS.contains(&key) => {}
+                "requires" => {
+                    return Err(self.error(
+                        child,
+                        format!(
+                            "provider `{name}`: `requires` is the slot's, in iv.kdl; a runner's \
+                             provider declares `capabilities`"
+                        ),
+                    ));
+                }
                 other => {
                     return Err(self.error(
                         child,
@@ -412,7 +508,21 @@ impl Source<'_> {
                 ));
             }
         };
-        Ok(ProviderConfig { path, kind })
+        let mut capabilities = IndexSet::new();
+        if let Some(child) = self.child(node, "capabilities")? {
+            for capability in self.strings(child)? {
+                capabilities.insert(
+                    capability.parse().map_err(|error| {
+                        self.error(child, format!("provider `{name}`: {error}"))
+                    })?,
+                );
+            }
+        }
+        Ok(ProviderConfig {
+            path,
+            capabilities,
+            kind,
+        })
     }
 }
 

@@ -1,26 +1,12 @@
-// iv configuration. Relative paths resolve against this file's directory.
+// iv.kdl: what the harness is. `ivcli build` turns it into an image. Where
+// it runs (the providers, the database, and the directory relative paths in
+// profile config resolve against) lives in runner.kdl.
 
-database_url "postgres://iv:iv@localhost:54329/iv"
 default_agent "assistant"
 
-provider lmstudio {
-    kind "openai"
-    base_url "http://localhost:1234/v1"
-    model "thinkingmachines/inkling-2-mini"
-    // Selects text variants: model-facing text (`system`, `prompt`,
-    // descriptions, instructions) may have children keyed by provider path,
-    // and the longest key that's a prefix of this path wins.
-    path "thinkingmachines:inkling:2-mini"
-    max_tokens 24576
-    // The model's default deliberates at length every turn, often exhausting
-    // `max_tokens` before acting; `low` reasons about a quarter as much.
-    reasoning_effort "low"
-    // Without its earlier reasoning, the model forgets what it just did between
-    // tool calls (e.g. re-running a check it already ran). `always` rather than
-    // `turn` keeps LM Studio's prompt cache hitting on the next message; with
-    // `turn`, a follow-up to a long agent turn reprocesses that whole turn.
-    send_reasoning "always"
-}
+// A provider requirement slot, filled by runner.kdl. The build adds what its
+// agents imply: tools, and forced tool choice for agents with exits.
+provider main
 
 // MARK: Tool profiles
 // Each names an interface: `fs`, `command`, and `time` come from the prelude
@@ -74,7 +60,7 @@ profile cargo {
 // MARK: Agents
 
 agent assistant {
-    provider "lmstudio"
+    provider "main"
     system """
         You are iv, a terse, capable assistant running inside a local agent \
             harness. Prefer short answers. Use tools when they help; delegate \
@@ -105,7 +91,7 @@ agent assistant {
 }
 
 agent researcher {
-    provider "lmstudio"
+    provider "main"
     description "Answers a question by reading files in the workspace, then reports its findings and sources."
     system """
         You are a research subagent. Answer the question by listing and reading \

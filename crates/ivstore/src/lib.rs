@@ -218,8 +218,8 @@ impl TreeStore for PgStore {
                     sqlx::query(
                         "insert into activation_records \
                          (id, parent_id, patch, node, hook, session_id, caller, input, causes, \
-                          via, state) \
-                         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+                          via, state, image) \
+                         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
                     )
                     .bind(record.id.as_uuid())
                     .bind(record.parent.map(|parent| parent.as_uuid()))
@@ -238,6 +238,7 @@ impl TreeStore for PgStore {
                     )
                     .bind(record.via.as_deref())
                     .bind(record.state)
+                    .bind(record.image.map(|image| image.to_string()))
                     .execute(&mut *tx)
                     .await?;
                     let detail = json!({
@@ -245,6 +246,7 @@ impl TreeStore for PgStore {
                         "patch": record.patch,
                         "node": record.node,
                         "hook": record.hook,
+                        "image": record.image,
                         "causes": record.causes,
                         "via": record.via,
                     });
