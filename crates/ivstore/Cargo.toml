@@ -12,8 +12,8 @@ anyhow.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
 ivagent.workspace = true
-ivcore.workspace = true
-ivllm.workspace = true
+ivcore = { workspace = true, features = ["sqlx"] }
+ivllm = { workspace = true, features = ["sqlx"] }
 serde_json.workspace = true
 sqlx.workspace = true
 uuid.workspace = true

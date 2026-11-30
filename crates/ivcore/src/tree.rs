@@ -40,9 +40,13 @@ impl Frame {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, sqlx::Type)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "sqlx", derive(sqlx::Type))]
 #[serde(rename_all = "snake_case")]
-#[sqlx(type_name = "record_state", rename_all = "snake_case")]
+#[cfg_attr(
+    feature = "sqlx",
+    sqlx(type_name = "record_state", rename_all = "snake_case")
+)]
 pub enum RecordState {
     /// Dispatched, or executing as a task.
     Running,
