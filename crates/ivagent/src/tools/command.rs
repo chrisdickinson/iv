@@ -1,5 +1,5 @@
-//! A profile that runs allowlisted commands in a workspace directory, e.g. so
-//! an agent can check that its edits build.
+//! The `command` interface's implementation: runs allowlisted commands in a
+//! workspace directory, e.g. so an agent can check that its edits build.
 
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -8,57 +8,68 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use ivcore::{ActionContext, Schema};
-use ivllm::ToolDefinition;
+use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::world::{Tool, ToolImpl, ToolProfile};
+use crate::interface::{Provided, Request};
+use crate::world::ToolImpl;
 
 /// The most bytes of each output stream `run` returns, split between the
 /// stream's start and end, where compilers and test runners put the details
 /// and the summary.
 const OUTPUT_LIMIT: usize = 24 * 1024;
 
-#[derive(Clone, Debug)]
-pub struct CommandConfig {
+/// The `command` interface's config.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Settings {
     /// The directory commands run in.
-    pub root: PathBuf,
-    /// The argument prefixes a command must start with, e.g.
-    /// `["cargo", "check"]`.
-    pub allow: Vec<Vec<String>>,
-    pub timeout: Duration,
+    root: PathBuf,
+    /// The prefixes a command must start with, e.g. `"cargo check"`.
+    allow: Vec<String>,
+    #[serde(default = "default_timeout_secs")]
+    timeout_secs: u64,
 }
 
-pub fn profile(name: &str, config: CommandConfig) -> ToolProfile {
-    let allowed = config
-        .allow
+fn default_timeout_secs() -> u64 {
+    300
+}
+
+#[derive(Clone, Debug)]
+struct CommandConfig {
+    root: PathBuf,
+    /// The argument prefixes a command must start with, e.g.
+    /// `["cargo", "check"]`.
+    allow: Vec<Vec<String>>,
+    timeout: Duration,
+}
+
+pub fn provide(request: &Request<'_>) -> anyhow::Result<Vec<Provided>> {
+    let settings: Settings = request.config()?;
+    let config = CommandConfig {
+        root: request.resolve(&settings.root),
+        allow: settings
+            .allow
+            .iter()
+            .map(|prefix| prefix.split_whitespace().map(str::to_owned).collect())
+            .collect(),
+        timeout: Duration::from_secs(settings.timeout_secs),
+    };
+    anyhow::ensure!(
+        config.allow.iter().all(|prefix| !prefix.is_empty()),
+        "`allow` has an empty prefix, which would allow every command"
+    );
+    let run = Arc::new(Run(config));
+    Ok(request
+        .tools
         .iter()
-        .map(|prefix| format!("`{}`", prefix.join(" ")))
-        .collect::<Vec<_>>()
-        .join(", ");
-    ToolProfile {
-        name: name.to_owned(),
-        instructions: Some(format!(
-            "`run` runs a command in the workspace root. Commands must start with one of: \
-             {allowed}."
-        )),
-        tools: vec![Tool {
-            definition: ToolDefinition {
-                name: "run".to_owned(),
-                description: format!(
-                    "Runs a command without a shell and returns its exit status and output. \
-                     Allowed prefixes: {allowed}."
-                ),
-                parameters: Schema::object([(
-                    "args",
-                    Schema::array(Schema::string()).describe(
-                        "The program and its arguments, one per item, e.g. \
-                         [\"cargo\", \"check\", \"--workspace\"].",
-                    ),
-                )]),
-            },
-            implementation: Arc::new(Run(config)),
-        }],
-    }
+        .filter(|&&tool| tool == "run")
+        .map(|&tool| Provided {
+            name: tool.to_owned(),
+            parameters: Schema::object([("args", Schema::array(Schema::string()))]),
+            implementation: run.clone(),
+        })
+        .collect())
 }
 
 struct Run(CommandConfig);

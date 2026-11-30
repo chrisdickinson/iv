@@ -1,0 +1,77 @@
+// The prelude: interfaces of the built-in tools, compiled into every
+// configuration. Their implementations live in `ivagent::tools`.
+//
+// Text may substitute `{{tool.<name>}}`, a selected tool's name after
+// renaming, and `{{config.<key>}}`, a value from the profile's config. A
+// tool's own `instructions` are included only when a profile selects it.
+
+interface time {
+    config
+    tool now {
+        description "Returns the current local date and time in RFC 3339 format."
+    }
+}
+
+interface fs {
+    config {
+        param root "string" description="The directory the tools are confined to."
+    }
+    instructions """
+        `{{tool.list_dir}}`, `{{tool.read_file}}`, and `{{tool.search}}` read a \
+            directory. Paths are relative to its root. Prefer `{{tool.search}}` to \
+            find code over reading files one by one.
+        """
+    tool list_dir {
+        description "Lists a workspace directory. Directories end in `/`."
+        param path "string" description="A path relative to the workspace root; `.` is the root."
+    }
+    tool read_file {
+        description "Reads a UTF-8 file from the workspace, or a range of its lines."
+        param path "string" description="A path relative to the workspace root."
+        param offset "integer" optional=#true description="The first line to read, counting from 1."
+        param limit "integer" optional=#true description="How many lines to read."
+    }
+    tool search {
+        description """
+            Searches workspace files for lines matching a regular expression, \
+                skipping files ignored by git. Returns `path:line: text` for each match.
+            """
+        param pattern "string" description="A regular expression (Rust syntax), e.g. `fn \\w+_status`."
+        param path "string" optional=#true description="A file or directory to search; defaults to the root."
+    }
+    tool write_file {
+        description "Creates or overwrites a workspace file, creating parent directories as needed."
+        instructions "`{{tool.write_file}}` creates or overwrites a file."
+        param path "string" description="A path relative to the workspace root."
+        param content "string" description="The file's complete new contents."
+    }
+    tool edit_file {
+        description """
+            Replaces `old_text` with `new_text` in a workspace file. `old_text` must \
+                appear exactly once, matching the file character for character, \
+                including indentation.
+            """
+        instructions "`{{tool.edit_file}}` replaces exact text in a file; read the file before editing it."
+        param path "string" description="A path relative to the workspace root."
+        param old_text "string" description="Text copied exactly from the file, with enough surrounding lines to be unique."
+        param new_text "string" description="The replacement; empty deletes it."
+    }
+    tool delete_file {
+        description "Deletes a workspace file. Directories are left alone."
+        instructions "`{{tool.delete_file}}` removes a file."
+        param path "string" description="A path relative to the workspace root."
+    }
+}
+
+interface command {
+    config {
+        param root "string" description="The directory commands run in."
+        param allow "array" items="string" description="The prefixes a command must start with, e.g. `cargo check`."
+        param timeout_secs "integer" optional=#true description="How long a command may run; 300 by default."
+    }
+    instructions "`{{tool.run}}` runs a command in the workspace root. Commands must start with one of: {{config.allow | code | join}}."
+    tool run {
+        description "Runs a command without a shell and returns its exit status and output. Allowed prefixes: {{config.allow | code | join}}."
+        param args "array" items="string" description=#"The program and its arguments, one per item, e.g. ["cargo", "check", "--workspace"]."#
+    }
+}

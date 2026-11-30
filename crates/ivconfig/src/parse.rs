@@ -1,0 +1,1039 @@
+//! Parsing: `iv.kdl`, with the prelude's interfaces, into a [`Config`].
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use indexmap::{IndexMap, IndexSet};
+use ivagent::{Interface, ProfileSpec, Rename, Selection, Template, ToolSpec};
+use ivcore::Schema;
+use ivcore::schema::{Kind, Object};
+use ivllm::SendReasoning;
+use kdl::{KdlDocument, KdlNode, KdlValue};
+use serde_json::{Map, Number, Value};
+
+use crate::{AgentConfig, Config, ConfigError, ExitConfig, ProviderConfig, WorldEntry};
+
+/// The interfaces of the built-in tools.
+const PRELUDE: &str = include_str!("std.kdl");
+
+const DEFAULT_PROMPT: &str = "{{message}}";
+const DEFAULT_MAX_TURNS: usize = 16;
+
+/// Parses `text`, read from `path`, into a configuration whose `root` is
+/// unset.
+pub(crate) fn config(text: &str, path: &Path) -> Result<Config, ConfigError> {
+    let prelude = Source {
+        path: Path::new("std.kdl"),
+        text: PRELUDE,
+    };
+    let mut interfaces: IndexMap<String, Arc<Interface>> = IndexMap::new();
+    for node in prelude.document()?.nodes() {
+        let interface = prelude.interface(node)?;
+        interfaces.insert(interface.name.clone(), Arc::new(interface));
+    }
+    let builtin = interfaces.len();
+
+    let source = Source { path, text };
+    let doc = source.document()?;
+    // Interfaces come first, so a profile can use one defined below it.
+    for node in doc.nodes() {
+        if node.name().value() != "interface" {
+            continue;
+        }
+        let interface = source.interface(node)?;
+        match interfaces.get_index_of(&interface.name) {
+            Some(index) if index < builtin => {
+                return Err(source.error(
+                    node,
+                    format!(
+                        "interface `{}` is already defined by the prelude (std.kdl)",
+                        interface.name
+                    ),
+                ));
+            }
+            Some(_) => {
+                return Err(source.error(
+                    node,
+                    format!("interface `{}` is defined twice", interface.name),
+                ));
+            }
+            None => {
+                interfaces.insert(interface.name.clone(), Arc::new(interface));
+            }
+        }
+    }
+
+    let mut database_url = None;
+    let mut default_agent = None;
+    let mut providers = IndexMap::new();
+    let mut profiles = IndexMap::new();
+    let mut agents = IndexMap::new();
+    for node in doc.nodes() {
+        match node.name().value() {
+            "interface" => {}
+            "database_url" => database_url = Some(source.string(node)?),
+            "default_agent" => default_agent = Some(source.string(node)?),
+            "provider" => {
+                let name = source.name(node)?;
+                let provider = source.provider(node, &name)?;
+                source.insert(&mut providers, node, "provider", name, provider)?;
+            }
+            "profile" => {
+                let name = source.name(node)?;
+                let profile = source.profile(node, &name, &interfaces)?;
+                source.insert(&mut profiles, node, "profile", name, profile)?;
+            }
+            "agent" => {
+                let name = source.name(node)?;
+                let agent = source.agent(node, &name)?;
+                source.insert(&mut agents, node, "agent", name, agent)?;
+            }
+            other => {
+                return Err(source.error(node, format!("unknown top-level node `{other}`")));
+            }
+        }
+    }
+    Ok(Config {
+        database_url,
+        default_agent,
+        providers,
+        interfaces,
+        profiles,
+        agents,
+        root: PathBuf::new(),
+    })
+}
+
+/// A KDL document being parsed, kept to locate errors.
+#[derive(Clone, Copy)]
+struct Source<'a> {
+    path: &'a Path,
+    text: &'a str,
+}
+
+// MARK: Nodes
+
+impl Source<'_> {
+    fn document(&self) -> Result<KdlDocument, ConfigError> {
+        self.text
+            .parse::<KdlDocument>()
+            .map_err(|error| ConfigError::Parse {
+                path: self.path.to_owned(),
+                message: format_kdl_error(self.text, &error),
+            })
+    }
+
+    /// Returns an error at `node`'s line.
+    fn error(&self, node: &KdlNode, message: impl fmt::Display) -> ConfigError {
+        let offset = node.span().offset().min(self.text.len());
+        let line = self.text[..offset].matches('\n').count() + 1;
+        ConfigError::Parse {
+            path: self.path.to_owned(),
+            message: format!("line {line}: {message}"),
+        }
+    }
+
+    fn insert<T>(
+        &self,
+        map: &mut IndexMap<String, T>,
+        node: &KdlNode,
+        kind: &str,
+        name: String,
+        value: T,
+    ) -> Result<(), ConfigError> {
+        if map.contains_key(&name) {
+            return Err(self.error(node, format!("{kind} `{name}` is defined twice")));
+        }
+        map.insert(name, value);
+        Ok(())
+    }
+
+    /// Splits `node`'s entries into arguments and properties, rejecting
+    /// properties not in `allowed`.
+    fn entries<'n>(
+        &self,
+        node: &'n KdlNode,
+        allowed: &[&str],
+    ) -> Result<(Vec<&'n KdlValue>, IndexMap<&'n str, &'n KdlValue>), ConfigError> {
+        let mut args = Vec::new();
+        let mut props = IndexMap::new();
+        for entry in node.entries() {
+            match entry.name() {
+                None => args.push(entry.value()),
+                Some(key) if allowed.contains(&key.value()) => {
+                    if props.insert(key.value(), entry.value()).is_some() {
+                        return Err(self.error(
+                            node,
+                            format!("`{}` repeats `{}=`", node.name().value(), key.value()),
+                        ));
+                    }
+                }
+                Some(key) => {
+                    return Err(self.error(
+                        node,
+                        format!(
+                            "`{}` has unknown property `{}=`",
+                            node.name().value(),
+                            key.value()
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok((args, props))
+    }
+
+    /// Returns `node`'s one argument.
+    fn value<'n>(&self, node: &'n KdlNode) -> Result<&'n KdlValue, ConfigError> {
+        match self.entries(node, &[])?.0.as_slice() {
+            [value] => Ok(value),
+            _ => Err(self.error(
+                node,
+                format!("`{}` takes exactly one argument", node.name().value()),
+            )),
+        }
+    }
+
+    fn string(&self, node: &KdlNode) -> Result<String, ConfigError> {
+        self.value(node)?
+            .as_string()
+            .map(str::to_owned)
+            .ok_or_else(|| self.error(node, format!("`{}` must be a string", node.name().value())))
+    }
+
+    /// Returns `node`'s first argument, its name, ignoring the rest.
+    fn name(&self, node: &KdlNode) -> Result<String, ConfigError> {
+        node.entries()
+            .first()
+            .filter(|entry| entry.name().is_none())
+            .and_then(|entry| entry.value().as_string())
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                self.error(
+                    node,
+                    format!("`{}` is missing its name", node.name().value()),
+                )
+            })
+    }
+
+    /// Returns `node`'s only child named `key`, if it has one.
+    fn child<'n>(&self, node: &'n KdlNode, key: &str) -> Result<Option<&'n KdlNode>, ConfigError> {
+        let mut found = None;
+        for candidate in node.iter_children() {
+            if candidate.name().value() == key {
+                if found.is_some() {
+                    return Err(self.error(candidate, format!("`{key}` appears more than once")));
+                }
+                found = Some(candidate);
+            }
+        }
+        Ok(found)
+    }
+
+    fn child_string(&self, node: &KdlNode, key: &str) -> Result<Option<String>, ConfigError> {
+        self.child(node, key)?
+            .map(|child| self.string(child))
+            .transpose()
+    }
+
+    fn required_string(&self, node: &KdlNode, key: &str) -> Result<String, ConfigError> {
+        self.child_string(node, key)?.ok_or_else(|| {
+            self.error(
+                node,
+                format!("`{}` is missing `{key}`", node.name().value()),
+            )
+        })
+    }
+
+    fn child_int<T: TryFrom<i128>>(
+        &self,
+        node: &KdlNode,
+        key: &str,
+    ) -> Result<Option<T>, ConfigError> {
+        let Some(child) = self.child(node, key)? else {
+            return Ok(None);
+        };
+        self.value(child)?
+            .as_integer()
+            .and_then(|value| T::try_from(value).ok())
+            .map(Some)
+            .ok_or_else(|| self.error(child, format!("`{key}` must be a non-negative integer")))
+    }
+
+    fn child_f32(&self, node: &KdlNode, key: &str) -> Result<Option<f32>, ConfigError> {
+        let Some(child) = self.child(node, key)? else {
+            return Ok(None);
+        };
+        self.value(child)?
+            .as_float()
+            .map(|value| Some(value as f32))
+            .ok_or_else(|| self.error(child, format!("`{key}` must be a number")))
+    }
+
+    fn child_template(&self, node: &KdlNode, key: &str) -> Result<Option<Template>, ConfigError> {
+        let Some(child) = self.child(node, key)? else {
+            return Ok(None);
+        };
+        self.string(child)?
+            .parse()
+            .map(Some)
+            .map_err(|error| self.error(child, format!("`{key}`: {error}")))
+    }
+
+    /// Returns every argument of `node`, each a string.
+    fn strings(&self, node: &KdlNode) -> Result<Vec<String>, ConfigError> {
+        self.entries(node, &[])?
+            .0
+            .into_iter()
+            .map(|value| {
+                value.as_string().map(str::to_owned).ok_or_else(|| {
+                    self.error(node, format!("`{}` takes strings", node.name().value()))
+                })
+            })
+            .collect()
+    }
+}
+
+// MARK: Providers
+
+impl Source<'_> {
+    fn provider(&self, node: &KdlNode, name: &str) -> Result<ProviderConfig, ConfigError> {
+        for child in node.iter_children() {
+            match child.name().value() {
+                "kind" | "base_url" | "model" | "api_key_env" | "max_tokens" | "temperature"
+                | "reasoning_effort" | "send_reasoning" => {}
+                other => {
+                    return Err(self.error(
+                        child,
+                        format!("provider `{name}` has unknown child node `{other}`"),
+                    ));
+                }
+            }
+        }
+        let kind = self.required_string(node, "kind")?;
+        match kind.as_str() {
+            "openai" => Ok(ProviderConfig::Openai {
+                base_url: self.required_string(node, "base_url")?,
+                model: self.required_string(node, "model")?,
+                api_key_env: self.child_string(node, "api_key_env")?,
+                max_tokens: self.child_int(node, "max_tokens")?,
+                temperature: self.child_f32(node, "temperature")?,
+                reasoning_effort: self.child_string(node, "reasoning_effort")?,
+                send_reasoning: match self.child_string(node, "send_reasoning")?.as_deref() {
+                    None | Some("never") => SendReasoning::Never,
+                    Some("turn") => SendReasoning::Turn,
+                    Some("always") => SendReasoning::Always,
+                    Some(other) => {
+                        return Err(self.error(
+                            node,
+                            format!(
+                                "provider `{name}`: `send_reasoning` must be \"never\", \"turn\" \
+                                 or \"always\", not `{other}`"
+                            ),
+                        ));
+                    }
+                },
+            }),
+            other => Err(self.error(
+                node,
+                format!("provider `{name}` has unknown kind `{other}`"),
+            )),
+        }
+    }
+}
+
+// MARK: Interfaces
+
+impl Source<'_> {
+    fn interface(&self, node: &KdlNode) -> Result<Interface, ConfigError> {
+        if node.name().value() != "interface" {
+            return Err(self.error(node, "the prelude may only define interfaces"));
+        }
+        let name = self.name(node)?;
+        let owner = format!("interface `{name}`");
+        let mut config = None;
+        let mut tools: Vec<ToolSpec> = Vec::new();
+        for child in node.iter_children() {
+            match child.name().value() {
+                "config" => {
+                    if config.is_some() {
+                        return Err(self.error(child, format!("{owner} has two `config` blocks")));
+                    }
+                    self.only_params(child, &format!("{owner} config"))?;
+                    config = Some(object_schema(
+                        self.params(child, &format!("{owner} config"))?,
+                    ));
+                }
+                "instructions" => {}
+                "tool" => {
+                    let tool = self.tool(child, &owner)?;
+                    if tools.iter().any(|existing| existing.name == tool.name) {
+                        return Err(self
+                            .error(child, format!("{owner} defines tool `{}` twice", tool.name)));
+                    }
+                    tools.push(tool);
+                }
+                other => {
+                    return Err(
+                        self.error(child, format!("{owner} has unknown child node `{other}`"))
+                    );
+                }
+            }
+        }
+        let interface = Interface {
+            name,
+            config,
+            instructions: self.child_template(node, "instructions")?,
+            tools,
+        };
+        self.check_substitutions(node, &interface)?;
+        Ok(interface)
+    }
+
+    fn tool(&self, node: &KdlNode, interface: &str) -> Result<ToolSpec, ConfigError> {
+        let name = self.name(node)?;
+        let owner = format!("{interface} tool `{name}`");
+        for child in node.iter_children() {
+            match child.name().value() {
+                "description" | "instructions" | "param" => {}
+                other => {
+                    return Err(
+                        self.error(child, format!("{owner} has unknown child node `{other}`"))
+                    );
+                }
+            }
+        }
+        Ok(ToolSpec {
+            description: self
+                .child_template(node, "description")?
+                .unwrap_or_default(),
+            instructions: self.child_template(node, "instructions")?,
+            parameters: object_schema(self.params(node, &owner)?),
+            name,
+        })
+    }
+
+    /// Checks that the interface's text substitutes only its own tools and,
+    /// when it declares a config schema, only keys of that schema.
+    fn check_substitutions(
+        &self,
+        node: &KdlNode,
+        interface: &Interface,
+    ) -> Result<(), ConfigError> {
+        let texts = interface.instructions.iter().chain(
+            interface
+                .tools
+                .iter()
+                .flat_map(|tool| std::iter::once(&tool.description).chain(&tool.instructions)),
+        );
+        let keys = match interface.config.as_ref().map(|schema| &schema.kind) {
+            Some(Kind::Object(object)) => Some(&object.properties),
+            _ => None,
+        };
+        for path in texts.flat_map(Template::paths) {
+            let shown = path.join(".");
+            let problem = match path {
+                [scope, tool] if scope == "tool" => interface
+                    .tool(tool)
+                    .is_none()
+                    .then(|| format!("`{{{{{shown}}}}}` names a tool the interface lacks")),
+                [scope, key, ..] if scope == "config" => keys
+                    .is_some_and(|keys| !keys.contains_key(key))
+                    .then(|| format!("`{{{{{shown}}}}}` names a key its config lacks")),
+                _ => Some(format!(
+                    "`{{{{{shown}}}}}` must be `{{{{tool.<name>}}}}` or `{{{{config.<key>}}}}`"
+                )),
+            };
+            if let Some(problem) = problem {
+                return Err(self.error(node, format!("interface `{}`: {problem}", interface.name)));
+            }
+        }
+        Ok(())
+    }
+}
+
+// MARK: Profiles
+
+impl Source<'_> {
+    fn profile(
+        &self,
+        node: &KdlNode,
+        name: &str,
+        interfaces: &IndexMap<String, Arc<Interface>>,
+    ) -> Result<ProfileSpec, ConfigError> {
+        let owner = format!("profile `{name}`");
+        for child in node.iter_children() {
+            let retired = match child.name().value() {
+                "interface" | "only" | "except" | "config" => continue,
+                "kind" => "`kind` is now `interface`, e.g. `interface \"fs\"`".to_owned(),
+                "write" => "`write` is retired; select tools with `only` or `except`".to_owned(),
+                "prefix" => format!(
+                    "`prefix` is retired; rename tools where an agent uses the profile, e.g. \
+                     `world {{ profile \"{name}\" as=\"deps_*\" }}`"
+                ),
+                key @ ("root" | "allow" | "timeout_secs") => {
+                    format!("move `{key}` into the profile's `config {{ }}` block")
+                }
+                "agent" | "description" => "agent profiles are retired; list the agent in a \
+                                            world instead, e.g. `world { agent \"researcher\" }`"
+                    .to_owned(),
+                other => format!("unknown child node `{other}`"),
+            };
+            return Err(self.error(child, format!("{owner}: {retired}")));
+        }
+        let interface_name = self.required_string(node, "interface")?;
+        let interface = interfaces.get(&interface_name).ok_or_else(|| {
+            self.error(
+                node,
+                format!("{owner} uses unknown interface `{interface_name}`"),
+            )
+        })?;
+        let selection = match (self.child(node, "only")?, self.child(node, "except")?) {
+            (None, None) => Selection::All,
+            (Some(only), None) => Selection::Only(self.strings(only)?),
+            (None, Some(except)) => Selection::Except(self.strings(except)?),
+            (Some(_), Some(except)) => {
+                return Err(self.error(except, format!("{owner} has both `only` and `except`")));
+            }
+        };
+        let config = match self.child(node, "config")? {
+            None => Value::Object(Map::new()),
+            Some(config) => {
+                if !config.entries().is_empty() {
+                    return Err(self.error(config, format!("{owner}: `config` takes no arguments")));
+                }
+                self.config_object(config, interface.config.as_ref())?
+            }
+        };
+        let profile = ProfileSpec {
+            name: name.to_owned(),
+            interface: interface.clone(),
+            selection,
+            config,
+        };
+        profile.check().map_err(|error| self.error(node, error))?;
+        Ok(profile)
+    }
+
+    /// Converts a config block's children to a JSON object. With a schema,
+    /// each key's schema decides its shape: an array collects every argument
+    /// of every node with that name, so a single `allow` node still makes an
+    /// array, and an object takes its node's children. Without one, a key
+    /// with one argument is a scalar; a key that repeats or has several
+    /// arguments, an array; a key with children, an object.
+    fn config_object(&self, node: &KdlNode, schema: Option<&Schema>) -> Result<Value, ConfigError> {
+        let object = match schema.map(|schema| &schema.kind) {
+            Some(Kind::Object(object)) => Some(object),
+            _ => None,
+        };
+        let mut groups: IndexMap<&str, Vec<&KdlNode>> = IndexMap::new();
+        for child in node.iter_children() {
+            groups.entry(child.name().value()).or_default().push(child);
+        }
+        let mut map = Map::new();
+        for (key, nodes) in groups {
+            let property = match object {
+                Some(object) => match object.properties.get(key) {
+                    Some(property) => Some(property),
+                    None if object.closed => {
+                        let expected = object
+                            .properties
+                            .keys()
+                            .map(|key| format!("`{key}`"))
+                            .collect::<Vec<_>>();
+                        let expected = if expected.is_empty() {
+                            "it takes none".to_owned()
+                        } else {
+                            format!("expected {}", expected.join(", "))
+                        };
+                        return Err(
+                            self.error(nodes[0], format!("unknown config key `{key}`; {expected}"))
+                        );
+                    }
+                    None => None,
+                },
+                None => None,
+            };
+            map.insert(key.to_owned(), self.config_value(key, &nodes, property)?);
+        }
+        Ok(Value::Object(map))
+    }
+
+    fn config_value(
+        &self,
+        key: &str,
+        nodes: &[&KdlNode],
+        schema: Option<&Schema>,
+    ) -> Result<Value, ConfigError> {
+        match schema.map(|schema| &schema.kind) {
+            Some(Kind::Array(items)) => {
+                let mut values = Vec::new();
+                for node in nodes {
+                    let (args, _) = self.entries(node, &[])?;
+                    if node.children().is_some() {
+                        if !args.is_empty() {
+                            return Err(self.error(
+                                node,
+                                format!("config key `{key}` has both arguments and children"),
+                            ));
+                        }
+                        values.push(self.config_object(node, Some(items))?);
+                    }
+                    for arg in args {
+                        values.push(self.json(node, arg)?);
+                    }
+                }
+                Ok(Value::Array(values))
+            }
+            Some(Kind::Any) | None if nodes.len() > 1 => nodes
+                .iter()
+                .map(|node| self.loose(key, node))
+                .collect::<Result<_, _>>()
+                .map(Value::Array),
+            Some(Kind::Any) | None => self.loose(key, nodes[0]),
+            Some(_) if nodes.len() > 1 => Err(self.error(
+                nodes[1],
+                format!("config key `{key}` appears more than once"),
+            )),
+            Some(Kind::Object(_)) => {
+                if !self.entries(nodes[0], &[])?.0.is_empty() {
+                    return Err(self.error(
+                        nodes[0],
+                        format!("config key `{key}` takes children, not arguments"),
+                    ));
+                }
+                self.config_object(nodes[0], schema)
+            }
+            Some(_) => {
+                let value = self.value(nodes[0])?;
+                self.json(nodes[0], value)
+            }
+        }
+    }
+
+    /// Converts a node with no schema to guide it.
+    fn loose(&self, key: &str, node: &KdlNode) -> Result<Value, ConfigError> {
+        let (args, _) = self.entries(node, &[])?;
+        match (args.as_slice(), node.children().is_some()) {
+            ([], true) => self.config_object(node, None),
+            ([value], false) => self.json(node, value),
+            ([], false) => Err(self.error(node, format!("config key `{key}` has no value"))),
+            (values, false) => values
+                .iter()
+                .map(|value| self.json(node, value))
+                .collect::<Result<_, _>>()
+                .map(Value::Array),
+            (_, true) => Err(self.error(
+                node,
+                format!("config key `{key}` has both arguments and children"),
+            )),
+        }
+    }
+
+    fn json(&self, node: &KdlNode, value: &KdlValue) -> Result<Value, ConfigError> {
+        Ok(match value {
+            KdlValue::String(text) => Value::String(text.clone()),
+            KdlValue::Integer(integer) => i64::try_from(*integer)
+                .map(Value::from)
+                .or_else(|_| u64::try_from(*integer).map(Value::from))
+                .map_err(|_| self.error(node, format!("{integer} is too large")))?,
+            KdlValue::Float(float) => Number::from_f64(*float)
+                .map(Value::Number)
+                .ok_or_else(|| self.error(node, format!("{float} is not a finite number")))?,
+            KdlValue::Bool(boolean) => Value::Bool(*boolean),
+            KdlValue::Null => Value::Null,
+        })
+    }
+}
+
+// MARK: Agents
+
+impl Source<'_> {
+    fn agent(&self, node: &KdlNode, name: &str) -> Result<AgentConfig, ConfigError> {
+        let owner = format!("agent `{name}`");
+        let mut exits = Vec::new();
+        for child in node.iter_children() {
+            match child.name().value() {
+                "exit" => exits.push(self.exit(child, &owner)?),
+                "provider" | "system" | "prompt" | "world" | "max_turns" | "description" => {}
+                other => {
+                    return Err(
+                        self.error(child, format!("{owner} has unknown child node `{other}`"))
+                    );
+                }
+            }
+        }
+        let world = match self.child(node, "world")? {
+            None => Vec::new(),
+            Some(world) => self.world(world, &owner)?,
+        };
+        Ok(AgentConfig {
+            provider: self.required_string(node, "provider")?,
+            system: self.child_string(node, "system")?.unwrap_or_default(),
+            prompt: self
+                .child_string(node, "prompt")?
+                .unwrap_or_else(|| DEFAULT_PROMPT.to_owned()),
+            world,
+            exits,
+            max_turns: self
+                .child_int(node, "max_turns")?
+                .unwrap_or(DEFAULT_MAX_TURNS),
+            description: self.child_string(node, "description")?,
+        })
+    }
+
+    fn world(&self, node: &KdlNode, owner: &str) -> Result<Vec<WorldEntry>, ConfigError> {
+        if !node.entries().is_empty() {
+            return Err(self.error(
+                node,
+                format!(
+                    "{owner}: `world` lists what the agent can use in a block, e.g. \
+                     `world {{ profile \"workspace\" }}`"
+                ),
+            ));
+        }
+        let mut entries = Vec::new();
+        for child in node.iter_children() {
+            let entry = match child.name().value() {
+                "profile" => {
+                    let (_, props) = self.entries(child, &["as"])?;
+                    let rename = props
+                        .get("as")
+                        .map(|pattern| {
+                            let pattern = pattern.as_string().ok_or_else(|| {
+                                self.error(child, format!("{owner}: `as=` must be a string"))
+                            })?;
+                            pattern
+                                .parse::<Rename>()
+                                .map_err(|error| self.error(child, format!("{owner}: {error}")))
+                        })
+                        .transpose()?;
+                    WorldEntry::Profile {
+                        profile: self.name(child)?,
+                        rename,
+                    }
+                }
+                "agent" => {
+                    let (_, props) = self.entries(child, &["as", "description"])?;
+                    let prop = |key: &str| {
+                        props
+                            .get(key)
+                            .map(|value| {
+                                value.as_string().map(str::to_owned).ok_or_else(|| {
+                                    self.error(child, format!("{owner}: `{key}=` must be a string"))
+                                })
+                            })
+                            .transpose()
+                    };
+                    WorldEntry::Agent {
+                        agent: self.name(child)?,
+                        name: prop("as")?,
+                        description: prop("description")?,
+                    }
+                }
+                other => {
+                    return Err(self.error(
+                        child,
+                        format!(
+                            "{owner}: `world` has unknown child node `{other}` (expected \
+                             `profile` or `agent`)"
+                        ),
+                    ));
+                }
+            };
+            entries.push(entry);
+        }
+        Ok(entries)
+    }
+
+    pub(crate) fn exit(&self, node: &KdlNode, agent: &str) -> Result<ExitConfig, ConfigError> {
+        let name = self.name(node)?;
+        let owner = format!("{agent} exit `{name}`");
+        for child in node.iter_children() {
+            match child.name().value() {
+                "description" | "param" => {}
+                other => {
+                    return Err(
+                        self.error(child, format!("{owner} has unknown child node `{other}`"))
+                    );
+                }
+            }
+        }
+        Ok(ExitConfig {
+            description: self.child_string(node, "description")?.unwrap_or_default(),
+            parameters: object_schema(self.params(node, &owner)?),
+            name,
+        })
+    }
+}
+
+// MARK: Parameters
+
+struct Param {
+    name: String,
+    schema: Schema,
+    optional: bool,
+}
+
+impl Source<'_> {
+    /// Rejects children of `node` other than `param`.
+    fn only_params(&self, node: &KdlNode, owner: &str) -> Result<(), ConfigError> {
+        match node
+            .iter_children()
+            .find(|child| child.name().value() != "param")
+        {
+            Some(child) => Err(self.error(
+                child,
+                format!("{owner} has unknown child node `{}`", child.name().value()),
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// Returns the `param` children of `node`.
+    fn params(&self, node: &KdlNode, owner: &str) -> Result<Vec<Param>, ConfigError> {
+        node.iter_children()
+            .filter(|child| child.name().value() == "param")
+            .map(|child| self.param(child, owner))
+            .collect()
+    }
+
+    fn param(&self, node: &KdlNode, owner: &str) -> Result<Param, ConfigError> {
+        let (args, props) = self.entries(node, &["description", "optional", "items"])?;
+        let [name, type_name] = args.as_slice() else {
+            return Err(self.error(node, format!("{owner} param must have a name and a type")));
+        };
+        let (Some(name), Some(type_name)) = (name.as_string(), type_name.as_string()) else {
+            return Err(self.error(
+                node,
+                format!("{owner} param's name and type must be strings"),
+            ));
+        };
+        let owner = format!("{owner} param `{name}`");
+        let string_prop = |key: &str| {
+            props
+                .get(key)
+                .map(|value| {
+                    value.as_string().ok_or_else(|| {
+                        self.error(node, format!("{owner}: `{key}=` must be a string"))
+                    })
+                })
+                .transpose()
+        };
+        let description = string_prop("description")?;
+        let items = string_prop("items")?;
+        let optional = match props.get("optional") {
+            None => false,
+            Some(value) => value.as_bool().ok_or_else(|| {
+                self.error(node, format!("{owner}: `optional=` must be a boolean"))
+            })?,
+        };
+        self.only_params(node, &owner)?;
+        let mut schema = self.param_type(node, type_name, items, &owner)?;
+        if let Some(description) = description {
+            schema = schema.describe(description);
+        }
+        Ok(Param {
+            name: name.to_owned(),
+            schema,
+            optional,
+        })
+    }
+
+    fn param_type(
+        &self,
+        node: &KdlNode,
+        type_name: &str,
+        items: Option<&str>,
+        owner: &str,
+    ) -> Result<Schema, ConfigError> {
+        let scalar = |name: &str| match name {
+            "string" => Some(Schema::string()),
+            "integer" => Some(Schema::integer()),
+            "number" => Some(Schema::number()),
+            "boolean" => Some(Schema::boolean()),
+            _ => None,
+        };
+        if let Some(schema) = scalar(type_name) {
+            return Ok(schema);
+        }
+        match type_name {
+            "array" => {
+                let items = items
+                    .ok_or_else(|| self.error(node, format!("{owner}: an array needs `items=`")))?;
+                let element = match items {
+                    "object" => object_schema(self.params(node, owner)?),
+                    other => scalar(other).ok_or_else(|| {
+                        self.error(
+                            node,
+                            format!(
+                                "{owner}: `items=` must be a scalar type or \"object\", not \
+                                 `{other}`"
+                            ),
+                        )
+                    })?,
+                };
+                Ok(Schema::array(element))
+            }
+            "object" => Ok(object_schema(self.params(node, owner)?)),
+            other => Err(self.error(
+                node,
+                format!(
+                    "{owner}: unknown type `{other}` (expected string, integer, number, boolean, \
+                     array or object)"
+                ),
+            )),
+        }
+    }
+}
+
+fn object_schema(params: Vec<Param>) -> Schema {
+    let mut properties = IndexMap::new();
+    let mut required = IndexSet::new();
+    for param in params {
+        if !param.optional {
+            required.insert(param.name.clone());
+        }
+        properties.insert(param.name, param.schema);
+    }
+    Kind::Object(Object {
+        properties,
+        required,
+        closed: true,
+    })
+    .into()
+}
+
+fn format_kdl_error(input: &str, error: &kdl::KdlError) -> String {
+    let mut lines = Vec::new();
+    for diagnostic in error.diagnostics.iter().take(5) {
+        let offset = diagnostic.span.offset();
+        let line = input[..offset.min(input.len())].matches('\n').count() + 1;
+        let mut message = format!(
+            "line {line}: {}",
+            diagnostic.message.as_deref().unwrap_or("invalid KDL")
+        );
+        if let Some(label) = &diagnostic.label {
+            message.push_str(&format!(" ({label})"));
+        }
+        if let Some(help) = &diagnostic.help {
+            message.push_str(&format!(": {help}"));
+        }
+        lines.push(message);
+    }
+    if lines.is_empty() {
+        "invalid KDL document".to_owned()
+    } else {
+        let mut message = lines.join("; ");
+        if error.diagnostics.len() > 5 {
+            message.push_str(&format!(
+                " (and {} more diagnostics)",
+                error.diagnostics.len() - 5
+            ));
+        }
+        message
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ivcore::schema::{Kind, Object};
+
+    use super::*;
+
+    #[track_caller]
+    fn object_of(schema: &Schema) -> &Object {
+        match &schema.kind {
+            Kind::Object(object) => object,
+            other => panic!("expected an object schema, found {other:?}"),
+        }
+    }
+
+    // MARK: Exits
+
+    #[test]
+    fn test_required_and_optional_params() {
+        let text = r#"
+exit report {
+    param answer "string" description="The answer."
+    param note "string" optional=#true
+}
+"#;
+        let source = Source {
+            path: Path::new("iv.kdl"),
+            text,
+        };
+        let doc = source.document().unwrap();
+        let exit = source.exit(&doc.nodes()[0], "agent `a`").unwrap();
+        let object = object_of(&exit.parameters);
+        assert!(object.required.contains("answer"));
+        assert!(!object.required.contains("note"));
+        assert_eq!(
+            object.properties["answer"].description.as_deref(),
+            Some("The answer.")
+        );
+    }
+
+    #[test]
+    fn test_object_param_with_nested_params() {
+        let text = r#"
+exit report {
+    param meta "object" {
+        param name "string"
+        param count "integer" optional=#true
+    }
+}
+"#;
+        let source = Source {
+            path: Path::new("iv.kdl"),
+            text,
+        };
+        let doc = source.document().unwrap();
+        let exit = source.exit(&doc.nodes()[0], "agent `a`").unwrap();
+        let object = object_of(&exit.parameters);
+        let nested = object_of(&object.properties["meta"]);
+        assert!(nested.required.contains("name"));
+        assert!(!nested.required.contains("count"));
+        assert_eq!(nested.properties["count"].kind, Kind::Integer);
+    }
+
+    #[test]
+    fn test_array_param_with_object_items() {
+        let text = r#"
+exit report {
+    param items "array" items="object" {
+        param id "string"
+    }
+}
+"#;
+        let source = Source {
+            path: Path::new("iv.kdl"),
+            text,
+        };
+        let doc = source.document().unwrap();
+        let exit = source.exit(&doc.nodes()[0], "agent `a`").unwrap();
+        let object = object_of(&exit.parameters);
+        match &object.properties["items"].kind {
+            Kind::Array(element) => assert!(object_of(element).required.contains("id")),
+            other => panic!("expected an array schema, found {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_unknown_type_is_an_error() {
+        let text = "exit report {\n    param x \"wat\"\n}\n";
+        let source = Source {
+            path: Path::new("iv.kdl"),
+            text,
+        };
+        let doc = source.document().unwrap();
+        let error = source.exit(&doc.nodes()[0], "agent `a`").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("line 2: agent `a` exit `report` param `x`: unknown type"),
+            "{error}"
+        );
+    }
+}

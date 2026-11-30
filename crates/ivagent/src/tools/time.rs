@@ -1,28 +1,25 @@
-//! A profile for telling the time.
+//! The `time` interface's implementation: telling the time.
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use ivcore::{ActionContext, Schema};
-use ivllm::ToolDefinition;
 use serde_json::{Value, json};
 
-use crate::world::{Tool, ToolImpl, ToolProfile};
+use crate::interface::{Provided, Request};
+use crate::world::ToolImpl;
 
-pub fn profile(name: &str) -> ToolProfile {
-    ToolProfile {
-        name: name.to_owned(),
-        instructions: None,
-        tools: vec![Tool {
-            definition: ToolDefinition {
-                name: "now".to_owned(),
-                description: "Returns the current local date and time in RFC 3339 format."
-                    .to_owned(),
-                parameters: Schema::object([]),
-            },
+pub fn provide(request: &Request<'_>) -> anyhow::Result<Vec<Provided>> {
+    Ok(request
+        .tools
+        .iter()
+        .filter(|&&tool| tool == "now")
+        .map(|&tool| Provided {
+            name: tool.to_owned(),
+            parameters: Schema::object([]),
             implementation: Arc::new(Now),
-        }],
-    }
+        })
+        .collect())
 }
 
 struct Now;

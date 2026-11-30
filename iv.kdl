@@ -19,47 +19,52 @@ provider lmstudio {
 }
 
 // MARK: Tool profiles
+// Each names an interface: `fs`, `command`, and `time` come from the prelude
+// (crates/ivconfig/src/std.kdl).
 
 profile time {
-    kind "time"
+    interface "time"
 }
 
 profile workspace {
-    kind "fs"
-    root "."
-    write #true
+    interface "fs"
+    config {
+        root "."
+    }
 }
 
-// The same directory, read-only.
+// The same directory, read-only. The fs implementation isn't asked for the
+// excluded tools, so it never builds them.
 profile reader {
-    kind "fs"
-    root "."
+    interface "fs"
+    except "write_file" "edit_file" "delete_file"
+    config {
+        root "."
+    }
 }
 
 // Dependency sources, read-only, so agents can check a crate's actual API.
+// Renamed with `as=` where it's used.
 profile deps {
-    kind "fs"
-    root "~/.cargo/registry/src"
-    prefix "deps_"
+    interface "fs"
+    only "list_dir" "read_file" "search"
+    config {
+        root "~/.cargo/registry/src"
+    }
 }
 
 profile cargo {
-    kind "command"
-    root "."
-    allow "cargo check"
-    allow "cargo build"
-    allow "cargo test"
-    allow "cargo clippy"
-    allow "cargo fmt"
-    allow "cargo tree"
-    allow "cargo run --quiet -p ivcli -- --memory agents"
-}
-
-// Exposes the `researcher` agent as a tool. Agents it's given to call it as a
-// subagent: each call is its own root frame in the activation tree.
-profile researcher {
-    kind "agent"
-    agent "researcher"
+    interface "command"
+    config {
+        root "."
+        allow "cargo check"
+        allow "cargo build"
+        allow "cargo test"
+        allow "cargo clippy"
+        allow "cargo fmt"
+        allow "cargo tree"
+        allow "cargo run --quiet -p ivcli -- --memory agents"
+    }
 }
 
 // MARK: Agents
@@ -84,11 +89,14 @@ agent assistant {
             choose the most reasonable interpretation, say which, and proceed.
         """
     prompt "{{message}}"
-    world "time"
-    world "workspace"
-    world "deps"
-    world "cargo"
-    world "researcher"
+    world {
+        profile "time"
+        profile "workspace"
+        profile "deps" as="deps_*"
+        profile "cargo"
+        // A subagent: each call is its own root frame in the activation tree.
+        agent "researcher"
+    }
     max_turns 80
 }
 
@@ -100,7 +108,9 @@ agent researcher {
             files in the workspace. Be thorough but brief.
         """
     prompt "{{question}}"
-    world "reader"
+    world {
+        profile "reader"
+    }
     max_turns 24
 
     exit report {
