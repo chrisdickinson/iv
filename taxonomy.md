@@ -186,6 +186,21 @@ The specific value provided to a tool invocation, fulfilling a single
 
 ---
 
+## Attach
+
+Resolving the profiles whose tools depend on a credential, such as an **MCP
+Server**'s, once per credential scope: connecting and authorizing, listing
+the tools, and checking that they satisfy the **Interface**. An agent's remote
+profiles attach before it first runs in a scope, and the result is cached for
+the scope. A failure fails the root call that needed it, listing every
+problem; the runner keeps going.
+
+Once attached, a remote that announces a change, or whose connection drops,
+is listed and checked again. A tool that no longer satisfies its spec fails
+its calls with an error the model can read.
+
+---
+
 ## Cached Action
 
 A type of action behavior. Returns a stored output for an input it has seen
@@ -363,6 +378,11 @@ collects every failure; any failure means the image can't run on that runner.
 A server running a standard protocol for creating a tool profile & associating it
 with tool implementations. The server may be connected over a number of
 transports.
+
+A **Runner** binds an **Interface** to a server (`implement`), spawned over
+stdio or reached over streamable HTTP. What the server lists can depend on
+who is authorized, so its tools are checked against the interface when they
+**Attach**, not when they **Link**.
 
 ---
 

@@ -14,6 +14,7 @@ use serde_json::Value;
 
 use crate::Services;
 use crate::agent::{self, AgentError, FACILITATOR, RENDER};
+use crate::attach::Remote;
 use crate::image::Capability;
 use crate::interface::{Factory, Linked, ProfileError, ProfileSpec};
 use crate::text::ProviderPath;
@@ -74,11 +75,12 @@ where
     }
 }
 
-/// Implementations of what specs import: profile factories by interface
-/// name, and intrinsic factories by name.
+/// Implementations of what specs import: profile factories and remotes by
+/// interface name, and intrinsic factories by name.
 #[derive(Clone, Default)]
 pub struct Registry {
     profiles: IndexMap<String, Arc<dyn Factory>>,
+    remotes: IndexMap<String, Arc<dyn Remote>>,
     intrinsics: IndexMap<String, Arc<dyn IntrinsicFactory>>,
 }
 
@@ -86,6 +88,14 @@ impl fmt::Debug for Registry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Registry")
             .field("profiles", &self.profiles.keys().collect::<Vec<_>>())
+            .field(
+                "remotes",
+                &self
+                    .remotes
+                    .iter()
+                    .map(|(interface, remote)| (interface, remote.describe()))
+                    .collect::<Vec<_>>(),
+            )
             .field("intrinsics", &self.intrinsics.keys().collect::<Vec<_>>())
             .finish()
     }
@@ -115,6 +125,17 @@ impl Registry {
         self
     }
 
+    /// Registers `remote` as the implementation of `interface`, in place of
+    /// any factory.
+    pub fn register_remote(
+        &mut self,
+        interface: impl Into<String>,
+        remote: Arc<dyn Remote>,
+    ) -> &mut Self {
+        self.remotes.insert(interface.into(), remote);
+        self
+    }
+
     pub fn register_intrinsic(
         &mut self,
         name: impl Into<String>,
@@ -125,8 +146,12 @@ impl Registry {
     }
 
     /// Builds `profile`'s tools with the factory for its interface and checks
-    /// them against the interface.
+    /// them against the interface. A remote's tools are checked when they're
+    /// attached instead.
     pub fn link_profile(&self, profile: &ProfileSpec, base: &Path) -> Result<Linked, ProfileError> {
+        if let Some(remote) = self.remotes.get(&profile.interface.name) {
+            return Linked::remote(remote.clone(), profile);
+        }
         let factory =
             self.profiles
                 .get(&profile.interface.name)

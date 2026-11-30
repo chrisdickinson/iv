@@ -24,3 +24,13 @@ provider main {
     // `turn`, a follow-up to a long agent turn reprocesses that whole turn.
     send_reasoning "always"
 }
+
+// An MCP server can implement an interface in place of the built-in one,
+// spawned (`command "npx" "-y" "…"`, with optional `env KEY="…"`) or remote
+// (`mcp "https://…"`, with optional `auth "bearer" env="TOKEN_VAR"`). Its
+// tools are checked against the interface when an agent first uses them.
+//
+// implement "issues" {
+//     mcp "https://mcp.example.com/issues"
+//     auth "bearer" env="ISSUES_TOKEN"
+// }

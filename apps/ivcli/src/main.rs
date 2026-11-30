@@ -146,8 +146,9 @@ async fn main() -> anyhow::Result<()> {
         proxy: Arc::new(AllowAll),
     };
     let providers = runner.providers()?;
+    let registry = runner.registry(&Registry::builtin());
     let runtime = image.link(Deployment {
-        registry: &Registry::builtin(),
+        registry: &registry,
         services: &services,
         providers: &providers,
         root: &runner.root,

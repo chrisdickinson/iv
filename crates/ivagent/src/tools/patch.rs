@@ -31,6 +31,7 @@ pub fn profile(
             },
             implementation: Arc::new(PatchTool { patch, hook }),
         }],
+        attachment: None,
     })
 }
 

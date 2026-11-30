@@ -1,0 +1,696 @@
+//! MCP: tools served by a Model Context Protocol server, as a [`Remote`].
+//!
+//! A client session speaks JSON-RPC over the server's stdio, or over
+//! streamable HTTP. It initializes, lists tools (following cursors), calls
+//! them, and answers pings. A `notifications/tools/list_changed` marks the
+//! session stale, so its attachment lists and checks the tools again; a
+//! dropped connection or ended HTTP session marks it closed, so the next use
+//! reconnects.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::process::Stdio as Piped;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as SyncMutex};
+use std::time::Duration;
+
+use anyhow::Context;
+use async_trait::async_trait;
+use indexmap::IndexMap;
+use ivcore::Schema;
+use serde_json::{Map, Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::{Mutex, oneshot};
+
+use crate::attach::{Connection, Offer, Remote, Scope};
+
+/// The protocol version the client asks for.
+pub const PROTOCOL_VERSION: &str = "2025-06-18";
+
+/// How long initializing and listing may take.
+const LIST_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a tool call may take.
+const CALL_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Schema keywords that annotate rather than constrain, and are dropped
+/// before an implementation's schema is checked. `format` is an annotation
+/// unless a validator opts in.
+const ANNOTATIONS: &[&str] = &[
+    "$schema",
+    "$id",
+    "$comment",
+    "title",
+    "default",
+    "examples",
+    "format",
+    "deprecated",
+    "readOnly",
+    "writeOnly",
+    "contentMediaType",
+    "contentEncoding",
+];
+
+/// How to reach a server.
+#[derive(Clone, Debug)]
+pub enum Transport {
+    /// Spawns `command` with `args` in `dir`, speaking over its stdio.
+    Stdio {
+        command: String,
+        args: Vec<String>,
+        env: IndexMap<String, String>,
+        dir: PathBuf,
+    },
+    /// Posts to `url` (streamable HTTP).
+    Http { url: String, auth: Auth },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Auth {
+    #[default]
+    None,
+    /// Sends `Authorization: Bearer <token>`, reading the token from the
+    /// environment variable `env` when connecting.
+    Bearer { env: String },
+}
+
+/// An MCP server implementing an interface's tools.
+#[derive(Clone, Debug)]
+pub struct McpServer {
+    transport: Transport,
+}
+
+impl McpServer {
+    pub fn new(transport: Transport) -> Self {
+        Self { transport }
+    }
+}
+
+#[async_trait]
+impl Remote for McpServer {
+    fn describe(&self) -> String {
+        match &self.transport {
+            Transport::Stdio { command, .. } => format!("mcp `{command}`"),
+            Transport::Http { url, .. } => format!("mcp {url}"),
+        }
+    }
+
+    async fn connect(&self, _scope: &Scope) -> anyhow::Result<Arc<dyn Connection>> {
+        let state = Arc::new(State::default());
+        let channel = match &self.transport {
+            Transport::Stdio {
+                command,
+                args,
+                env,
+                dir,
+            } => Channel::Stdio(Stdio::spawn(command, args, env, dir, state.clone())?),
+            Transport::Http { url, auth } => {
+                let token = match auth {
+                    Auth::None => None,
+                    Auth::Bearer { env } => Some(
+                        std::env::var(env)
+                            .with_context(|| format!("the token variable `{env}` is not set"))?,
+                    ),
+                };
+                Channel::Http(Http {
+                    client: reqwest::Client::new(),
+                    url: url.clone(),
+                    token,
+                    session: SyncMutex::new(None),
+                    version: SyncMutex::new(None),
+                })
+            }
+        };
+        let session = Session {
+            channel,
+            state,
+            next_id: AtomicU64::new(1),
+        };
+        session.initialize().await?;
+        Ok(Arc::new(session))
+    }
+}
+
+// MARK: Sessions
+
+/// What the session and its transport's background work share.
+#[derive(Debug, Default)]
+struct State {
+    stale: AtomicBool,
+    closed: AtomicBool,
+}
+
+struct Session {
+    channel: Channel,
+    state: Arc<State>,
+    next_id: AtomicU64,
+}
+
+enum Channel {
+    Stdio(Stdio),
+    Http(Http),
+}
+
+impl Session {
+    async fn initialize(&self) -> anyhow::Result<()> {
+        let result = self
+            .request(
+                "initialize",
+                json!({
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "clientInfo": {"name": "iv", "version": env!("CARGO_PKG_VERSION")},
+                }),
+                LIST_TIMEOUT,
+            )
+            .await
+            .context("initializing")?;
+        if result.pointer("/capabilities/tools").is_none() {
+            anyhow::bail!("the server doesn't offer tools");
+        }
+        if let Channel::Http(http) = &self.channel
+            && let Some(version) = result.get("protocolVersion").and_then(Value::as_str)
+        {
+            *http.version.lock().expect("unpoisoned") = Some(version.to_owned());
+        }
+        self.notify("notifications/initialized").await
+    }
+
+    async fn request(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> anyhow::Result<Value> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        let response = match &self.channel {
+            Channel::Stdio(stdio) => stdio.request(id, &message, timeout).await?,
+            Channel::Http(http) => {
+                tokio::time::timeout(timeout, http.request(id, &message, &self.state))
+                    .await
+                    .map_err(|_| anyhow::anyhow!("no response within {}s", timeout.as_secs()))??
+            }
+        };
+        response.map_err(|error| anyhow::anyhow!("{error}"))
+    }
+
+    async fn notify(&self, method: &str) -> anyhow::Result<()> {
+        let message = json!({"jsonrpc": "2.0", "method": method});
+        match &self.channel {
+            Channel::Stdio(stdio) => stdio.send(&message).await,
+            Channel::Http(http) => http.post(&message, &self.state).await.map(drop),
+        }
+    }
+}
+
+#[async_trait]
+impl Connection for Session {
+    async fn tools(&self) -> anyhow::Result<Vec<Offer>> {
+        // Cleared first, so a change announced while listing isn't lost.
+        self.state.stale.store(false, Ordering::Relaxed);
+        let mut offers = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let params = match &cursor {
+                Some(cursor) => json!({"cursor": cursor}),
+                None => json!({}),
+            };
+            let result = self.request("tools/list", params, LIST_TIMEOUT).await?;
+            let tools = result
+                .get("tools")
+                .and_then(Value::as_array)
+                .context("`tools/list` returned no `tools`")?;
+            for tool in tools {
+                let name = tool
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .context("a listed tool has no `name`")?;
+                let parameters = match tool.get("inputSchema") {
+                    Some(schema) => read_schema(schema.clone()),
+                    None => Err("it has no `inputSchema`".to_owned()),
+                };
+                offers.push(Offer {
+                    name: name.to_owned(),
+                    parameters,
+                });
+            }
+            cursor = result
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            if cursor.is_none() {
+                return Ok(offers);
+            }
+        }
+    }
+
+    async fn call(&self, tool: &str, arguments: Value) -> anyhow::Result<Value> {
+        let result = self
+            .request(
+                "tools/call",
+                json!({"name": tool, "arguments": arguments}),
+                CALL_TIMEOUT,
+            )
+            .await?;
+        call_result(result)
+    }
+
+    fn stale(&self) -> bool {
+        self.state.stale.load(Ordering::Relaxed)
+    }
+
+    fn closed(&self) -> bool {
+        self.state.closed.load(Ordering::Relaxed)
+    }
+}
+
+/// A JSON-RPC error response.
+#[derive(Debug, thiserror::Error)]
+#[error("{message} (code {code})")]
+struct RpcError {
+    code: i64,
+    message: String,
+}
+
+type Response = Result<Value, RpcError>;
+
+/// What a received message is.
+enum Incoming {
+    Response { id: u64, response: Response },
+    Request { id: Value, method: String },
+    Notification { method: String },
+    Unknown,
+}
+
+impl From<Value> for Incoming {
+    fn from(mut message: Value) -> Self {
+        let method = message
+            .get("method")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let id = message.get_mut("id").map(Value::take);
+        match (method, id) {
+            (Some(method), Some(id)) => Incoming::Request { id, method },
+            (Some(method), None) => Incoming::Notification { method },
+            (None, Some(id)) => {
+                let Some(id) = id.as_u64() else {
+                    return Incoming::Unknown;
+                };
+                let response = match message.get_mut("error") {
+                    Some(error) => Err(RpcError {
+                        code: error
+                            .get("code")
+                            .and_then(Value::as_i64)
+                            .unwrap_or_default(),
+                        message: error
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown error")
+                            .to_owned(),
+                    }),
+                    None => Ok(message
+                        .get_mut("result")
+                        .map(Value::take)
+                        .unwrap_or_default()),
+                };
+                Incoming::Response { id, response }
+            }
+            (None, None) => Incoming::Unknown,
+        }
+    }
+}
+
+impl State {
+    fn notified(&self, method: &str) {
+        match method {
+            "notifications/tools/list_changed" => self.stale.store(true, Ordering::Relaxed),
+            other => tracing::debug!(method = other, "ignoring an MCP notification"),
+        }
+    }
+}
+
+/// Returns the reply to a server's request: pings are answered, anything
+/// else isn't supported.
+fn reply(id: Value, method: &str) -> Value {
+    if method == "ping" {
+        json!({"jsonrpc": "2.0", "id": id, "result": {}})
+    } else {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {"code": -32601, "message": format!("`{method}` isn't supported")},
+        })
+    }
+}
+
+/// Converts a `tools/call` result: structured content if any, else the text
+/// content, else the content as JSON. An error result fails the call.
+fn call_result(result: Value) -> anyhow::Result<Value> {
+    let content = result
+        .get("content")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let texts: Option<Vec<&str>> = content
+        .iter()
+        .map(|item| match item.get("type").and_then(Value::as_str) {
+            Some("text") => item.get("text").and_then(Value::as_str),
+            _ => None,
+        })
+        .collect();
+    let text = texts.map(|texts| texts.join("\n"));
+    if result.get("isError").and_then(Value::as_bool) == Some(true) {
+        anyhow::bail!(
+            "{}",
+            text.unwrap_or_else(|| Value::Array(content).to_string())
+        );
+    }
+    if let Some(structured) = result.get("structuredContent") {
+        return Ok(structured.clone());
+    }
+    Ok(text.map_or(Value::Array(content), Value::String))
+}
+
+/// Reads a server's input schema, dropping annotations. Keywords iv can't
+/// check make the schema unreadable.
+fn read_schema(mut schema: Value) -> Result<Schema, String> {
+    strip_annotations(&mut schema);
+    Schema::try_from(schema).map_err(|error| error.to_string())
+}
+
+fn strip_annotations(schema: &mut Value) {
+    let Value::Object(map) = schema else {
+        return;
+    };
+    for key in ANNOTATIONS {
+        map.remove(*key);
+    }
+    let each = |map: &mut Map<String, Value>, key: &str| match map.get_mut(key) {
+        Some(Value::Array(schemas)) => schemas.iter_mut().for_each(strip_annotations),
+        Some(schema) => strip_annotations(schema),
+        None => {}
+    };
+    for key in [
+        "items",
+        "additionalProperties",
+        "not",
+        "anyOf",
+        "oneOf",
+        "allOf",
+    ] {
+        each(map, key);
+    }
+    if let Some(Value::Object(properties)) = map.get_mut("properties") {
+        properties.values_mut().for_each(strip_annotations);
+    }
+}
+
+// MARK: Stdio
+
+type Pending = Arc<SyncMutex<HashMap<u64, oneshot::Sender<Response>>>>;
+
+/// A server spawned as a child process, killed when the session drops.
+struct Stdio {
+    stdin: Arc<Mutex<ChildStdin>>,
+    pending: Pending,
+    _child: Child,
+}
+
+impl Stdio {
+    fn spawn(
+        command: &str,
+        args: &[String],
+        env: &IndexMap<String, String>,
+        dir: &PathBuf,
+        state: Arc<State>,
+    ) -> anyhow::Result<Self> {
+        let mut child = Command::new(command)
+            .args(args)
+            .envs(env)
+            .current_dir(dir)
+            .stdin(Piped::piped())
+            .stdout(Piped::piped())
+            .stderr(Piped::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .with_context(|| format!("spawning `{command}`"))?;
+        let stdin = Arc::new(Mutex::new(child.stdin.take().expect("stdin is piped")));
+        let stdout = child.stdout.take().expect("stdout is piped");
+        let stderr = child.stderr.take().expect("stderr is piped");
+        let pending: Pending = Arc::default();
+
+        let name = command.to_owned();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                tracing::debug!(server = %name, "{line}");
+            }
+        });
+        let (writer, waiting) = (stdin.clone(), pending.clone());
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let Ok(message) = serde_json::from_str::<Value>(&line) else {
+                    tracing::debug!(%line, "ignoring a non-JSON line from an MCP server");
+                    continue;
+                };
+                match Incoming::from(message) {
+                    Incoming::Response { id, response } => {
+                        let sender = waiting.lock().expect("unpoisoned").remove(&id);
+                        if let Some(sender) = sender {
+                            let _ = sender.send(response);
+                        }
+                    }
+                    Incoming::Request { id, method } => {
+                        let _ = write(&writer, &reply(id, &method)).await;
+                    }
+                    Incoming::Notification { method } => state.notified(&method),
+                    Incoming::Unknown => {}
+                }
+            }
+            state.closed.store(true, Ordering::Relaxed);
+            // Dropping the senders fails every request still waiting.
+            waiting.lock().expect("unpoisoned").clear();
+        });
+        Ok(Self {
+            stdin,
+            pending,
+            _child: child,
+        })
+    }
+
+    async fn request(
+        &self,
+        id: u64,
+        message: &Value,
+        timeout: Duration,
+    ) -> anyhow::Result<Response> {
+        let (sender, receiver) = oneshot::channel();
+        self.pending.lock().expect("unpoisoned").insert(id, sender);
+        self.send(message).await?;
+        match tokio::time::timeout(timeout, receiver).await {
+            Ok(Ok(response)) => Ok(response),
+            Ok(Err(_)) => anyhow::bail!("the server exited"),
+            Err(_) => {
+                self.pending.lock().expect("unpoisoned").remove(&id);
+                anyhow::bail!("no response within {}s", timeout.as_secs())
+            }
+        }
+    }
+
+    async fn send(&self, message: &Value) -> anyhow::Result<()> {
+        write(&self.stdin, message)
+            .await
+            .context("writing to the server")
+    }
+}
+
+async fn write(stdin: &Mutex<ChildStdin>, message: &Value) -> std::io::Result<()> {
+    let mut line = message.to_string();
+    line.push('\n');
+    let mut stdin = stdin.lock().await;
+    stdin.write_all(line.as_bytes()).await?;
+    stdin.flush().await
+}
+
+// MARK: Streamable HTTP
+
+struct Http {
+    client: reqwest::Client,
+    url: String,
+    token: Option<String>,
+    /// The `Mcp-Session-Id` the server assigned when initialized.
+    session: SyncMutex<Option<String>>,
+    /// The protocol version negotiated, sent on every later request.
+    version: SyncMutex<Option<String>>,
+}
+
+impl Http {
+    async fn request(&self, id: u64, message: &Value, state: &State) -> anyhow::Result<Response> {
+        for incoming in self.post(message, state).await? {
+            if let Incoming::Response {
+                id: answered,
+                response,
+            } = incoming
+                && answered == id
+            {
+                return Ok(response);
+            }
+        }
+        anyhow::bail!("the server didn't answer request {id}")
+    }
+
+    /// Posts `message` and returns the responses received, after handling
+    /// the notifications and requests among them.
+    async fn post(&self, message: &Value, state: &State) -> anyhow::Result<Vec<Incoming>> {
+        let mut request = self
+            .client
+            .post(&self.url)
+            .header("Accept", "application/json, text/event-stream")
+            .json(message);
+        if let Some(token) = &self.token {
+            request = request.bearer_auth(token);
+        }
+        let session = self.session.lock().expect("unpoisoned").clone();
+        if let Some(session) = &session {
+            request = request.header("Mcp-Session-Id", session);
+        }
+        if let Some(version) = self.version.lock().expect("unpoisoned").clone() {
+            request = request.header("MCP-Protocol-Version", version);
+        }
+        let response = request
+            .send()
+            .await
+            .with_context(|| format!("posting to {}", self.url))?;
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND && session.is_some() {
+            state.closed.store(true, Ordering::Relaxed);
+            anyhow::bail!("the server ended the session");
+        }
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            let body: String = body.chars().take(200).collect();
+            anyhow::bail!("HTTP {status}: {body}");
+        }
+        if let Some(assigned) = response
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|value| value.to_str().ok())
+        {
+            *self.session.lock().expect("unpoisoned") = Some(assigned.to_owned());
+        }
+        if status == reqwest::StatusCode::ACCEPTED {
+            return Ok(Vec::new());
+        }
+        let events = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("text/event-stream"));
+        let body = response.text().await.context("reading the response")?;
+        let messages: Vec<Value> = if events {
+            sse_data(&body)
+                .into_iter()
+                .filter_map(|data| serde_json::from_str(&data).ok())
+                .collect()
+        } else {
+            match serde_json::from_str(&body).context("parsing the response")? {
+                Value::Array(batch) => batch,
+                single => vec![single],
+            }
+        };
+        let mut responses = Vec::new();
+        for message in messages {
+            match Incoming::from(message) {
+                Incoming::Notification { method } => state.notified(&method),
+                Incoming::Request { id, method } => {
+                    // Best effort: a reply that fails only loses the ping.
+                    let _ = Box::pin(self.post(&reply(id, &method), state)).await;
+                }
+                incoming => responses.push(incoming),
+            }
+        }
+        Ok(responses)
+    }
+}
+
+/// Returns the data of each server-sent event in `body`.
+fn sse_data(body: &str) -> Vec<String> {
+    let mut events = Vec::new();
+    let mut data: Vec<&str> = Vec::new();
+    for line in body.lines().chain([""]) {
+        if line.is_empty() {
+            if !data.is_empty() {
+                events.push(data.join("\n"));
+                data.clear();
+            }
+        } else if let Some(value) = line.strip_prefix("data:") {
+            data.push(value.strip_prefix(' ').unwrap_or(value));
+        }
+    }
+    events
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_reads_server_schemas_without_annotations() {
+        let schema = read_schema(json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "format": "uri", "title": "URL"},
+                "format": {"type": "string", "default": "json"},
+            },
+            "required": ["url"],
+            "additionalProperties": false,
+        }))
+        .unwrap();
+        assert_eq!(schema.brief().to_string(), "{url, format?}");
+    }
+
+    #[test]
+    fn test_constraints_make_a_schema_unreadable() {
+        let error = read_schema(json!({
+            "type": "object",
+            "properties": {"count": {"type": "integer", "minimum": 1}},
+        }))
+        .unwrap_err();
+        assert!(error.contains("minimum"), "{error}");
+    }
+
+    #[test]
+    fn test_call_results_prefer_structured_content() {
+        assert_eq!(
+            call_result(json!({
+                "content": [{"type": "text", "text": "{\"n\":1}"}],
+                "structuredContent": {"n": 1},
+            }))
+            .unwrap(),
+            json!({"n": 1})
+        );
+        assert_eq!(
+            call_result(json!({"content": [
+                {"type": "text", "text": "a"},
+                {"type": "text", "text": "b"},
+            ]}))
+            .unwrap(),
+            json!("a\nb")
+        );
+        let error = call_result(json!({
+            "content": [{"type": "text", "text": "no such issue"}],
+            "isError": true,
+        }))
+        .unwrap_err();
+        assert_eq!(error.to_string(), "no such issue");
+    }
+
+    #[test]
+    fn test_sse_data_joins_lines_per_event() {
+        let body = "event: message\ndata: {\"a\":\ndata: 1}\n\n: comment\ndata: {}\n";
+        assert_eq!(sse_data(body), ["{\"a\":\n1}", "{}"]);
+    }
+}

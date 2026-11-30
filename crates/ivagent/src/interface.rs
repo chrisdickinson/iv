@@ -17,6 +17,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
 
+use crate::attach::{Attachment, Remote, RemoteTool};
 use crate::template::{Template, TemplateError};
 use crate::text::{Parameters, ProviderPath, Text};
 use crate::world::{Tool, ToolImpl, ToolProfile};
@@ -271,7 +272,11 @@ impl Linked {
                 interface: interface.name.clone(),
                 source,
             })?;
-        satisfies(&selected, &provided).map_err(|mismatches| ProfileError::Unsatisfied {
+        let accepted: Vec<(&str, &Schema)> = provided
+            .iter()
+            .map(|tool| (tool.name.as_str(), &tool.parameters))
+            .collect();
+        satisfies(&selected, &accepted).map_err(|mismatches| ProfileError::Unsatisfied {
             profile: profile.name.clone(),
             interface: interface.name.clone(),
             mismatches,
@@ -291,6 +296,33 @@ impl Linked {
         Ok(Self {
             profile: profile.clone(),
             implementations,
+            attachment: None,
+        })
+    }
+
+    /// Links `profile` to `remote`, whose tools are checked against the
+    /// interface when attached rather than now.
+    pub fn remote(remote: Arc<dyn Remote>, profile: &ProfileSpec) -> Result<Self, ProfileError> {
+        let selected = profile.check()?;
+        let attachment = Arc::new(Attachment::new(
+            profile.name.clone(),
+            profile.interface.name.clone(),
+            selected.iter().copied().cloned().collect(),
+            remote,
+        ));
+        let implementations = selected
+            .iter()
+            .map(|tool| {
+                Arc::new(RemoteTool {
+                    attachment: attachment.clone(),
+                    tool: tool.name.clone(),
+                }) as Arc<dyn ToolImpl>
+            })
+            .collect();
+        Ok(Self {
+            profile: profile.clone(),
+            implementations,
+            attachment: Some(attachment),
         })
     }
 }
@@ -315,6 +347,21 @@ pub enum Mismatch {
         spec: Schema,
         accepted: Schema,
     },
+    /// An implementation whose schema can't be read, so what it accepts
+    /// can't be checked.
+    Unreadable { tool: String, error: String },
+}
+
+impl Mismatch {
+    /// Returns the tool that falls short.
+    pub fn tool(&self) -> &str {
+        match self {
+            Mismatch::Missing { tool }
+            | Mismatch::Parameter { tool, .. }
+            | Mismatch::Parameters { tool, .. }
+            | Mismatch::Unreadable { tool, .. } => tool,
+        }
+    }
 }
 
 // Problems are diagnostics, built a handful at a time when linking fails, so
@@ -369,27 +416,27 @@ impl fmt::Display for Mismatch {
                 spec.brief(),
                 accepted.brief()
             ),
+            Mismatch::Unreadable { tool, error } => write!(
+                f,
+                "tool `{tool}`: the implementation's schema can't be checked: {error}"
+            ),
         }
     }
 }
 
-/// Checks that `provided` implements every tool in `spec`, each accepting
-/// every argument its spec allows. Returns every mismatch found.
-pub fn satisfies(spec: &[&ToolSpec], provided: &[Provided]) -> Result<(), Vec<Mismatch>> {
+/// Checks that `provided`, tools by name with the schemas they accept,
+/// implements every tool in `spec`, each accepting every argument its spec
+/// allows. Returns every mismatch found.
+pub fn satisfies(spec: &[&ToolSpec], provided: &[(&str, &Schema)]) -> Result<(), Vec<Mismatch>> {
     let mut mismatches = Vec::new();
     for tool in spec {
-        match provided
-            .iter()
-            .find(|candidate| candidate.name == tool.name)
-        {
+        match provided.iter().find(|(name, _)| *name == tool.name) {
             None => mismatches.push(Mismatch::Missing {
                 tool: tool.name.clone(),
             }),
-            Some(candidate) => mismatches.extend(diagnose(
-                &tool.name,
-                &tool.parameters.schema,
-                &candidate.parameters,
-            )),
+            Some((_, accepted)) => {
+                mismatches.extend(diagnose(&tool.name, &tool.parameters.schema, accepted));
+            }
         }
     }
     if mismatches.is_empty() {
@@ -455,6 +502,8 @@ pub struct Linked {
     profile: ProfileSpec,
     /// One per selected tool, in the interface's order.
     implementations: Vec<Arc<dyn ToolImpl>>,
+    /// Attaches the tools, for a remote profile.
+    attachment: Option<Arc<Attachment>>,
 }
 
 impl fmt::Debug for Linked {
@@ -529,6 +578,7 @@ impl Linked {
             name: self.profile.name.clone(),
             instructions: (!instructions.is_empty()).then_some(instructions),
             tools,
+            attachment: self.attachment.clone(),
         })
     }
 }
@@ -692,7 +742,8 @@ mod tests {
             parameters: Schema::object([("number", Schema::string()), ("repo", Schema::string())]),
             implementation: Arc::new(Noop),
         };
-        let mismatches = satisfies(&[&spec], &[provided]).unwrap_err();
+        let mismatches =
+            satisfies(&[&spec], &[(&provided.name, &provided.parameters)]).unwrap_err();
         let shown: Vec<String> = mismatches.iter().map(ToString::to_string).collect();
         assert_eq!(
             shown,

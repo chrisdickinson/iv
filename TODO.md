@@ -63,16 +63,22 @@ the answer follows the arrow.
 - [x] Tracing → **Activation Log**
   - [x] Records reference ids of replaced (gone) records; tracing needs an event log, not just the tree
 - [x] Wait: specify ordering of the emitted list → arrival order
-- [ ] Credential management (v1: provider keys come from an environment variable named in `iv.kdl`)
+- [ ] Credential management (v1: provider keys and MCP bearer tokens come from environment variables named in `runner.kdl`)
   - [ ] Where do Provider credentials live, and who can read them?
   - [ ] How do tool implementations / MCP Servers / Substrates receive credentials?
-  - [ ] Scoping: per harness, patch, agent, world binding, or root frame?
+  - [ ] Scoping: per harness, patch, agent, world binding, or root frame? (v1: attach uses one scope per runner, `Scope::Runner`)
+    - [ ] Record the attach scope on root frames once there's more than one
+  - [ ] OAuth for MCP servers: discovery, client registration, the interactive flow, refresh (v1: `auth "bearer"` only)
   - [ ] Keep secrets out of persisted Activation Records, conversations, and traces
   - [ ] Can a subagent inherit or narrow its caller's credentials?
   - [ ] Rotation and revocation for durable, long-running trees
   - [ ] Should a Proxy be able to gate credential use?
 - [x] Intrinsics (agents are defined in terms of a patch, but facilitators are
   defined in terms of intrinsics) → **Intrinsic** entry
+- [ ] Remote profiles
+  - [ ] Drift policy: a drifted tool fails only its calls; should drift fail the whole world?
+  - [ ] Constraint keywords (`minimum`, `pattern`, …) make a server's schema unreadable, so its tool can't satisfy a spec. Model them, or let a profile accept them unchecked?
+  - [ ] Listen for server notifications over streamable HTTP's GET stream (v1 reads them only from POST responses)
 
 ## Nits
 
