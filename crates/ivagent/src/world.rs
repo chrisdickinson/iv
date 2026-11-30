@@ -9,6 +9,8 @@ use ivcore::ActionContext;
 use ivllm::{ToolCall, ToolDefinition};
 use serde_json::Value;
 
+use crate::attach::{AttachProblem, Attachment, Scope};
+
 /// The code that fulfills a tool invocation.
 #[async_trait]
 pub trait ToolImpl: Send + Sync {
@@ -38,6 +40,9 @@ pub struct ToolProfile {
     pub name: String,
     pub instructions: Option<String>,
     pub tools: Vec<Tool>,
+    /// Attaches the tools in a scope before the agent runs, for a remote
+    /// profile.
+    pub attachment: Option<Arc<Attachment>>,
 }
 
 /// A union of tool profiles.
@@ -54,10 +59,12 @@ pub struct WorldSpec {
     pub instructions: Vec<String>,
 }
 
-/// Maps each tool definition in a world to its implementation.
+/// Maps each tool definition in a world to its implementation, and holds
+/// the attachments its remote profiles need.
 #[derive(Clone, Default)]
 pub struct WorldBinding {
     implementations: IndexMap<String, Arc<dyn ToolImpl>>,
+    attachments: Vec<Arc<Attachment>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -78,6 +85,15 @@ impl World {
         for profile in &self.profiles {
             if let Some(instructions) = &profile.instructions {
                 spec.instructions.push(instructions.clone());
+            }
+            // A profile used twice, under two renames, attaches once.
+            if let Some(attachment) = &profile.attachment
+                && !binding
+                    .attachments
+                    .iter()
+                    .any(|existing| Arc::ptr_eq(existing, attachment))
+            {
+                binding.attachments.push(attachment.clone());
             }
             for tool in &profile.tools {
                 let name = tool.definition.name.as_str();
@@ -107,6 +123,21 @@ impl WorldSpec {
 impl WorldBinding {
     pub fn get(&self, name: &str) -> Option<&Arc<dyn ToolImpl>> {
         self.implementations.get(name)
+    }
+
+    /// Attaches every remote profile in `scope`, returning every problem.
+    pub async fn attach(&self, scope: &Scope) -> Result<(), Vec<AttachProblem>> {
+        let mut problems = Vec::new();
+        for attachment in &self.attachments {
+            if let Err(problem) = attachment.attach(scope).await {
+                problems.push(problem);
+            }
+        }
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(problems)
+        }
     }
 }
 

@@ -1,0 +1,417 @@
+//! Remote profiles, attached to a scripted MCP server.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use indexmap::IndexMap;
+use iv_tests::ScriptedProvider;
+use iv_tests::mcp::{MockServer, serve_http};
+use ivagent::mcp::{Auth, McpServer, Transport};
+use ivagent::{
+    Agent, AllowAll, MemoryStore, ProviderPath, REPLY, Registry, START, Services, World,
+};
+use ivconfig::Config;
+use ivcore::{CallOptions, CallOutcome};
+use ivllm::{Message, ToolCall};
+use serde_json::json;
+use tokio::sync::broadcast;
+
+#[tokio::test]
+async fn test_remote_tools_attach_and_answer_over_stdio() {
+    let provider = Arc::new(ScriptedProvider::new([
+        Message::Assistant {
+            content: String::new(),
+            reasoning: None,
+            tool_calls: vec![ToolCall {
+                id: "call-1".to_owned(),
+                name: "echo".to_owned(),
+                arguments: json!({"text": "hi"}),
+            }],
+        },
+        Message::assistant("Done."),
+    ]));
+    let config = Config::parse(
+        r#"
+interface echoer {
+    tool echo {
+        description "Echoes its arguments."
+        param text "string"
+    }
+}
+profile echo {
+    interface "echoer"
+}
+"#,
+        Path::new("iv.kdl"),
+    )
+    .unwrap();
+    // Two pages; the unselected tool stays hidden.
+    let tools = json!([
+        {"name": "echo", "inputSchema": {
+            "type": "object",
+            "properties": {"text": {"type": "string", "title": "Text"}},
+            "required": ["text"],
+        }},
+        {"name": "other", "inputSchema": {"type": "object"}},
+    ]);
+    let mut registry = Registry::builtin();
+    registry.register_remote(
+        "echoer",
+        Arc::new(McpServer::new(Transport::Stdio {
+            command: env!("CARGO_BIN_EXE_mock-mcp").to_owned(),
+            args: Vec::new(),
+            env: IndexMap::from([("MOCK_MCP_TOOLS".to_owned(), tools.to_string())]),
+            dir: PathBuf::from("."),
+        })),
+    );
+    let services = Services {
+        store: Arc::new(MemoryStore::default()),
+        events: broadcast::channel(16).0,
+        proxy: Arc::new(AllowAll),
+    };
+    let patch = Agent {
+        name: "a".to_owned(),
+        provider: provider.clone(),
+        system: "Be brief.".to_owned(),
+        prompt: "{{message}}".parse().unwrap(),
+        world: World {
+            profiles: vec![
+                registry
+                    .link_profile(&config.profiles["echo"], Path::new("."))
+                    .unwrap()
+                    .instantiate(None, &ProviderPath::default())
+                    .unwrap(),
+            ],
+        },
+        exits: Vec::new(),
+        max_turns: 4,
+    }
+    .build(services)
+    .unwrap();
+    let outcome = ivcore::spawn(None)
+        .call(
+            &patch,
+            START,
+            json!({"message": "echo hi"}),
+            CallOptions::default(),
+        )
+        .unwrap()
+        .outcome()
+        .await;
+    assert_eq!(
+        outcome,
+        CallOutcome::Returned {
+            terminal: REPLY.into(),
+            data: json!({"text": "Done."}),
+        }
+    );
+    let seen = provider.seen();
+    assert_eq!(seen[0].tools, ["echo"]);
+    let Some(Message::Tool { content, error, .. }) = seen[1].messages.last() else {
+        panic!("{:?}", seen[1].messages);
+    };
+    assert!(!error, "{content}");
+    assert_eq!(content, r#"{"text":"hi"}"#);
+}
+
+#[tokio::test]
+async fn test_unsatisfied_remote_fails_the_root_call() {
+    let provider = Arc::new(ScriptedProvider::new([]));
+    let config = Config::parse(
+        r#"
+interface echoer {
+    tool echo {
+        description "Echoes its arguments."
+        param text "string"
+    }
+}
+profile echo {
+    interface "echoer"
+}
+"#,
+        Path::new("iv.kdl"),
+    )
+    .unwrap();
+    let tools = json!([
+        {"name": "echo", "inputSchema": {
+            "type": "object",
+            "properties": {"text": {"type": "integer"}},
+            "required": ["text"],
+        }},
+    ]);
+    let command = env!("CARGO_BIN_EXE_mock-mcp");
+    let mut registry = Registry::builtin();
+    registry.register_remote(
+        "echoer",
+        Arc::new(McpServer::new(Transport::Stdio {
+            command: command.to_owned(),
+            args: Vec::new(),
+            env: IndexMap::from([("MOCK_MCP_TOOLS".to_owned(), tools.to_string())]),
+            dir: PathBuf::from("."),
+        })),
+    );
+    let services = Services {
+        store: Arc::new(MemoryStore::default()),
+        events: broadcast::channel(16).0,
+        proxy: Arc::new(AllowAll),
+    };
+    // Linking doesn't connect; the mismatch surfaces when the agent runs.
+    let patch = Agent {
+        name: "a".to_owned(),
+        provider: provider.clone(),
+        system: "Be brief.".to_owned(),
+        prompt: "{{message}}".parse().unwrap(),
+        world: World {
+            profiles: vec![
+                registry
+                    .link_profile(&config.profiles["echo"], Path::new("."))
+                    .unwrap()
+                    .instantiate(None, &ProviderPath::default())
+                    .unwrap(),
+            ],
+        },
+        exits: Vec::new(),
+        max_turns: 4,
+    }
+    .build(services)
+    .unwrap();
+    let outcome = ivcore::spawn(None)
+        .call(
+            &patch,
+            START,
+            json!({"message": "echo hi"}),
+            CallOptions::default(),
+        )
+        .unwrap()
+        .outcome()
+        .await;
+    let CallOutcome::Failed { error, .. } = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(
+        error,
+        format!(
+            "world of agent `a` failed to attach in scope `runner` (1 problem)\n  profile `echo` \
+             (interface `echoer`, mcp `{command}`):\n    tool `echo`, parameter `text`: the spec \
+             allows string; the implementation accepts only integer"
+        )
+    );
+    assert!(provider.seen().is_empty());
+}
+
+#[tokio::test]
+async fn test_drifted_tool_fails_its_calls() {
+    let provider = Arc::new(ScriptedProvider::new([
+        Message::Assistant {
+            content: String::new(),
+            reasoning: None,
+            tool_calls: vec![ToolCall {
+                id: "call-1".to_owned(),
+                name: "drift".to_owned(),
+                arguments: json!({}),
+            }],
+        },
+        Message::Assistant {
+            content: String::new(),
+            reasoning: None,
+            tool_calls: vec![ToolCall {
+                id: "call-2".to_owned(),
+                name: "echo".to_owned(),
+                arguments: json!({"text": "hi"}),
+            }],
+        },
+        Message::assistant("Done."),
+    ]));
+    let config = Config::parse(
+        r#"
+interface echoer {
+    tool echo {
+        description "Echoes its arguments."
+        param text "string"
+    }
+    tool drift {
+        description "Changes the server's tools."
+    }
+}
+profile echo {
+    interface "echoer"
+}
+"#,
+        Path::new("iv.kdl"),
+    )
+    .unwrap();
+    let echo = |kind: &str| {
+        json!({"name": "echo", "inputSchema": {
+            "type": "object",
+            "properties": {"text": {"type": kind}},
+            "required": ["text"],
+        }})
+    };
+    let drift = json!({"name": "drift", "inputSchema": {"type": "object"}});
+    let command = env!("CARGO_BIN_EXE_mock-mcp");
+    let mut registry = Registry::builtin();
+    registry.register_remote(
+        "echoer",
+        Arc::new(McpServer::new(Transport::Stdio {
+            command: command.to_owned(),
+            args: Vec::new(),
+            env: IndexMap::from([
+                (
+                    "MOCK_MCP_TOOLS".to_owned(),
+                    json!([echo("string"), drift]).to_string(),
+                ),
+                (
+                    "MOCK_MCP_DRIFT".to_owned(),
+                    json!([echo("integer"), drift]).to_string(),
+                ),
+            ]),
+            dir: PathBuf::from("."),
+        })),
+    );
+    let services = Services {
+        store: Arc::new(MemoryStore::default()),
+        events: broadcast::channel(16).0,
+        proxy: Arc::new(AllowAll),
+    };
+    let patch = Agent {
+        name: "a".to_owned(),
+        provider: provider.clone(),
+        system: "Be brief.".to_owned(),
+        prompt: "{{message}}".parse().unwrap(),
+        world: World {
+            profiles: vec![
+                registry
+                    .link_profile(&config.profiles["echo"], Path::new("."))
+                    .unwrap()
+                    .instantiate(None, &ProviderPath::default())
+                    .unwrap(),
+            ],
+        },
+        exits: Vec::new(),
+        max_turns: 4,
+    }
+    .build(services)
+    .unwrap();
+    let outcome = ivcore::spawn(None)
+        .call(
+            &patch,
+            START,
+            json!({"message": "drift"}),
+            CallOptions::default(),
+        )
+        .unwrap()
+        .outcome()
+        .await;
+    assert!(
+        matches!(outcome, CallOutcome::Returned { .. }),
+        "{outcome:?}"
+    );
+    let seen = provider.seen();
+    let Some(Message::Tool { content, error, .. }) = seen[2].messages.last() else {
+        panic!("{:?}", seen[2].messages);
+    };
+    assert!(error);
+    assert_eq!(
+        content,
+        &format!(
+            "`echo` is unavailable: mcp `{command}` changed it, and it no longer matches its \
+             definition (tool `echo`, parameter `text`: the spec allows string; the \
+             implementation accepts only integer)"
+        )
+    );
+}
+
+#[tokio::test]
+async fn test_remote_tools_answer_over_http_with_a_bearer_token() {
+    let provider = Arc::new(ScriptedProvider::new([
+        Message::Assistant {
+            content: String::new(),
+            reasoning: None,
+            tool_calls: vec![ToolCall {
+                id: "call-1".to_owned(),
+                name: "echo".to_owned(),
+                arguments: json!({"text": "hi"}),
+            }],
+        },
+        Message::assistant("Done."),
+    ]));
+    let config = Config::parse(
+        r#"
+interface echoer {
+    tool echo {
+        description "Echoes its arguments."
+        param text "string"
+    }
+}
+profile echo {
+    interface "echoer"
+}
+"#,
+        Path::new("iv.kdl"),
+    )
+    .unwrap();
+    let server = MockServer {
+        tools: vec![json!({"name": "echo", "inputSchema": {
+            "type": "object",
+            "properties": {"text": {"type": "string"}},
+        }})],
+        drift: Vec::new(),
+    };
+    // Cargo sets `CARGO_PKG_NAME` for tests, so it stands in for a token
+    // variable without mutating the environment.
+    let address = serve_http(server, Some(env!("CARGO_PKG_NAME").to_owned()));
+    let mut registry = Registry::builtin();
+    registry.register_remote(
+        "echoer",
+        Arc::new(McpServer::new(Transport::Http {
+            url: format!("http://{address}/mcp"),
+            auth: Auth::Bearer {
+                env: "CARGO_PKG_NAME".to_owned(),
+            },
+        })),
+    );
+    let services = Services {
+        store: Arc::new(MemoryStore::default()),
+        events: broadcast::channel(16).0,
+        proxy: Arc::new(AllowAll),
+    };
+    let patch = Agent {
+        name: "a".to_owned(),
+        provider: provider.clone(),
+        system: "Be brief.".to_owned(),
+        prompt: "{{message}}".parse().unwrap(),
+        world: World {
+            profiles: vec![
+                registry
+                    .link_profile(&config.profiles["echo"], Path::new("."))
+                    .unwrap()
+                    .instantiate(None, &ProviderPath::default())
+                    .unwrap(),
+            ],
+        },
+        exits: Vec::new(),
+        max_turns: 4,
+    }
+    .build(services)
+    .unwrap();
+    let outcome = ivcore::spawn(None)
+        .call(
+            &patch,
+            START,
+            json!({"message": "echo hi"}),
+            CallOptions::default(),
+        )
+        .unwrap()
+        .outcome()
+        .await;
+    assert!(
+        matches!(outcome, CallOutcome::Returned { .. }),
+        "{outcome:?}"
+    );
+    let seen = provider.seen();
+    let Some(Message::Tool { content, error, .. }) = seen[1].messages.last() else {
+        panic!("{:?}", seen[1].messages);
+    };
+    assert!(!error, "{content}");
+    assert_eq!(content, r#"{"text":"hi"}"#);
+}

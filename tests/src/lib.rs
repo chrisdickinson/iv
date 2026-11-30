@@ -6,6 +6,8 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use ivllm::{FinishReason, Message, Provider, ProviderError, Request, Response, ToolChoice, Usage};
 
+pub mod mcp;
+
 /// What a [`ScriptedProvider`] received in one request.
 #[derive(Clone, Debug)]
 pub struct Seen {

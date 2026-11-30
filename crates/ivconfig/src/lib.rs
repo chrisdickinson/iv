@@ -4,8 +4,9 @@
 //! `iv.kdl` says what the harness is. A profile names an interface, from the
 //! prelude (`std.kdl`) or the document; an agent names a provider slot. The
 //! [`build`] validates the graph and emits an [`Image`]. `runner.kdl` says
-//! where the harness runs: the provider filling each slot, the database, and
-//! the root relative profile paths resolve against.
+//! where the harness runs: the provider filling each slot, MCP servers
+//! implementing interfaces (`implement`), the database, and the root relative
+//! profile paths resolve against.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -13,6 +14,7 @@ use std::sync::Arc;
 
 use indexmap::{IndexMap, IndexSet};
 use ivagent::interface::ProfileError;
+use ivagent::mcp::{McpServer, Transport};
 use ivagent::{
     AgentSpec, Capability, Deployment, ExitSpec, Image, ImageAgent, ImageProfile, Interface,
     LinkFailure, ProfileSpec, ProviderBinding, ProviderPath, Registry, Runtime, Services, Slot,
@@ -62,6 +64,9 @@ pub struct RunnerConfig {
     pub root: PathBuf,
     /// Providers by the slot each fills.
     pub providers: IndexMap<String, ProviderConfig>,
+    /// MCP servers by the interface each implements, in place of any
+    /// built-in implementation.
+    pub implementations: IndexMap<String, Transport>,
 }
 
 #[derive(Clone, Debug)]
@@ -196,7 +201,24 @@ impl RunnerConfig {
         } else {
             dir.join(&runner.root)
         };
+        for transport in runner.implementations.values_mut() {
+            if let Transport::Stdio { dir, .. } = transport {
+                dir.clone_from(&runner.root);
+            }
+        }
         Ok(runner)
+    }
+
+    /// Returns `base` with the runner's MCP servers registered.
+    pub fn registry(&self, base: &Registry) -> Registry {
+        let mut registry = base.clone();
+        for (interface, transport) in &self.implementations {
+            registry.register_remote(
+                interface.clone(),
+                Arc::new(McpServer::new(transport.clone())),
+            );
+        }
+        registry
     }
 
     /// Builds each provider, reading API keys from the environment.
@@ -384,8 +406,9 @@ pub fn assemble(
 ) -> Result<Runtime, ConfigError> {
     let image = build(config)?;
     let providers = runner.providers()?;
+    let registry = runner.registry(registry);
     Ok(image.link(Deployment {
-        registry,
+        registry: &registry,
         services,
         providers: &providers,
         root: &runner.root,
@@ -437,6 +460,7 @@ mod tests {
     };
     use serde_json::json;
 
+    use ivagent::mcp::{Auth, Transport};
     use ivcore::PatchSpec;
 
     use super::{Config, ConfigError, RunnerConfig, Text, WorldEntry, assemble, build};
@@ -1470,5 +1494,123 @@ agent x {
         let runner =
             RunnerConfig::parse("root \"../..\"\n", Path::new("deploy/runner.kdl")).unwrap();
         assert_eq!(runner.root, Path::new("deploy/../.."));
+    }
+
+    // MARK: Implementations
+
+    #[test]
+    fn test_runner_implements_interfaces_with_mcp_servers() {
+        let runner = RunnerConfig::parse(
+            r#"
+implement "issues" {
+    mcp "https://mcp.example.com/issues"
+    auth "bearer" env="ISSUES_TOKEN"
+}
+implement everything {
+    command "npx" "-y" "@modelcontextprotocol/server-everything"
+    env DEBUG="1"
+}
+"#,
+            Path::new("deploy/runner.kdl"),
+        )
+        .unwrap();
+        let Transport::Http { url, auth } = &runner.implementations["issues"] else {
+            panic!("{:?}", runner.implementations);
+        };
+        assert_eq!(url, "https://mcp.example.com/issues");
+        assert_eq!(
+            auth,
+            &Auth::Bearer {
+                env: "ISSUES_TOKEN".to_owned()
+            }
+        );
+        let Transport::Stdio {
+            command,
+            args,
+            env,
+            dir,
+        } = &runner.implementations["everything"]
+        else {
+            panic!("{:?}", runner.implementations);
+        };
+        assert_eq!(command, "npx");
+        assert_eq!(args, &["-y", "@modelcontextprotocol/server-everything"]);
+        assert_eq!(env["DEBUG"], "1");
+        assert_eq!(dir, Path::new("deploy"));
+    }
+
+    #[test]
+    fn test_oauth_is_not_supported_yet() {
+        let error = RunnerConfig::parse(
+            "implement issues {\n    mcp \"https://mcp.example.com\"\n    auth \"oauth\"\n}\n",
+            Path::new("runner.kdl"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "parsing `runner.kdl`: line 3: implementation of `issues`: OAuth isn't supported yet; \
+             use `auth \"bearer\" env=\"…\"`"
+        );
+    }
+
+    #[test]
+    fn test_an_implementation_needs_one_transport() {
+        let error = RunnerConfig::parse(
+            "implement issues {\n    mcp \"https://mcp.example.com\"\n    command \"x\"\n}\n",
+            Path::new("runner.kdl"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "parsing `runner.kdl`: line 1: implementation of `issues` needs exactly one of \
+             `command` or `mcp`"
+        );
+    }
+
+    #[test]
+    fn test_remote_profiles_link_without_connecting() {
+        let config = Config::parse(
+            r#"
+interface issues {
+    tool search_issues {
+        param query "string"
+    }
+}
+profile tracker {
+    interface "issues"
+}
+provider main
+agent a {
+    provider "main"
+    world {
+        profile "tracker"
+    }
+}
+"#,
+            Path::new("iv.kdl"),
+        )
+        .unwrap();
+        let runner = RunnerConfig::parse(
+            r#"
+provider main {
+    kind "openai"
+    capabilities "tools" "tool_choice"
+    base_url "http://localhost:1234/v1"
+    model "m"
+}
+implement issues {
+    command "/nonexistent/mcp-server"
+}
+"#,
+            Path::new("runner.kdl"),
+        )
+        .unwrap();
+        let services = Services {
+            store: Arc::new(MemoryStore::default()),
+            events: tokio::sync::broadcast::channel(1).0,
+            proxy: Arc::new(AllowAll),
+        };
+        let runtime = assemble(&config, &runner, &services, &Registry::builtin()).unwrap();
+        assert!(runtime.agents.contains_key("a"));
     }
 }

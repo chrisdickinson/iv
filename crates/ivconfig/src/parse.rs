@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use indexmap::{IndexMap, IndexSet};
+use ivagent::mcp::{Auth, Transport};
 use ivagent::{
     Capability, ExitSpec, Interface, Parameters, ProfileSpec, ProviderPath, Reason, Rename,
     Requirement, Selection, Slot, Template, Text, ToolSpec, WorldEntry,
@@ -118,6 +119,7 @@ pub(crate) fn runner(text: &str, path: &Path) -> Result<RunnerConfig, ConfigErro
     let mut database_url = None;
     let mut root = None;
     let mut providers = IndexMap::new();
+    let mut implementations = IndexMap::new();
     for node in doc.nodes() {
         match node.name().value() {
             "database_url" => database_url = Some(source.string(node)?),
@@ -126,6 +128,17 @@ pub(crate) fn runner(text: &str, path: &Path) -> Result<RunnerConfig, ConfigErro
                 let name = source.name(node)?;
                 let provider = source.provider(node, &name)?;
                 source.insert(&mut providers, node, "provider", name, provider)?;
+            }
+            "implement" => {
+                let interface = source.name(node)?;
+                let transport = source.implement(node, &interface)?;
+                source.insert(
+                    &mut implementations,
+                    node,
+                    "implementation",
+                    interface,
+                    transport,
+                )?;
             }
             name @ ("default_agent" | "interface" | "profile" | "agent") => {
                 return Err(source.error(
@@ -142,6 +155,7 @@ pub(crate) fn runner(text: &str, path: &Path) -> Result<RunnerConfig, ConfigErro
         database_url,
         root: root.unwrap_or_default(),
         providers,
+        implementations,
     })
 }
 
@@ -523,6 +537,122 @@ impl Source<'_> {
             capabilities,
             kind,
         })
+    }
+}
+
+// MARK: Implementations
+
+impl Source<'_> {
+    /// Parses a runner's `implement`: an MCP server serving `interface`,
+    /// spawned (`command`) or remote (`mcp`). A spawned server runs in the
+    /// runner's root, which is filled in once resolved.
+    fn implement(&self, node: &KdlNode, interface: &str) -> Result<Transport, ConfigError> {
+        let owner = format!("implementation of `{interface}`");
+        let mut command = None;
+        let mut url = None;
+        let mut auth = None;
+        let mut env = IndexMap::new();
+        for child in node.iter_children() {
+            match child.name().value() {
+                "command" => {
+                    let mut words = self.strings(child)?.into_iter();
+                    let program = words.next().ok_or_else(|| {
+                        self.error(child, format!("{owner}: `command` needs a program"))
+                    })?;
+                    command = Some((program, words.collect::<Vec<_>>()));
+                }
+                "mcp" => url = Some(self.string(child)?),
+                "auth" => {
+                    let (args, props) = self.entries(child, &["env"])?;
+                    let env = props.get("env").and_then(|value| value.as_string());
+                    auth = Some(
+                        match (args.first().and_then(|value| value.as_string()), env) {
+                            (Some("none"), None) => Auth::None,
+                            (Some("bearer"), Some(env)) => Auth::Bearer {
+                                env: env.to_owned(),
+                            },
+                            (Some("bearer"), None) => {
+                                return Err(self.error(
+                                    child,
+                                    format!(
+                                        "{owner}: `auth \"bearer\"` needs `env=`, the variable \
+                                     holding the token"
+                                    ),
+                                ));
+                            }
+                            (Some("oauth"), _) => {
+                                return Err(self.error(
+                                    child,
+                                    format!(
+                                        "{owner}: OAuth isn't supported yet; use `auth \"bearer\" \
+                                     env=\"…\"`"
+                                    ),
+                                ));
+                            }
+                            _ => {
+                                return Err(self.error(
+                                    child,
+                                    format!(
+                                        "{owner}: `auth` takes \"none\" or \"bearer\" with `env=`"
+                                    ),
+                                ));
+                            }
+                        },
+                    );
+                }
+                "env" => {
+                    for entry in child.entries() {
+                        let (Some(key), Some(value)) = (entry.name(), entry.value().as_string())
+                        else {
+                            return Err(self.error(
+                                child,
+                                format!(
+                                    "{owner}: `env` takes string properties, e.g. KEY=\"value\""
+                                ),
+                            ));
+                        };
+                        env.insert(key.value().to_owned(), value.to_owned());
+                    }
+                }
+                other => {
+                    return Err(
+                        self.error(child, format!("{owner} has unknown child node `{other}`"))
+                    );
+                }
+            }
+        }
+        match (command, url) {
+            (Some((command, args)), None) => {
+                if auth.is_some() {
+                    return Err(self.error(
+                        node,
+                        format!("{owner}: `auth` applies to `mcp` servers, not `command`s"),
+                    ));
+                }
+                Ok(Transport::Stdio {
+                    command,
+                    args,
+                    env,
+                    dir: PathBuf::new(),
+                })
+            }
+            (None, Some(url)) => {
+                if !env.is_empty() {
+                    return Err(self.error(
+                        node,
+                        format!("{owner}: `env` applies to `command`s, not `mcp` servers"),
+                    ));
+                }
+                Ok(Transport::Http {
+                    url,
+                    auth: auth.unwrap_or_default(),
+                })
+            }
+            _ => Err(self.error(
+                node,
+                format!("{owner} needs exactly one of `command` or `mcp`"),
+            )),
+        }
     }
 }
 

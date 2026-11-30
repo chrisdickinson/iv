@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 
 use crate::Services;
 use crate::agent::AgentError;
+use crate::attach::{AttachFailure, Scope};
 use crate::store::{AgentEvent, NewConversation};
 use crate::world::{Verdict, World, WorldBinding, WorldSpec};
 
@@ -123,6 +124,15 @@ impl Intrinsic for Facilitator {
             .get("prompt")
             .and_then(Value::as_str)
             .context("facilitator input has no `prompt`")?;
+        let scope = Scope::of(&ctx);
+        self.binding
+            .attach(&scope)
+            .await
+            .map_err(|problems| AttachFailure {
+                agent: self.agent.to_string(),
+                scope,
+                problems,
+            })?;
         let mut transcript = self.open(&ctx).await?;
         // Until the conversation settles, a failure or cancellation leaves it
         // inactive, so its session can pick it back up.
