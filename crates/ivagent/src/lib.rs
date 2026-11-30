@@ -7,6 +7,7 @@ use tokio::sync::broadcast;
 
 pub mod agent;
 pub mod facilitator;
+pub mod image;
 pub mod interface;
 pub mod link;
 pub mod store;
@@ -17,6 +18,10 @@ pub mod world;
 
 pub use agent::{Agent, AgentError, AgentSpec, ExitSpec, FACILITATOR, RENDER, START, WorldEntry};
 pub use facilitator::{Facilitator, FacilitatorParts, REPLY};
+pub use image::{
+    Capability, Deployment, Image, ImageAgent, ImageError, ImageProfile, LinkFailure, LinkProblem,
+    Reason, Requirement, Runtime, Slot,
+};
 pub use interface::{
     Factory, Interface, Linked, Mismatch, ProfileError, ProfileSpec, Provided, Rename, Selection,
     ToolSpec,

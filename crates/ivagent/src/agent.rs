@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 
 use crate::Services;
 use crate::facilitator::{Facilitator, FacilitatorParts, REPLY};
+use crate::image::{Capability, Reason, Requirement};
 use crate::interface::{ProfileError, Rename};
 use crate::link::LinkContext;
 use crate::template::Template;
@@ -187,6 +188,29 @@ struct FacilitatorArgs {
 }
 
 impl AgentSpec {
+    /// Returns what the agent requires of its provider: tools when it has
+    /// any, and forced tool choice when it has exits.
+    pub fn requirements(&self) -> Vec<Requirement> {
+        let mut requirements = Vec::new();
+        if !self.world.is_empty() || !self.exits.is_empty() {
+            requirements.push(Requirement {
+                capability: Capability::Tools,
+                reason: Reason::Tools {
+                    agent: self.name.clone(),
+                },
+            });
+        }
+        if !self.exits.is_empty() {
+            requirements.push(Requirement {
+                capability: Capability::ToolChoice,
+                reason: Reason::Exits {
+                    agent: self.name.clone(),
+                },
+            });
+        }
+        requirements
+    }
+
     /// Returns the agent's internal patch as data. Its terminals carry the
     /// exits' fallback descriptions; the facilitator's outputs carry those
     /// resolved for its provider.

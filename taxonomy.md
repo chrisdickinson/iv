@@ -307,6 +307,24 @@ start targets the hook's successor. Every hook activation is therefore a call.
 
 ---
 
+## Image
+
+A harness as data, built from `iv.kdl`: provider slots with their
+requirements, the interfaces its profiles use, its profiles, and its agents'
+patches. Everything external is an **Import**. An image is JSON with a format
+version and the SHA-256 of its content, which names it; a **Runner** checks
+both before linking it.
+
+---
+
+## Import
+
+Something an **Image** names but doesn't contain: a provider, by slot; a
+**Tool Profile** implementation, by **Interface** name; or an **Intrinsic**,
+by name. Agents an agent calls resolve within the image.
+
+---
+
 ## Interface
 
 A named set of tool definitions plus instructions for their use, with an
@@ -327,6 +345,16 @@ A patch that is data names its intrinsics, e.g. `iv:render` and
 `iv:facilitator`, with their arguments as JSON. Linking looks each name up in
 a registry and constructs the intrinsic from its arguments and what it links
 against: providers, linked **Tool Profiles**, and other agents' patches.
+
+---
+
+## Link
+
+Resolving an **Image**'s imports when a **Runner** starts: binding each slot
+to a provider and checking its capabilities, building each profile with the
+implementation registered for its interface and checking that it satisfies
+the interface, then constructing each agent's intrinsics, callees first. Link
+collects every failure; any failure means the image can't run on that runner.
 
 ---
 
@@ -394,6 +422,11 @@ Text sent to an agent to start (or continue) a conversation loop.
 An LLM provider: LM Studio, OpenAI, Anthropic, etc. Requires configuration: a
 base URL, authentication credentials, token limits, model & effort.
 
+An agent names a provider slot, not a provider. The **Image** records what
+each slot requires: tools, for an agent with any, and forced tool choice, for
+an agent with exits. The **Runner** fills each slot with a provider, a
+provider path, and the capabilities it declares.
+
 ---
 
 ## Proxy
@@ -412,7 +445,9 @@ a tool implementation, or any other caller) calls a hook. It plays the role of
 the outer action. It references the patch and the hook it entered through, and
 may record the caller's identity (e.g. a tool invocation id) for tracing and
 the **Session** the call belongs to. Its **Continuation** returns the patch's
-output to the caller.
+output to the caller. When the patch was linked from an **Image**, the frame
+records the image's hash, so a run traces to the exact harness that produced
+it.
 
 Root frames are independent: cancelling the caller does not cancel the frame,
 so a caller that wants this must propagate cancellation itself. A tool
@@ -425,6 +460,15 @@ frame it started, so cancelling an agent also cancels its subagents.
 
 A type of action behavior. Emits on exactly one of several named output edges.
 Unlike a **Conditional Action**, a Router always emits.
+
+---
+
+## Runner
+
+The process that links an **Image** and runs root frames. It owns everything
+tied to a deployment (`runner.kdl`): the provider filling each slot, the
+database, credentials, and the directory relative profile paths resolve
+against.
 
 ---
 

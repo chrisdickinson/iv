@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::action::{Behavior, Intrinsic};
-use crate::name::{NodeId, OUT, OutputName, PatchName};
+use crate::name::{ImageHash, NodeId, OUT, OutputName, PatchName};
 use crate::schema::{Kind, Schema};
 
 /// What a node in a patch does when activated.
@@ -101,6 +101,8 @@ impl fmt::Display for Edge {
 #[derive(Debug)]
 pub struct Patch {
     name: PatchName,
+    /// The image the patch was linked from, if any.
+    image: Option<ImageHash>,
     nodes: IndexMap<NodeId, Node>,
     /// Every edge, in the order given.
     edges: Vec<Edge>,
@@ -156,12 +158,15 @@ pub struct NotData(pub NodeId);
 
 impl PatchSpec {
     /// Builds the patch, constructing each intrinsic, including those of
-    /// internal patches, with `construct`.
+    /// internal patches, with `construct`. The patch and its internal patches
+    /// record `image` as their origin.
     pub fn link(
         &self,
+        image: Option<ImageHash>,
         construct: &mut dyn FnMut(&IntrinsicRef) -> anyhow::Result<Arc<dyn Intrinsic>>,
     ) -> Result<Arc<Patch>, LinkError> {
         let mut builder = Patch::builder(self.name.clone());
+        builder.image = image;
         for (id, node) in &self.nodes {
             match node {
                 NodeSpec::Hook { schema } => builder.hook(id.clone(), schema.clone()),
@@ -182,7 +187,7 @@ impl PatchSpec {
                     )
                 }
                 NodeSpec::Patch { patch, hook } => {
-                    builder.subpatch(id.clone(), patch.link(construct)?, hook.clone())
+                    builder.subpatch(id.clone(), patch.link(image, construct)?, hook.clone())
                 }
                 NodeSpec::Wait => builder.wait(id.clone()),
                 NodeSpec::Select => builder.select(id.clone()),
@@ -224,6 +229,7 @@ impl Patch {
     pub fn builder(name: impl Into<PatchName>) -> PatchBuilder {
         PatchBuilder {
             name: name.into(),
+            image: None,
             nodes: IndexMap::new(),
             edges: Vec::new(),
             duplicate: None,
@@ -233,6 +239,13 @@ impl Patch {
     #[inline]
     pub fn name(&self) -> &PatchName {
         &self.name
+    }
+
+    /// Returns the image the patch was linked from; patches built in code
+    /// have none.
+    #[inline]
+    pub fn image(&self) -> Option<ImageHash> {
+        self.image
     }
 
     /// Returns the patch as data, or the first intrinsic that wasn't linked
@@ -322,6 +335,7 @@ impl Serialize for Patch {
 /// Accumulates nodes and edges, then validates them into a [`Patch`].
 pub struct PatchBuilder {
     name: PatchName,
+    image: Option<ImageHash>,
     nodes: IndexMap<NodeId, (NodeKind, Option<Schema>)>,
     edges: Vec<Edge>,
     duplicate: Option<NodeId>,
@@ -468,6 +482,7 @@ impl PatchBuilder {
 
         Ok(Arc::new(Patch {
             name: self.name.clone(),
+            image: self.image,
             nodes,
             edges: self.edges.clone(),
             outgoing,
@@ -583,7 +598,7 @@ mod tests {
         .unwrap();
         let mut seen = Vec::new();
         let patch = spec
-            .link(&mut |source| {
+            .link(None, &mut |source| {
                 seen.push(source.clone());
                 let by = source.args["by"].as_i64().unwrap_or(1);
                 Ok(intrinsic(
@@ -614,7 +629,9 @@ mod tests {
         }))
         .unwrap();
         let error = spec
-            .link(&mut |source| anyhow::bail!("no intrinsic named `{}`", source.name))
+            .link(None, &mut |source| {
+                anyhow::bail!("no intrinsic named `{}`", source.name)
+            })
             .unwrap_err();
         assert_eq!(
             error.to_string(),

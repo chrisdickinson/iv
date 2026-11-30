@@ -36,6 +36,9 @@ regex = "1.13.2"
 reqwest = { version = "0.13.5", features = ["json"] }
 serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
+# Hashes harness images, which name their content by SHA-256. Already in the
+# tree through sqlx.
+sha2 = "0.11.2"
 sqlx = { version = "0.9.1", default-features = false, features = [
   "chrono",
   "json",

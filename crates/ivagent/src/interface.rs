@@ -25,12 +25,14 @@ use crate::world::{Tool, ToolImpl, ToolProfile};
 
 /// A named set of tool definitions plus instructions, with an optional
 /// config schema.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Interface {
     pub name: String,
     /// The schema of the config each profile of this interface supplies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<Schema>,
     /// Instructions for the interface as a whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<Text<Template>>,
     pub tools: Vec<ToolSpec>,
 }
@@ -38,17 +40,19 @@ pub struct Interface {
 /// One tool of an interface. Its text is rendered over the profile's config
 /// and its tools' names: `{{config.<key>}}` and `{{tool.<name>}}`, the
 /// latter after renaming.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolSpec {
     pub name: String,
     pub description: Text<Template>,
     /// Instructions included only when a profile selects the tool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<Text<Template>>,
     pub parameters: Parameters,
 }
 
 /// Which of an interface's tools a profile uses.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Selection {
     #[default]
     All,
