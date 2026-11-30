@@ -1,10 +1,16 @@
 //! Patches: directed graphs of actions.
+//!
+//! A [`PatchSpec`] is a patch as data: its intrinsics are named, with their
+//! arguments, rather than held. Linking a spec constructs each intrinsic and
+//! builds a [`Patch`], which serializes back to its spec when every intrinsic
+//! in it was linked by name.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::action::{Behavior, Intrinsic};
@@ -18,8 +24,13 @@ pub enum NodeKind {
     Hook,
     /// A named exit. Reaching one terminates the patch.
     Terminal,
-    /// A natively implemented action, executed as a task.
-    Intrinsic(Arc<dyn Intrinsic>),
+    /// A natively implemented action, executed as a task. `source` names it
+    /// when it was linked by name; a patch with an intrinsic built directly
+    /// in code isn't data.
+    Intrinsic {
+        action: Arc<dyn Intrinsic>,
+        source: Option<IntrinsicRef>,
+    },
     /// An action defined by an internal patch, entered through `hook`.
     Patch { patch: Arc<Patch>, hook: NodeId },
     /// Joins every thread under the same parent.
@@ -33,7 +44,7 @@ impl NodeKind {
         match self {
             NodeKind::Hook => "hook",
             NodeKind::Terminal => "terminal",
-            NodeKind::Intrinsic(_) => "intrinsic",
+            NodeKind::Intrinsic { .. } => "intrinsic",
             NodeKind::Patch { .. } => "patch",
             NodeKind::Wait => "wait",
             NodeKind::Select => "select",
@@ -45,6 +56,10 @@ impl fmt::Debug for NodeKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             NodeKind::Patch { patch, hook } => write!(f, "Patch({}:{hook})", patch.name()),
+            NodeKind::Intrinsic {
+                source: Some(source),
+                ..
+            } => write!(f, "Intrinsic({})", source.name),
             other => f.write_str(other.label()),
         }
     }
@@ -62,7 +77,7 @@ pub struct Node {
 }
 
 /// A typed connection from one node's named output to another node's input.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Edge {
     pub from: NodeId,
     pub output: OutputName,
@@ -87,7 +102,95 @@ impl fmt::Display for Edge {
 pub struct Patch {
     name: PatchName,
     nodes: IndexMap<NodeId, Node>,
+    /// Every edge, in the order given.
+    edges: Vec<Edge>,
     outgoing: HashMap<(NodeId, OutputName), Vec<Edge>>,
+}
+
+// MARK: Specs
+
+/// Names an intrinsic in a registry, with its arguments as data.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct IntrinsicRef {
+    pub name: String,
+    #[serde(default)]
+    pub args: Value,
+}
+
+/// A patch as data. [`PatchSpec::link`] builds it into a [`Patch`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PatchSpec {
+    pub name: PatchName,
+    pub nodes: IndexMap<NodeId, NodeSpec>,
+    pub edges: Vec<Edge>,
+}
+
+/// A node of a [`PatchSpec`]; see [`NodeKind`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum NodeSpec {
+    Hook { schema: Schema },
+    Terminal { schema: Schema },
+    Intrinsic(IntrinsicRef),
+    Patch { patch: PatchSpec, hook: NodeId },
+    Wait,
+    Select,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum LinkError {
+    #[error("node `{node}` (`{name}`): {source:#}")]
+    Intrinsic {
+        node: NodeId,
+        name: String,
+        source: anyhow::Error,
+    },
+    #[error(transparent)]
+    Build(#[from] BuildError),
+}
+
+/// Explains why a patch isn't data.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("node `{0}` is an intrinsic built in code, not linked by name, so its patch isn't data")]
+pub struct NotData(pub NodeId);
+
+impl PatchSpec {
+    /// Builds the patch, constructing each intrinsic, including those of
+    /// internal patches, with `construct`.
+    pub fn link(
+        &self,
+        construct: &mut dyn FnMut(&IntrinsicRef) -> anyhow::Result<Arc<dyn Intrinsic>>,
+    ) -> Result<Arc<Patch>, LinkError> {
+        let mut builder = Patch::builder(self.name.clone());
+        for (id, node) in &self.nodes {
+            match node {
+                NodeSpec::Hook { schema } => builder.hook(id.clone(), schema.clone()),
+                NodeSpec::Terminal { schema } => builder.terminal(id.clone(), schema.clone()),
+                NodeSpec::Intrinsic(source) => {
+                    let action = construct(source).map_err(|error| LinkError::Intrinsic {
+                        node: id.clone(),
+                        name: source.name.clone(),
+                        source: error,
+                    })?;
+                    builder.add(
+                        id.clone(),
+                        NodeKind::Intrinsic {
+                            action,
+                            source: Some(source.clone()),
+                        },
+                        None,
+                    )
+                }
+                NodeSpec::Patch { patch, hook } => {
+                    builder.subpatch(id.clone(), patch.link(construct)?, hook.clone())
+                }
+                NodeSpec::Wait => builder.wait(id.clone()),
+                NodeSpec::Select => builder.select(id.clone()),
+            };
+        }
+        builder.edges.extend(self.edges.iter().cloned());
+        Ok(builder.build()?)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
@@ -130,6 +233,37 @@ impl Patch {
     #[inline]
     pub fn name(&self) -> &PatchName {
         &self.name
+    }
+
+    /// Returns the patch as data, or the first intrinsic that wasn't linked
+    /// by name.
+    pub fn spec(&self) -> Result<PatchSpec, NotData> {
+        let mut nodes = IndexMap::with_capacity(self.nodes.len());
+        for (id, node) in &self.nodes {
+            let spec = match &node.kind {
+                NodeKind::Hook => NodeSpec::Hook {
+                    schema: node.input.clone().unwrap_or_default(),
+                },
+                NodeKind::Terminal => NodeSpec::Terminal {
+                    schema: node.input.clone().unwrap_or_default(),
+                },
+                NodeKind::Intrinsic { source, .. } => {
+                    NodeSpec::Intrinsic(source.clone().ok_or_else(|| NotData(id.clone()))?)
+                }
+                NodeKind::Patch { patch, hook } => NodeSpec::Patch {
+                    patch: patch.spec()?,
+                    hook: hook.clone(),
+                },
+                NodeKind::Wait => NodeSpec::Wait,
+                NodeKind::Select => NodeSpec::Select,
+            };
+            nodes.insert(id.clone(), spec);
+        }
+        Ok(PatchSpec {
+            name: self.name.clone(),
+            nodes,
+            edges: self.edges.clone(),
+        })
     }
 
     pub fn node(&self, id: &NodeId) -> Option<&Node> {
@@ -176,6 +310,15 @@ impl Patch {
     }
 }
 
+/// Serializes as the patch's [`PatchSpec`], failing if the patch isn't data.
+impl Serialize for Patch {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.spec()
+            .map_err(serde::ser::Error::custom)?
+            .serialize(serializer)
+    }
+}
+
 /// Accumulates nodes and edges, then validates them into a [`Patch`].
 pub struct PatchBuilder {
     name: PatchName,
@@ -193,8 +336,17 @@ impl PatchBuilder {
         self.add(id.into(), NodeKind::Terminal, Some(schema))
     }
 
+    /// Adds an intrinsic built in code. The patch won't be data; see
+    /// [`PatchSpec`] for intrinsics linked by name.
     pub fn intrinsic(&mut self, id: impl Into<NodeId>, action: Arc<dyn Intrinsic>) -> &mut Self {
-        self.add(id.into(), NodeKind::Intrinsic(action), None)
+        self.add(
+            id.into(),
+            NodeKind::Intrinsic {
+                action,
+                source: None,
+            },
+            None,
+        )
     }
 
     pub fn subpatch(
@@ -317,6 +469,7 @@ impl PatchBuilder {
         Ok(Arc::new(Patch {
             name: self.name.clone(),
             nodes,
+            edges: self.edges.clone(),
             outgoing,
         }))
     }
@@ -340,7 +493,7 @@ fn resolve(id: &NodeId, kind: &NodeKind, schema: Option<&Schema>) -> Result<Node
             )
         }
         NodeKind::Terminal => node(schema.cloned(), IndexMap::new(), Behavior::Direct),
-        NodeKind::Intrinsic(action) => {
+        NodeKind::Intrinsic { action, .. } => {
             let signature = action.signature();
             node(Some(signature.input), signature.outputs, signature.behavior)
         }
@@ -403,5 +556,87 @@ fn join_output(
     match nodes[id].kind {
         NodeKind::Wait => Schema::array(Schema::any_of(variants)),
         _ => Schema::any_of(variants),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::action::{Emission, Signature, intrinsic};
+
+    #[test]
+    fn test_linked_patch_serializes_to_its_spec() {
+        let spec: PatchSpec = serde_json::from_value(json!({
+            "name": "doubler",
+            "nodes": {
+                "start": {"kind": "hook", "schema": {"type": "integer"}},
+                "double": {"kind": "intrinsic", "name": "test:scale", "args": {"by": 2}},
+                "done": {"kind": "terminal", "schema": {"type": "integer"}},
+            },
+            "edges": [
+                {"from": "start", "output": "out", "to": "double"},
+                {"from": "double", "output": "out", "to": "done"},
+            ],
+        }))
+        .unwrap();
+        let mut seen = Vec::new();
+        let patch = spec
+            .link(&mut |source| {
+                seen.push(source.clone());
+                let by = source.args["by"].as_i64().unwrap_or(1);
+                Ok(intrinsic(
+                    Signature::direct(Schema::integer(), Schema::integer()),
+                    move |_ctx, input| async move {
+                        let value = input.as_i64().unwrap_or_default() * by;
+                        Ok(vec![Emission::new(OUT, json!(value))])
+                    },
+                ))
+            })
+            .unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(patch.spec().unwrap(), spec);
+        let round_trip: PatchSpec =
+            serde_json::from_value(serde_json::to_value(&*patch).unwrap()).unwrap();
+        assert_eq!(round_trip, spec);
+    }
+
+    #[test]
+    fn test_link_reports_the_failing_intrinsic() {
+        let spec: PatchSpec = serde_json::from_value(json!({
+            "name": "broken",
+            "nodes": {
+                "start": {"kind": "hook", "schema": {}},
+                "step": {"kind": "intrinsic", "name": "test:missing"},
+            },
+            "edges": [{"from": "start", "output": "out", "to": "step"}],
+        }))
+        .unwrap();
+        let error = spec
+            .link(&mut |source| anyhow::bail!("no intrinsic named `{}`", source.name))
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "node `step` (`test:missing`): no intrinsic named `test:missing`"
+        );
+    }
+
+    #[test]
+    fn test_patch_with_code_intrinsic_is_not_data() {
+        let patch = Patch::builder("inline")
+            .hook("start", Schema::any())
+            .intrinsic(
+                "echo",
+                intrinsic(
+                    Signature::direct(Schema::any(), Schema::any()),
+                    |_ctx, input| async move { Ok(vec![Emission::new(OUT, input)]) },
+                ),
+            )
+            .edge("start", OUT, "echo")
+            .build()
+            .unwrap();
+        assert_eq!(patch.spec(), Err(NotData("echo".into())));
+        assert!(serde_json::to_value(&*patch).is_err());
     }
 }

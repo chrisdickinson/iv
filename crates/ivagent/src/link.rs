@@ -1,0 +1,147 @@
+//! Linking: resolving what specs name but don't contain. A [`Registry`] holds
+//! the implementations: profile factories by interface name and intrinsic
+//! factories by name. A [`LinkContext`] holds what intrinsics are linked
+//! against: providers, linked profiles, and linked agents.
+
+use std::fmt;
+use std::path::Path;
+use std::sync::Arc;
+
+use indexmap::IndexMap;
+use ivcore::{Intrinsic, LinkError, Patch, PatchSpec};
+use ivllm::Provider;
+use serde_json::Value;
+
+use crate::Services;
+use crate::agent::{self, AgentError, FACILITATOR, RENDER};
+use crate::interface::{Factory, Linked, ProfileError, ProfileSpec};
+use crate::text::ProviderPath;
+use crate::tools;
+
+/// A provider agents run on, with the path their text is resolved for.
+#[derive(Clone)]
+pub struct ProviderBinding {
+    pub provider: Arc<dyn Provider>,
+    pub path: ProviderPath,
+}
+
+impl fmt::Debug for ProviderBinding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProviderBinding")
+            .field("provider", &self.provider.name())
+            .field("path", &self.path)
+            .finish()
+    }
+}
+
+/// What intrinsics are linked against.
+#[derive(Clone, Copy)]
+pub struct LinkContext<'a> {
+    pub services: &'a Services,
+    /// Providers by name.
+    pub providers: &'a IndexMap<String, ProviderBinding>,
+    /// Linked profiles by name.
+    pub profiles: &'a IndexMap<String, Linked>,
+    /// Agents linked so far, by name, for the agents that call them.
+    pub agents: &'a IndexMap<String, Arc<Patch>>,
+}
+
+impl LinkContext<'_> {
+    pub fn provider(&self, name: &str) -> Result<&ProviderBinding, AgentError> {
+        self.providers
+            .get(name)
+            .ok_or_else(|| AgentError::UnknownProvider(name.to_owned()))
+    }
+}
+
+/// Constructs an intrinsic from its arguments.
+pub trait IntrinsicFactory: Send + Sync {
+    fn construct(&self, args: &Value, ctx: &LinkContext<'_>) -> anyhow::Result<Arc<dyn Intrinsic>>;
+}
+
+impl<F> IntrinsicFactory for F
+where
+    F: Fn(&Value, &LinkContext<'_>) -> anyhow::Result<Arc<dyn Intrinsic>> + Send + Sync,
+{
+    fn construct(&self, args: &Value, ctx: &LinkContext<'_>) -> anyhow::Result<Arc<dyn Intrinsic>> {
+        self(args, ctx)
+    }
+}
+
+/// Implementations of what specs import: profile factories by interface
+/// name, and intrinsic factories by name.
+#[derive(Clone, Default)]
+pub struct Registry {
+    profiles: IndexMap<String, Arc<dyn Factory>>,
+    intrinsics: IndexMap<String, Arc<dyn IntrinsicFactory>>,
+}
+
+impl fmt::Debug for Registry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Registry")
+            .field("profiles", &self.profiles.keys().collect::<Vec<_>>())
+            .field("intrinsics", &self.intrinsics.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+impl Registry {
+    /// Returns a registry of the built-ins: the `fs`, `command`, and `time`
+    /// profile factories, and the [`RENDER`] and [`FACILITATOR`] intrinsics.
+    pub fn builtin() -> Self {
+        let mut registry = Self::default();
+        registry
+            .register("fs", tools::fs::provide)
+            .register("command", tools::command::provide)
+            .register("time", tools::time::provide)
+            .register_intrinsic(RENDER, agent::render)
+            .register_intrinsic(FACILITATOR, agent::facilitator);
+        registry
+    }
+
+    /// Registers the profile factory for `interface`.
+    pub fn register(
+        &mut self,
+        interface: impl Into<String>,
+        factory: impl Factory + 'static,
+    ) -> &mut Self {
+        self.profiles.insert(interface.into(), Arc::new(factory));
+        self
+    }
+
+    pub fn register_intrinsic(
+        &mut self,
+        name: impl Into<String>,
+        factory: impl IntrinsicFactory + 'static,
+    ) -> &mut Self {
+        self.intrinsics.insert(name.into(), Arc::new(factory));
+        self
+    }
+
+    /// Builds `profile`'s tools with the factory for its interface and checks
+    /// them against the interface.
+    pub fn link_profile(&self, profile: &ProfileSpec, base: &Path) -> Result<Linked, ProfileError> {
+        let factory =
+            self.profiles
+                .get(&profile.interface.name)
+                .ok_or_else(|| ProfileError::NoFactory {
+                    profile: profile.name.clone(),
+                    interface: profile.interface.name.clone(),
+                })?;
+        Linked::link(factory.as_ref(), profile, base)
+    }
+
+    /// Builds `spec`, constructing each intrinsic it names against `ctx`.
+    pub fn link_patch(
+        &self,
+        spec: &PatchSpec,
+        ctx: &LinkContext<'_>,
+    ) -> Result<Arc<Patch>, LinkError> {
+        spec.link(&mut |source| {
+            let factory = self.intrinsics.get(&source.name).ok_or_else(|| {
+                anyhow::anyhow!("no intrinsic named `{}` is registered", source.name)
+            })?;
+            factory.construct(&source.args, ctx)
+        })
+    }
+}

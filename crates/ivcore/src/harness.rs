@@ -421,7 +421,7 @@ impl Actor {
                 self.set_state(id, RecordState::Suspended);
                 self.create(inner, hook, input, id, Vec::new(), None);
             }
-            NodeKind::Intrinsic(action) => self.spawn(id, action.clone(), input),
+            NodeKind::Intrinsic { action, .. } => self.spawn(id, action.clone(), input),
         }
     }
 

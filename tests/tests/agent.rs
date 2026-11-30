@@ -53,7 +53,7 @@ profile time {
         world: World {
             profiles: vec![
                 Registry::builtin()
-                    .link(&config.profiles["time"], &config.root)
+                    .link_profile(&config.profiles["time"], &config.root)
                     .unwrap()
                     .instantiate(None, &ProviderPath::default())
                     .unwrap(),
@@ -390,7 +390,7 @@ profile time {
         world: World {
             profiles: vec![
                 Registry::builtin()
-                    .link(&config.profiles["time"], &config.root)
+                    .link_profile(&config.profiles["time"], &config.root)
                     .unwrap()
                     .instantiate(None, &ProviderPath::default())
                     .unwrap(),
@@ -702,7 +702,7 @@ profile files {{
         world: World {
             profiles: vec![
                 Registry::builtin()
-                    .link(&config.profiles["files"], &config.root)
+                    .link_profile(&config.profiles["files"], &config.root)
                     .unwrap()
                     .instantiate(None, &ProviderPath::default())
                     .unwrap(),

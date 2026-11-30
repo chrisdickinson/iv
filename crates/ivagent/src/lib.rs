@@ -8,18 +8,20 @@ use tokio::sync::broadcast;
 pub mod agent;
 pub mod facilitator;
 pub mod interface;
+pub mod link;
 pub mod store;
 pub mod template;
 pub mod text;
 pub mod tools;
 pub mod world;
 
-pub use agent::{Agent, AgentError, START};
-pub use facilitator::{Facilitator, REPLY};
+pub use agent::{Agent, AgentError, AgentSpec, ExitSpec, FACILITATOR, RENDER, START, WorldEntry};
+pub use facilitator::{Facilitator, FacilitatorParts, REPLY};
 pub use interface::{
-    Factory, Interface, Linked, Mismatch, ProfileError, ProfileSpec, Provided, Registry, Rename,
-    Selection, ToolSpec,
+    Factory, Interface, Linked, Mismatch, ProfileError, ProfileSpec, Provided, Rename, Selection,
+    ToolSpec,
 };
+pub use link::{IntrinsicFactory, LinkContext, ProviderBinding, Registry};
 pub use store::{AgentEvent, ConversationStore, Entry, MemoryStore, NewConversation, Session};
 pub use template::{Template, TemplateError};
 pub use text::{Parameters, ProviderPath, Text};

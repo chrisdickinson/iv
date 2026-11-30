@@ -16,6 +16,9 @@ pub mod tree;
 pub use action::{ActionContext, Behavior, Emission, Intrinsic, Signature, intrinsic};
 pub use harness::{Call, CallError, CallOptions, CallOutcome, HarnessHandle, spawn};
 pub use name::{NodeId, OUT, OutputName, PatchName, RecordId, SessionId};
-pub use patch::{BuildError, Edge, Node, NodeKind, Patch, PatchBuilder};
+pub use patch::{
+    BuildError, Edge, IntrinsicRef, LinkError, Node, NodeKind, NodeSpec, NotData, Patch,
+    PatchBuilder, PatchSpec,
+};
 pub use schema::{Schema, SchemaError};
 pub use tree::{RecordState, RecordView, TreeChange, TreeSnapshot, TreeStore};
