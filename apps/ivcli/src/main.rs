@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
-use ivagent::{AgentEvent, AllowAll, ConversationStore, MemoryStore, START, Services};
+use ivagent::{AgentEvent, AllowAll, ConversationStore, MemoryStore, Registry, START, Services};
 use ivconfig::Config;
 use ivcore::{CallOptions, SessionId, TreeStore};
 use ivllm::Message;
@@ -106,7 +106,7 @@ async fn main() -> anyhow::Result<()> {
         events: events.clone(),
         proxy: Arc::new(AllowAll),
     };
-    let runtime = ivconfig::assemble(&config, &services)?;
+    let runtime = ivconfig::assemble(&config, &services, &Registry::builtin())?;
 
     match cli.command.unwrap_or(Command::Tui { agent: None }) {
         Command::Tui { agent } => {

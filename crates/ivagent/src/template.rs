@@ -1,5 +1,7 @@
-//! Prompt templates: text with `{{ path.to.value }}` substitutions.
+//! Prompt templates: text with `{{ path.to.value }}` substitutions, each
+//! optionally piped through filters, as in `{{ items | code | join }}`.
 
+use std::fmt;
 use std::str::FromStr;
 
 use indexmap::IndexMap;
@@ -7,7 +9,7 @@ use ivcore::Schema;
 use ivcore::schema::{Kind, Object};
 use serde_json::Value;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Template {
     parts: Vec<Part>,
 }
@@ -15,7 +17,19 @@ pub struct Template {
 #[derive(Clone, Debug, PartialEq)]
 enum Part {
     Text(String),
-    Var(Vec<String>),
+    Var {
+        path: Vec<String>,
+        filters: Vec<Filter>,
+    },
+}
+
+/// A transformation applied to a substituted value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Filter {
+    /// Wraps a value, or each item of an array, in backticks.
+    Code,
+    /// Joins an array's items with `, `.
+    Join,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -24,8 +38,21 @@ pub enum TemplateError {
     Unclosed(usize),
     #[error("empty substitution at byte {0}")]
     Empty(usize),
+    #[error("unknown filter `{name}` at byte {offset} (expected `code` or `join`)")]
+    UnknownFilter { name: String, offset: usize },
     #[error("input has no value at `{0}`")]
     Missing(String),
+    #[error("`{filter}` needs an array at `{path}`")]
+    NotArray { filter: Filter, path: String },
+}
+
+impl fmt::Display for Filter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Filter::Code => "code",
+            Filter::Join => "join",
+        })
+    }
 }
 
 impl FromStr for Template {
@@ -43,8 +70,10 @@ impl FromStr for Template {
             let end = after
                 .find("}}")
                 .ok_or(TemplateError::Unclosed(offset + start))?;
-            let path: Vec<String> = after[..end]
-                .trim()
+            let mut pipeline = after[..end].split('|');
+            let path: Vec<String> = pipeline
+                .next()
+                .unwrap_or_default()
                 .split('.')
                 .map(str::trim)
                 .filter(|segment| !segment.is_empty())
@@ -53,7 +82,17 @@ impl FromStr for Template {
             if path.is_empty() {
                 return Err(TemplateError::Empty(offset + start));
             }
-            parts.push(Part::Var(path));
+            let filters = pipeline
+                .map(|name| match name.trim() {
+                    "code" => Ok(Filter::Code),
+                    "join" => Ok(Filter::Join),
+                    other => Err(TemplateError::UnknownFilter {
+                        name: other.to_owned(),
+                        offset: offset + start,
+                    }),
+                })
+                .collect::<Result<_, _>>()?;
+            parts.push(Part::Var { path, filters });
             let consumed = start + 2 + end + 2;
             offset += consumed;
             rest = &rest[consumed..];
@@ -73,43 +112,89 @@ impl Template {
         for part in &self.parts {
             match part {
                 Part::Text(text) => output.push_str(text),
-                Part::Var(path) => {
-                    let value = path
+                Part::Var { path, filters } => {
+                    let found = path
                         .iter()
                         .try_fold(input, |value, segment| value.get(segment))
                         .ok_or_else(|| TemplateError::Missing(path.join(".")))?;
-                    match value {
-                        Value::String(text) => output.push_str(text),
-                        other => output.push_str(&other.to_string()),
+                    let mut value = found.clone();
+                    for filter in filters {
+                        value = filter.apply(value).ok_or_else(|| TemplateError::NotArray {
+                            filter: *filter,
+                            path: path.join("."),
+                        })?;
                     }
+                    output.push_str(&text(value));
                 }
             }
         }
         Ok(output)
     }
 
+    /// Returns the paths the template substitutes, in order of appearance.
+    pub fn paths(&self) -> impl Iterator<Item = &[String]> {
+        self.parts.iter().filter_map(|part| match part {
+            Part::Var { path, .. } => Some(path.as_slice()),
+            Part::Text(_) => None,
+        })
+    }
+
     /// Returns the input schema the template implies: an open object
-    /// requiring each substituted path. Leaves are strings; a path used both
-    /// as a leaf and as a prefix of another path accepts any value.
+    /// requiring each substituted path. Leaves are strings, or arrays when
+    /// joined; a path used both as a leaf and as a prefix of another path, or
+    /// as leaves of different kinds, accepts any value.
     pub fn schema(&self) -> Schema {
         let mut root = Shape::Branch(IndexMap::new());
         for part in &self.parts {
-            if let Part::Var(path) = part {
-                root.insert(path);
+            if let Part::Var { path, filters } = part {
+                let leaf = if filters.contains(&Filter::Join) {
+                    Schema::array(Schema::any())
+                } else {
+                    Schema::string()
+                };
+                root.insert(path, leaf);
             }
         }
         root.into_schema()
     }
 }
 
+impl Filter {
+    /// Returns `value` transformed, or `None` if the filter doesn't apply to
+    /// it.
+    fn apply(self, value: Value) -> Option<Value> {
+        match (self, value) {
+            (Filter::Code, Value::Array(items)) => Some(Value::Array(
+                items
+                    .into_iter()
+                    .map(|item| Value::String(format!("`{}`", text(item))))
+                    .collect(),
+            )),
+            (Filter::Code, value) => Some(Value::String(format!("`{}`", text(value)))),
+            (Filter::Join, Value::Array(items)) => Some(Value::String(
+                items.into_iter().map(text).collect::<Vec<_>>().join(", "),
+            )),
+            (Filter::Join, _) => None,
+        }
+    }
+}
+
+/// Returns a string verbatim and any other value as JSON.
+fn text(value: Value) -> String {
+    match value {
+        Value::String(text) => text,
+        other => other.to_string(),
+    }
+}
+
 enum Shape {
-    Leaf,
+    Leaf(Schema),
     Branch(IndexMap<String, Shape>),
     Conflict,
 }
 
 impl Shape {
-    fn insert(&mut self, path: &[String]) {
+    fn insert(&mut self, path: &[String], leaf: Schema) {
         let Some((head, tail)) = path.split_first() else {
             return;
         };
@@ -118,20 +203,21 @@ impl Shape {
         };
         let child = children.entry(head.clone()).or_insert_with(|| {
             if tail.is_empty() {
-                Shape::Leaf
+                Shape::Leaf(leaf.clone())
             } else {
                 Shape::Branch(IndexMap::new())
             }
         });
         match (&*child, tail.is_empty()) {
-            (Shape::Leaf, false) | (Shape::Branch(_), true) => *child = Shape::Conflict,
-            _ => child.insert(tail),
+            (Shape::Leaf(existing), true) if *existing != leaf => *child = Shape::Conflict,
+            (Shape::Leaf(_), false) | (Shape::Branch(_), true) => *child = Shape::Conflict,
+            _ => child.insert(tail, leaf),
         }
     }
 
     fn into_schema(self) -> Schema {
         match self {
-            Shape::Leaf => Schema::string(),
+            Shape::Leaf(schema) => schema,
             Shape::Conflict => Schema::any(),
             Shape::Branch(children) => {
                 let required = children.keys().cloned().collect();
@@ -154,7 +240,7 @@ impl Shape {
 mod tests {
     use serde_json::json;
 
-    use super::{Template, TemplateError};
+    use super::{Filter, Template, TemplateError};
 
     #[test]
     fn test_renders_nested_paths() {
@@ -182,6 +268,42 @@ mod tests {
         );
     }
 
+    // MARK: Filters
+
+    #[test]
+    fn test_code_and_join_render_a_list() {
+        let template: Template = "One of: {{ allow | code | join }}.".parse().unwrap();
+        let rendered = template
+            .render(&json!({"allow": ["cargo check", "cargo test"]}))
+            .unwrap();
+        assert_eq!(rendered, "One of: `cargo check`, `cargo test`.");
+    }
+
+    #[test]
+    fn test_join_rejects_a_scalar() {
+        let template: Template = "{{ allow | join }}".parse().unwrap();
+        assert_eq!(
+            template.render(&json!({"allow": "cargo"})),
+            Err(TemplateError::NotArray {
+                filter: Filter::Join,
+                path: "allow".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn test_rejects_unknown_filter() {
+        assert_eq!(
+            "x {{ a | upper }}".parse::<Template>(),
+            Err(TemplateError::UnknownFilter {
+                name: "upper".to_owned(),
+                offset: 2,
+            })
+        );
+    }
+
+    // MARK: Schema inference
+
     #[test]
     fn test_infers_schema_from_paths() {
         let template: Template = "{{message}} {{ctx.cwd}}".parse().unwrap();
@@ -203,11 +325,28 @@ mod tests {
     }
 
     #[test]
-    fn test_infers_any_for_conflicting_paths() {
-        let template: Template = "{{a}} {{a.b}}".parse().unwrap();
+    fn test_infers_array_for_joined_path() {
+        let template: Template = "{{ items | join }}".parse().unwrap();
         assert_eq!(
             serde_json::to_value(template.schema()).unwrap(),
-            json!({"type": "object", "properties": {"a": {}}, "required": ["a"]})
+            json!({
+                "type": "object",
+                "properties": {"items": {"type": "array", "items": {}}},
+                "required": ["items"],
+            })
+        );
+    }
+
+    #[test]
+    fn test_infers_any_for_conflicting_paths() {
+        let template: Template = "{{a}} {{a.b}} {{c}} {{c | join}}".parse().unwrap();
+        assert_eq!(
+            serde_json::to_value(template.schema()).unwrap(),
+            json!({
+                "type": "object",
+                "properties": {"a": {}, "c": {}},
+                "required": ["a", "c"],
+            })
         );
     }
 }

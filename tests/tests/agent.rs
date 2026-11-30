@@ -1,12 +1,14 @@
 //! Agents, exercised against a scripted provider.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use iv_tests::ScriptedProvider;
-use ivagent::tools;
 use ivagent::{
-    Agent, AllowAll, ConversationStore, MemoryStore, NewConversation, REPLY, START, Services, World,
+    Agent, AllowAll, ConversationStore, MemoryStore, NewConversation, REPLY, Registry, START,
+    Services, World, tools,
 };
+use ivconfig::Config;
 use ivcore::{CallOptions, CallOutcome, RecordId, Schema, SessionId};
 use ivllm::{
     ConversationStatus, FinishReason, Message, Response, ToolCall, ToolChoice, ToolDefinition,
@@ -34,13 +36,28 @@ async fn test_agent_replies_after_tool_use() {
         events: broadcast::channel(16).0,
         proxy: Arc::new(AllowAll),
     };
+    let config = Config::parse(
+        r#"
+profile time {
+    interface "time"
+}
+"#,
+        Path::new("iv.kdl"),
+    )
+    .unwrap();
     let patch = Agent {
         name: "clock".to_owned(),
         provider: provider.clone(),
         system: "Be brief.".to_owned(),
         prompt: "{{message}}".parse().unwrap(),
         world: World {
-            profiles: vec![tools::time::profile("time")],
+            profiles: vec![
+                Registry::builtin()
+                    .link(&config.profiles["time"], &config.root)
+                    .unwrap()
+                    .instantiate(None)
+                    .unwrap(),
+            ],
         },
         exits: Vec::new(),
         max_turns: 4,
@@ -356,13 +373,28 @@ async fn test_agent_replies_without_tools_when_turns_run_out() {
         events: broadcast::channel(16).0,
         proxy: Arc::new(AllowAll),
     };
+    let config = Config::parse(
+        r#"
+profile time {
+    interface "time"
+}
+"#,
+        Path::new("iv.kdl"),
+    )
+    .unwrap();
     let patch = Agent {
         name: "clock".to_owned(),
         provider: provider.clone(),
         system: String::new(),
         prompt: "{{message}}".parse().unwrap(),
         world: World {
-            profiles: vec![tools::time::profile("time")],
+            profiles: vec![
+                Registry::builtin()
+                    .link(&config.profiles["time"], &config.root)
+                    .unwrap()
+                    .instantiate(None)
+                    .unwrap(),
+            ],
         },
         exits: Vec::new(),
         max_turns: 1,
@@ -646,18 +678,35 @@ async fn test_repeated_call_with_same_result_is_flagged() {
         events: broadcast::channel(16).0,
         proxy: Arc::new(AllowAll),
     };
-    let fs = tools::fs::FsConfig {
-        root: env!("CARGO_MANIFEST_DIR").into(),
-        write: false,
-        prefix: String::new(),
-    };
+    let config = Config::parse(
+        &format!(
+            r#"
+profile files {{
+    interface "fs"
+    except "write_file" "edit_file" "delete_file"
+    config {{
+        root "{}"
+    }}
+}}
+"#,
+            env!("CARGO_MANIFEST_DIR")
+        ),
+        Path::new("iv.kdl"),
+    )
+    .unwrap();
     let patch = Agent {
         name: "reader".to_owned(),
         provider: provider.clone(),
         system: "Be brief.".to_owned(),
         prompt: "{{message}}".parse().unwrap(),
         world: World {
-            profiles: vec![tools::fs::profile("files", fs)],
+            profiles: vec![
+                Registry::builtin()
+                    .link(&config.profiles["files"], &config.root)
+                    .unwrap()
+                    .instantiate(None)
+                    .unwrap(),
+            ],
         },
         exits: Vec::new(),
         max_turns: 4,

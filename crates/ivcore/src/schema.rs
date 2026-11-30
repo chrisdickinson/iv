@@ -339,6 +339,62 @@ impl fmt::Display for Schema {
     }
 }
 
+impl Schema {
+    /// Returns a compact rendering of the schema's shape for diagnostics,
+    /// without descriptions: `integer`, `array<string>`, or `{path, offset?}`.
+    pub fn brief(&self) -> Brief<'_> {
+        Brief(self)
+    }
+}
+
+/// A schema's shape; see [`Schema::brief`].
+#[derive(Clone, Copy, Debug)]
+pub struct Brief<'a>(&'a Schema);
+
+impl fmt::Display for Brief<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0.kind {
+            Kind::Any => f.write_str("any"),
+            Kind::Null => f.write_str("null"),
+            Kind::Boolean => f.write_str("boolean"),
+            Kind::Integer => f.write_str("integer"),
+            Kind::Number => f.write_str("number"),
+            Kind::String => f.write_str("string"),
+            Kind::Array(items) => write!(f, "array<{}>", items.brief()),
+            Kind::Object(object) => {
+                f.write_str("{")?;
+                for (index, key) in object.properties.keys().enumerate() {
+                    if index > 0 {
+                        f.write_str(", ")?;
+                    }
+                    f.write_str(key)?;
+                    if !object.required.contains(key) {
+                        f.write_str("?")?;
+                    }
+                }
+                if !object.closed {
+                    f.write_str(if object.properties.is_empty() {
+                        ".."
+                    } else {
+                        ", .."
+                    })?;
+                }
+                f.write_str("}")
+            }
+            Kind::Enum(values) => Value::Array(values.clone()).fmt(f),
+            Kind::AnyOf(variants) => {
+                for (index, variant) in variants.iter().enumerate() {
+                    if index > 0 {
+                        f.write_str(" | ")?;
+                    }
+                    variant.brief().fmt(f)?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 // MARK: Parsing
 
 /// Keywords that carry no validation meaning and are discarded.
@@ -569,6 +625,27 @@ mod tests {
         let output: Schema = serde_json::from_value(json!({"enum": ["a", "b"]})).unwrap();
         assert!(Schema::string().accepts(&output));
         assert!(!Schema::integer().accepts(&output));
+    }
+
+    // MARK: Projection
+
+    #[test]
+    fn test_brief_renders_shape_without_descriptions() {
+        let schema: Schema = serde_json::from_value(json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "A path."},
+                "tags": {"type": "array", "items": {"type": ["integer", "null"]}},
+            },
+            "required": ["path"],
+        }))
+        .unwrap();
+        assert_eq!(schema.brief().to_string(), "{path, tags?, ..}");
+        let tags = match &schema.kind {
+            super::Kind::Object(object) => &object.properties["tags"],
+            other => panic!("expected an object schema, found {other:?}"),
+        };
+        assert_eq!(tags.brief().to_string(), "array<integer | null>");
     }
 
     // MARK: Parsing

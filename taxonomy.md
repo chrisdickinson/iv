@@ -305,6 +305,16 @@ start targets the hook's successor. Every hook activation is therefore a call.
 
 ---
 
+## Interface
+
+A named set of tool definitions plus instructions for their use, with an
+optional schema for the config its profiles supply. It is the spec side of a
+**Tool Profile**: an implementation, registered under the interface's name,
+must accept every argument each tool's definition allows. The model sees the
+interface's text, never the implementation's.
+
+---
+
 ## Intrinsic
 
 An action implemented directly in code rather than by an internal patch. It
@@ -545,7 +555,10 @@ attached to the Facilitator, or the tool implementation may have failed.
 
 ## Tool Profile
 
-A set of tools provided as a bundle, usually sharing a single **Substrate**.
+A set of tools provided as a bundle, usually sharing a single **Substrate**. A
+profile names an **Interface**, selects some or all of its tools, and supplies
+static config. Its implementation builds only the selected tools. An agent may
+rename a profile's tools where its world uses the profile.
 
 ---
 

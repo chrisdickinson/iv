@@ -16,5 +16,8 @@ serde_json.workspace = true
 kdl.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+tokio.workspace = true
+
 [lints]
 workspace = true

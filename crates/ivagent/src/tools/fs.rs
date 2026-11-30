@@ -1,5 +1,6 @@
-//! A file system profile, confined to one directory: the profile's substrate.
-//! It reads and searches; given `write`, it also creates and edits files.
+//! The `fs` interface's implementation: a file system confined to one
+//! directory, the profile's substrate. It lists, reads, searches, writes,
+//! edits, and deletes files; a profile gets only the tools it selects.
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -7,10 +8,11 @@ use std::sync::Arc;
 use anyhow::Context;
 use async_trait::async_trait;
 use ivcore::{ActionContext, Schema};
-use ivllm::ToolDefinition;
+use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::world::{Tool, ToolImpl, ToolProfile};
+use crate::interface::{Provided, Request};
+use crate::world::ToolImpl;
 
 /// The most bytes `read_file` returns.
 const READ_LIMIT: usize = 256 * 1024;
@@ -21,174 +23,77 @@ const MATCH_LIMIT: usize = 200;
 /// The longest matching line `search` returns, in characters.
 const LINE_LIMIT: usize = 240;
 
-#[derive(Clone, Debug, Default)]
-pub struct FsConfig {
+/// The `fs` interface's config.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Settings {
     /// The directory the tools are confined to.
-    pub root: PathBuf,
-    /// Whether to offer `write_file` and `edit_file`.
-    pub write: bool,
-    /// Prepended to each tool's name, so profiles over different roots can
-    /// share a world.
-    pub prefix: String,
+    root: PathBuf,
 }
 
-pub fn profile(name: &str, config: FsConfig) -> ToolProfile {
-    let FsConfig {
-        root,
-        write,
-        prefix,
-    } = config;
-    let tool = |name: &str| format!("{prefix}{name}");
-    let substrate = Arc::new(Substrate { root });
-    let path = || {
-        Schema::object([(
-            "path",
-            Schema::string().describe("A path relative to the workspace root; `.` is the root."),
-        )])
-    };
-    let mut tools = vec![
-        Tool {
-            definition: ToolDefinition {
-                name: tool("list_dir"),
-                description: "Lists a workspace directory. Directories end in `/`.".to_owned(),
-                parameters: path(),
-            },
-            implementation: Arc::new(ListDir(substrate.clone())),
-        },
-        Tool {
-            definition: ToolDefinition {
-                name: tool("read_file"),
-                description: "Reads a UTF-8 file from the workspace, or a range of its lines."
-                    .to_owned(),
-                parameters: Schema::try_from(json!({
+pub fn provide(request: &Request<'_>) -> anyhow::Result<Vec<Provided>> {
+    let settings: Settings = request.config()?;
+    let substrate = Arc::new(Substrate {
+        root: request.resolve(&settings.root),
+    });
+    let string = Schema::string;
+    let mut provided = Vec::with_capacity(request.tools.len());
+    for &tool in request.tools {
+        let (parameters, implementation): (Schema, Arc<dyn ToolImpl>) = match tool {
+            "list_dir" => (
+                Schema::object([("path", string())]),
+                Arc::new(ListDir(substrate.clone())),
+            ),
+            "read_file" => (
+                Schema::try_from(json!({
                     "type": "object",
                     "properties": {
-                        "path": {
-                            "type": "string",
-                            "description": "A path relative to the workspace root.",
-                        },
-                        "offset": {
-                            "type": "integer",
-                            "description": "The first line to read, counting from 1.",
-                        },
-                        "limit": {
-                            "type": "integer",
-                            "description": "How many lines to read.",
-                        },
+                        "path": {"type": "string"},
+                        "offset": {"type": "integer"},
+                        "limit": {"type": "integer"},
                     },
                     "required": ["path"],
                 }))
                 .expect("the read_file schema is valid"),
-            },
-            implementation: Arc::new(ReadFile(substrate.clone())),
-        },
-        Tool {
-            definition: ToolDefinition {
-                name: tool("search"),
-                description: "Searches workspace files for lines matching a regular expression, \
-                              skipping files ignored by git. Returns `path:line: text` for each \
-                              match."
-                    .to_owned(),
-                parameters: Schema::try_from(json!({
+                Arc::new(ReadFile(substrate.clone())),
+            ),
+            "search" => (
+                Schema::try_from(json!({
                     "type": "object",
                     "properties": {
-                        "pattern": {
-                            "type": "string",
-                            "description": "A regular expression (Rust syntax), e.g. `fn \\w+_status`.",
-                        },
-                        "path": {
-                            "type": "string",
-                            "description": "A file or directory to search; defaults to the root.",
-                        },
+                        "pattern": {"type": "string"},
+                        "path": {"type": "string"},
                     },
                     "required": ["pattern"],
                 }))
                 .expect("the search schema is valid"),
-            },
-            implementation: Arc::new(Search(substrate.clone())),
-        },
-    ];
-    let mut instructions = format!(
-        "`{}`, `{}`, and `{}` read a directory. Paths are relative to its root. Prefer `{}` to \
-         find code over reading files one by one.",
-        tool("list_dir"),
-        tool("read_file"),
-        tool("search"),
-        tool("search"),
-    );
-    if write {
-        instructions.push_str(&format!(
-            " `{}` replaces exact text in a file; `{}` creates or overwrites one; `{}` removes \
-             one. Read a file before editing it.",
-            tool("edit_file"),
-            tool("write_file"),
-            tool("delete_file"),
-        ));
-        tools.extend([
-            Tool {
-                definition: ToolDefinition {
-                    name: tool("write_file"),
-                    description: "Creates or overwrites a workspace file, creating parent \
-                                  directories as needed."
-                        .to_owned(),
-                    parameters: Schema::object([
-                        (
-                            "path",
-                            Schema::string().describe("A path relative to the workspace root."),
-                        ),
-                        (
-                            "content",
-                            Schema::string().describe("The file's complete new contents."),
-                        ),
-                    ]),
-                },
-                implementation: Arc::new(WriteFile(substrate.clone())),
-            },
-            Tool {
-                definition: ToolDefinition {
-                    name: tool("edit_file"),
-                    description: "Replaces `old_text` with `new_text` in a workspace file. \
-                                  `old_text` must appear exactly once, matching the file \
-                                  character for character, including indentation."
-                        .to_owned(),
-                    parameters: Schema::object([
-                        (
-                            "path",
-                            Schema::string().describe("A path relative to the workspace root."),
-                        ),
-                        (
-                            "old_text",
-                            Schema::string().describe(
-                                "Text copied exactly from the file, with enough surrounding \
-                                 lines to be unique.",
-                            ),
-                        ),
-                        (
-                            "new_text",
-                            Schema::string().describe("The replacement; empty deletes it."),
-                        ),
-                    ]),
-                },
-                implementation: Arc::new(EditFile(substrate.clone())),
-            },
-            Tool {
-                definition: ToolDefinition {
-                    name: tool("delete_file"),
-                    description: "Deletes a workspace file. Directories are left alone.".to_owned(),
-                    parameters: Schema::object([(
-                        "path",
-                        Schema::string().describe("A path relative to the workspace root."),
-                    )]),
-                },
-                implementation: Arc::new(DeleteFile(substrate)),
-            },
-        ]);
+                Arc::new(Search(substrate.clone())),
+            ),
+            "write_file" => (
+                Schema::object([("path", string()), ("content", string())]),
+                Arc::new(WriteFile(substrate.clone())),
+            ),
+            "edit_file" => (
+                Schema::object([
+                    ("path", string()),
+                    ("old_text", string()),
+                    ("new_text", string()),
+                ]),
+                Arc::new(EditFile(substrate.clone())),
+            ),
+            "delete_file" => (
+                Schema::object([("path", string())]),
+                Arc::new(DeleteFile(substrate.clone())),
+            ),
+            _ => continue,
+        };
+        provided.push(Provided {
+            name: tool.to_owned(),
+            parameters,
+            implementation,
+        });
     }
-    ToolProfile {
-        name: name.to_owned(),
-        instructions: Some(instructions),
-        tools,
-    }
+    Ok(provided)
 }
 
 struct Substrate {

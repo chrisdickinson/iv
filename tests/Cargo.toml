@@ -15,6 +15,7 @@ ivllm.workspace = true
 [dev-dependencies]
 anyhow.workspace = true
 ivagent.workspace = true
+ivconfig.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 

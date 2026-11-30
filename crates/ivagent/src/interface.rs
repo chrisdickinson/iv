@@ -1,0 +1,703 @@
+//! Interfaces: the spec side of tool profiles. An interface names tools and
+//! holds the text a model sees for them; a factory, registered under the
+//! interface's name, implements them. Linking a profile checks that what its
+//! factory provides satisfies the interface.
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::Arc;
+
+use anyhow::Context;
+use indexmap::IndexMap;
+use ivcore::schema::Kind;
+use ivcore::{Schema, SchemaError};
+use ivllm::ToolDefinition;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+use crate::template::{Template, TemplateError};
+use crate::tools;
+use crate::world::{Tool, ToolImpl, ToolProfile};
+
+// MARK: Specs
+
+/// A named set of tool definitions plus instructions, with an optional
+/// config schema.
+#[derive(Clone, Debug)]
+pub struct Interface {
+    pub name: String,
+    /// The schema of the config each profile of this interface supplies.
+    pub config: Option<Schema>,
+    /// Instructions for the interface as a whole.
+    pub instructions: Option<Template>,
+    pub tools: Vec<ToolSpec>,
+}
+
+/// One tool of an interface. Its text is rendered over the profile's config
+/// and its tools' names: `{{config.<key>}}` and `{{tool.<name>}}`, the
+/// latter after renaming.
+#[derive(Clone, Debug)]
+pub struct ToolSpec {
+    pub name: String,
+    pub description: Template,
+    /// Instructions included only when a profile selects the tool.
+    pub instructions: Option<Template>,
+    pub parameters: Schema,
+}
+
+/// Which of an interface's tools a profile uses.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Selection {
+    #[default]
+    All,
+    Only(Vec<String>),
+    Except(Vec<String>),
+}
+
+/// An interface, a selection of its tools, and static config.
+#[derive(Clone, Debug)]
+pub struct ProfileSpec {
+    pub name: String,
+    pub interface: Arc<Interface>,
+    pub selection: Selection,
+    pub config: Value,
+}
+
+impl Interface {
+    pub fn tool(&self, name: &str) -> Option<&ToolSpec> {
+        self.tools.iter().find(|tool| tool.name == name)
+    }
+}
+
+impl ProfileSpec {
+    /// Returns the interface's tools the profile selects, in the interface's
+    /// order. Fails if the selection names a tool the interface lacks, if the
+    /// config doesn't conform to the interface's config schema, or if the
+    /// profile's text can't be rendered.
+    pub fn check(&self) -> Result<Vec<&ToolSpec>, ProfileError> {
+        let names = match &self.selection {
+            Selection::All => &[][..],
+            Selection::Only(names) | Selection::Except(names) => names.as_slice(),
+        };
+        if let Some(unknown) = names
+            .iter()
+            .find(|name| self.interface.tool(name).is_none())
+        {
+            return Err(ProfileError::UnknownTool {
+                profile: self.name.clone(),
+                interface: self.interface.name.clone(),
+                tool: unknown.clone(),
+            });
+        }
+        if let Some(schema) = &self.interface.config {
+            schema
+                .validate(&self.config)
+                .map_err(|source| ProfileError::Config {
+                    profile: self.name.clone(),
+                    interface: self.interface.name.clone(),
+                    source,
+                })?;
+        }
+        let selected: Vec<&ToolSpec> = self
+            .interface
+            .tools
+            .iter()
+            .filter(|tool| match &self.selection {
+                Selection::All => true,
+                Selection::Only(names) => names.contains(&tool.name),
+                Selection::Except(names) => !names.contains(&tool.name),
+            })
+            .collect();
+        // Renaming changes the names `{{tool.*}}` resolves to, not which
+        // resolve, so rendering once here proves every rename renders.
+        Text::render(self, &selected, None)?;
+        Ok(selected)
+    }
+}
+
+// MARK: Renaming
+
+/// A pattern renaming a profile's tools where an agent uses the profile: `*`
+/// stands for each tool's original name, so `deps_*` turns `read_file` into
+/// `deps_read_file`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rename {
+    prefix: String,
+    suffix: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("rename pattern `{0}` must contain exactly one `*`")]
+pub struct RenameError(String);
+
+impl FromStr for Rename {
+    type Err = RenameError;
+
+    fn from_str(pattern: &str) -> Result<Self, Self::Err> {
+        match pattern.split_once('*') {
+            Some((prefix, suffix)) if !suffix.contains('*') => Ok(Self {
+                prefix: prefix.to_owned(),
+                suffix: suffix.to_owned(),
+            }),
+            _ => Err(RenameError(pattern.to_owned())),
+        }
+    }
+}
+
+impl Rename {
+    pub fn apply(&self, name: &str) -> String {
+        format!("{}{name}{}", self.prefix, self.suffix)
+    }
+}
+
+impl fmt::Display for Rename {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}*{}", self.prefix, self.suffix)
+    }
+}
+
+// MARK: Factories
+
+/// What a factory is asked to build.
+#[derive(Clone, Copy, Debug)]
+pub struct Request<'a> {
+    /// The selected tools, by their names in the interface.
+    pub tools: &'a [&'a str],
+    pub config: &'a Value,
+    /// The directory relative paths in config resolve against.
+    pub base: &'a Path,
+}
+
+impl Request<'_> {
+    /// Deserializes the profile's config.
+    pub fn config<T: DeserializeOwned>(&self) -> anyhow::Result<T> {
+        serde_json::from_value(self.config.clone()).context("invalid config")
+    }
+
+    /// Resolves a configured path: `~/` is the home directory, and other
+    /// relative paths are relative to `base`.
+    pub fn resolve(&self, path: impl AsRef<Path>) -> PathBuf {
+        let path = path.as_ref();
+        if let Ok(rest) = path.strip_prefix("~")
+            && let Some(home) = std::env::var_os("HOME")
+        {
+            return PathBuf::from(home).join(rest);
+        }
+        self.base.join(path)
+    }
+}
+
+/// A tool implementation a factory provides, with the parameter schema it
+/// accepts.
+#[derive(Clone)]
+pub struct Provided {
+    pub name: String,
+    pub parameters: Schema,
+    pub implementation: Arc<dyn ToolImpl>,
+}
+
+impl fmt::Debug for Provided {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Provided")
+            .field("name", &self.name)
+            .field("parameters", &self.parameters)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Builds implementations of an interface's tools.
+pub trait Factory: Send + Sync {
+    /// Returns an implementation of each tool in `request.tools`. Tools it
+    /// can't provide are left out, and extra tools are ignored. Fails if the
+    /// config is invalid.
+    fn provide(&self, request: &Request<'_>) -> anyhow::Result<Vec<Provided>>;
+}
+
+impl<F> Factory for F
+where
+    F: Fn(&Request<'_>) -> anyhow::Result<Vec<Provided>> + Send + Sync,
+{
+    fn provide(&self, request: &Request<'_>) -> anyhow::Result<Vec<Provided>> {
+        self(request)
+    }
+}
+
+/// Factories by interface name.
+#[derive(Clone, Default)]
+pub struct Registry {
+    factories: IndexMap<String, Arc<dyn Factory>>,
+}
+
+impl fmt::Debug for Registry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_set().entries(self.factories.keys()).finish()
+    }
+}
+
+impl Registry {
+    /// Returns a registry of the built-in factories: `fs`, `command`, and
+    /// `time`.
+    pub fn builtin() -> Self {
+        let mut registry = Self::default();
+        registry
+            .register("fs", tools::fs::provide)
+            .register("command", tools::command::provide)
+            .register("time", tools::time::provide);
+        registry
+    }
+
+    pub fn register(
+        &mut self,
+        interface: impl Into<String>,
+        factory: impl Factory + 'static,
+    ) -> &mut Self {
+        self.factories.insert(interface.into(), Arc::new(factory));
+        self
+    }
+
+    /// Builds `profile`'s tools with the factory for its interface and checks
+    /// them against the interface.
+    pub fn link(&self, profile: &ProfileSpec, base: &Path) -> Result<Linked, ProfileError> {
+        let selected = profile.check()?;
+        let interface = &profile.interface;
+        let factory =
+            self.factories
+                .get(&interface.name)
+                .ok_or_else(|| ProfileError::NoFactory {
+                    profile: profile.name.clone(),
+                    interface: interface.name.clone(),
+                })?;
+        let names: Vec<&str> = selected.iter().map(|tool| tool.name.as_str()).collect();
+        let provided = factory
+            .provide(&Request {
+                tools: &names,
+                config: &profile.config,
+                base,
+            })
+            .map_err(|source| ProfileError::Factory {
+                profile: profile.name.clone(),
+                interface: interface.name.clone(),
+                source,
+            })?;
+        satisfies(&selected, &provided).map_err(|mismatches| ProfileError::Unsatisfied {
+            profile: profile.name.clone(),
+            interface: interface.name.clone(),
+            mismatches,
+        })?;
+        let mut implementations: IndexMap<String, Arc<dyn ToolImpl>> = provided
+            .into_iter()
+            .map(|tool| (tool.name, tool.implementation))
+            .collect();
+        let implementations = names
+            .iter()
+            .map(|name| {
+                implementations
+                    .shift_remove(*name)
+                    .expect("satisfaction checks every selected tool is provided")
+            })
+            .collect();
+        Ok(Linked {
+            profile: profile.clone(),
+            implementations,
+        })
+    }
+}
+
+// MARK: Satisfaction
+
+/// A way a factory's tools fall short of the tools they implement.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Mismatch {
+    /// A selected tool the factory didn't provide.
+    Missing { tool: String },
+    /// A parameter whose spec allows arguments the implementation rejects.
+    Parameter {
+        tool: String,
+        parameter: String,
+        problem: ParameterProblem,
+    },
+    /// Parameters the implementation rejects for a reason no single
+    /// parameter explains.
+    Parameters {
+        tool: String,
+        spec: Schema,
+        accepted: Schema,
+    },
+}
+
+// Problems are diagnostics, built a handful at a time when linking fails, so
+// their size doesn't matter.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Debug, PartialEq)]
+pub enum ParameterProblem {
+    /// Both declare the parameter, with incompatible schemas.
+    Type { spec: Schema, accepted: Schema },
+    /// The spec declares the parameter; the implementation doesn't accept it.
+    Unaccepted,
+    /// The implementation requires a parameter the spec makes optional or
+    /// doesn't declare.
+    Required { declared: bool },
+}
+
+impl fmt::Display for Mismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Mismatch::Missing { tool } => write!(f, "tool `{tool}`: not provided"),
+            Mismatch::Parameter {
+                tool,
+                parameter,
+                problem,
+            } => {
+                write!(f, "tool `{tool}`, parameter `{parameter}`: ")?;
+                match problem {
+                    ParameterProblem::Type { spec, accepted } => write!(
+                        f,
+                        "the spec allows {}; the implementation accepts only {}",
+                        spec.brief(),
+                        accepted.brief()
+                    ),
+                    ParameterProblem::Unaccepted => {
+                        f.write_str("the spec allows it; the implementation doesn't accept it")
+                    }
+                    ParameterProblem::Required { declared: true } => {
+                        f.write_str("the implementation requires it; the spec makes it optional")
+                    }
+                    ParameterProblem::Required { declared: false } => {
+                        f.write_str("the implementation requires it; the spec doesn't declare it")
+                    }
+                }
+            }
+            Mismatch::Parameters {
+                tool,
+                spec,
+                accepted,
+            } => write!(
+                f,
+                "tool `{tool}`: the spec allows {}; the implementation accepts only {}",
+                spec.brief(),
+                accepted.brief()
+            ),
+        }
+    }
+}
+
+/// Checks that `provided` implements every tool in `spec`, each accepting
+/// every argument its spec allows. Returns every mismatch found.
+pub fn satisfies(spec: &[&ToolSpec], provided: &[Provided]) -> Result<(), Vec<Mismatch>> {
+    let mut mismatches = Vec::new();
+    for tool in spec {
+        match provided
+            .iter()
+            .find(|candidate| candidate.name == tool.name)
+        {
+            None => mismatches.push(Mismatch::Missing {
+                tool: tool.name.clone(),
+            }),
+            Some(candidate) => mismatches.extend(diagnose(
+                &tool.name,
+                &tool.parameters,
+                &candidate.parameters,
+            )),
+        }
+    }
+    if mismatches.is_empty() {
+        Ok(())
+    } else {
+        Err(mismatches)
+    }
+}
+
+/// Explains why `accepted` doesn't accept `spec`, parameter by parameter
+/// where it can.
+fn diagnose(tool: &str, spec: &Schema, accepted: &Schema) -> Vec<Mismatch> {
+    if accepted.accepts(spec) {
+        return Vec::new();
+    }
+    let mut mismatches = Vec::new();
+    if let (Kind::Object(ours), Kind::Object(theirs)) = (&spec.kind, &accepted.kind) {
+        let parameter = |parameter: &str, problem| Mismatch::Parameter {
+            tool: tool.to_owned(),
+            parameter: parameter.to_owned(),
+            problem,
+        };
+        for (key, schema) in &ours.properties {
+            match theirs.properties.get(key) {
+                Some(theirs) if !theirs.accepts(schema) => mismatches.push(parameter(
+                    key,
+                    ParameterProblem::Type {
+                        spec: schema.clone(),
+                        accepted: theirs.clone(),
+                    },
+                )),
+                None if theirs.closed => {
+                    mismatches.push(parameter(key, ParameterProblem::Unaccepted));
+                }
+                _ => {}
+            }
+        }
+        for key in theirs
+            .required
+            .iter()
+            .filter(|key| !ours.required.contains(*key))
+        {
+            let declared = ours.properties.contains_key(key);
+            mismatches.push(parameter(key, ParameterProblem::Required { declared }));
+        }
+    }
+    if mismatches.is_empty() {
+        mismatches.push(Mismatch::Parameters {
+            tool: tool.to_owned(),
+            spec: spec.clone(),
+            accepted: accepted.clone(),
+        });
+    }
+    mismatches
+}
+
+// MARK: Linked profiles
+
+/// A profile whose factory's tools satisfy its interface, ready to be given
+/// to agents.
+#[derive(Clone)]
+pub struct Linked {
+    profile: ProfileSpec,
+    /// One per selected tool, in the interface's order.
+    implementations: Vec<Arc<dyn ToolImpl>>,
+}
+
+impl fmt::Debug for Linked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Linked")
+            .field("profile", &self.profile.name)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Linked {
+    /// Returns the tool profile an agent sees, with its tools renamed by
+    /// `rename` and the interface's text rendered for those names.
+    pub fn instantiate(&self, rename: Option<&Rename>) -> Result<ToolProfile, ProfileError> {
+        let selected = self.profile.check()?;
+        let text = Text::render(&self.profile, &selected, rename)?;
+        let tools = selected
+            .iter()
+            .zip(text.descriptions)
+            .zip(&self.implementations)
+            .map(|((spec, description), implementation)| Tool {
+                definition: ToolDefinition {
+                    name: rename
+                        .map_or_else(|| spec.name.clone(), |rename| rename.apply(&spec.name)),
+                    description,
+                    parameters: spec.parameters.clone(),
+                },
+                implementation: implementation.clone(),
+            })
+            .collect();
+        Ok(ToolProfile {
+            name: self.profile.name.clone(),
+            instructions: text.instructions,
+            tools,
+        })
+    }
+}
+
+/// A profile's model-facing text, rendered.
+struct Text {
+    instructions: Option<String>,
+    /// One per selected tool.
+    descriptions: Vec<String>,
+}
+
+impl Text {
+    fn render(
+        profile: &ProfileSpec,
+        selected: &[&ToolSpec],
+        rename: Option<&Rename>,
+    ) -> Result<Self, ProfileError> {
+        let names: serde_json::Map<String, Value> = selected
+            .iter()
+            .map(|tool| {
+                let name =
+                    rename.map_or_else(|| tool.name.clone(), |rename| rename.apply(&tool.name));
+                (tool.name.clone(), Value::String(name))
+            })
+            .collect();
+        let input = json!({"tool": names, "config": profile.config});
+        let render = |template: &Template, what: String| {
+            template
+                .render(&input)
+                .map_err(|source| ProfileError::Text {
+                    profile: profile.name.clone(),
+                    what,
+                    source,
+                })
+        };
+        // Tool instructions continue the interface's, as one paragraph.
+        let mut sections = Vec::new();
+        if let Some(instructions) = &profile.interface.instructions {
+            sections.push(render(instructions, "instructions".to_owned())?);
+        }
+        for tool in selected {
+            if let Some(instructions) = &tool.instructions {
+                sections.push(render(
+                    instructions,
+                    format!("tool `{}` instructions", tool.name),
+                )?);
+            }
+        }
+        let descriptions = selected
+            .iter()
+            .map(|tool| {
+                render(
+                    &tool.description,
+                    format!("tool `{}` description", tool.name),
+                )
+            })
+            .collect::<Result<_, _>>()?;
+        let instructions = sections
+            .iter()
+            .map(|section| section.trim())
+            .filter(|section| !section.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        Ok(Self {
+            instructions: (!instructions.is_empty()).then_some(instructions),
+            descriptions,
+        })
+    }
+}
+
+// MARK: Errors
+
+#[derive(Debug, thiserror::Error)]
+pub enum ProfileError {
+    #[error("profile `{profile}` selects `{tool}`, which interface `{interface}` doesn't define")]
+    UnknownTool {
+        profile: String,
+        interface: String,
+        tool: String,
+    },
+    #[error("profile `{profile}` has invalid config for interface `{interface}` {source}")]
+    Config {
+        profile: String,
+        interface: String,
+        source: SchemaError,
+    },
+    #[error("profile `{profile}`: {what}: {source}")]
+    Text {
+        profile: String,
+        what: String,
+        source: TemplateError,
+    },
+    #[error("profile `{profile}`: no implementation of interface `{interface}` is registered")]
+    NoFactory { profile: String, interface: String },
+    #[error("profile `{profile}` (interface `{interface}`): {source:#}")]
+    Factory {
+        profile: String,
+        interface: String,
+        source: anyhow::Error,
+    },
+    #[error(
+        "profile `{profile}` doesn't satisfy interface `{interface}` ({} {}):{}",
+        mismatches.len(),
+        if mismatches.len() == 1 { "problem" } else { "problems" },
+        mismatches.iter().map(|mismatch| format!("\n  {mismatch}")).collect::<String>()
+    )]
+    Unsatisfied {
+        profile: String,
+        interface: String,
+        mismatches: Vec<Mismatch>,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    // MARK: Renaming
+
+    #[test]
+    fn test_rename_substitutes_the_original_name() {
+        let rename: Rename = "deps_*".parse().unwrap();
+        assert_eq!(rename.apply("read_file"), "deps_read_file");
+        let rename: Rename = "*_v2".parse().unwrap();
+        assert_eq!(rename.apply("search"), "search_v2");
+    }
+
+    #[test]
+    fn test_rename_requires_exactly_one_star() {
+        assert!("deps_".parse::<Rename>().is_err());
+        assert!("*_*".parse::<Rename>().is_err());
+    }
+
+    // MARK: Satisfaction
+
+    #[test]
+    fn test_satisfies_names_each_mismatched_parameter() {
+        let spec = ToolSpec {
+            name: "get_issue".to_owned(),
+            description: Template::default(),
+            instructions: None,
+            parameters: Schema::try_from(json!({
+                "type": "object",
+                "properties": {
+                    "number": {"type": "integer"},
+                    "verbose": {"type": "boolean"},
+                },
+                "required": ["number"],
+                "additionalProperties": false,
+            }))
+            .unwrap(),
+        };
+        let provided = Provided {
+            name: "get_issue".to_owned(),
+            parameters: Schema::object([("number", Schema::string()), ("repo", Schema::string())]),
+            implementation: Arc::new(Noop),
+        };
+        let mismatches = satisfies(&[&spec], &[provided]).unwrap_err();
+        let shown: Vec<String> = mismatches.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            shown,
+            [
+                "tool `get_issue`, parameter `number`: the spec allows integer; the \
+                 implementation accepts only string",
+                "tool `get_issue`, parameter `verbose`: the spec allows it; the implementation \
+                 doesn't accept it",
+                "tool `get_issue`, parameter `repo`: the implementation requires it; the spec \
+                 doesn't declare it",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_satisfies_reports_missing_tools() {
+        let spec = ToolSpec {
+            name: "now".to_owned(),
+            description: Template::default(),
+            instructions: None,
+            parameters: Schema::object([]),
+        };
+        assert_eq!(
+            satisfies(&[&spec], &[]),
+            Err(vec![Mismatch::Missing {
+                tool: "now".to_owned()
+            }])
+        );
+    }
+
+    struct Noop;
+
+    #[async_trait::async_trait]
+    impl ToolImpl for Noop {
+        async fn invoke(
+            &self,
+            _ctx: &ivcore::ActionContext,
+            _arguments: Value,
+        ) -> anyhow::Result<Value> {
+            Ok(Value::Null)
+        }
+    }
+}
