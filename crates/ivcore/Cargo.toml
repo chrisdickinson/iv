@@ -14,11 +14,14 @@ futures.workspace = true
 indexmap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sqlx.workspace = true
+sqlx = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+
+[features]
+sqlx = ["dep:sqlx"]
 
 [lints]
 workspace = true

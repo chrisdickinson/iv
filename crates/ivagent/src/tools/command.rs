@@ -80,10 +80,10 @@ impl ToolImpl for Run {
                 .map(|prefix| format!("`{}`", prefix.join(" ")))
                 .collect::<Vec<_>>()
                 .join(", ");
+            let instead = instead(program, rest);
             anyhow::bail!(
                 "refused, nothing ran: `{program}` with these arguments is not an allowed \
-                 command. Commands must start with one of: {allowed}. Edit files with the file \
-                 tools instead."
+                 command. Commands must start with one of: {allowed}. {instead}"
             );
         }
         let child = tokio::process::Command::new(program)
@@ -106,6 +106,30 @@ impl ToolImpl for Run {
     }
 }
 
+/// Names the tool that does what a refused shell `program` was likely for:
+/// models reach for shell tools out of habit, and naming the replacement
+/// saves a turn of guessing.
+fn instead(program: &str, args: &[String]) -> &'static str {
+    match program {
+        "grep" | "rg" | "ag" | "ack" => "To search files, use `search`.",
+        "cat" | "head" | "tail" | "less" | "wc" => {
+            "To read files, use `read_file` (with `offset` and `limit` for part of one)."
+        }
+        "sed" | "awk" | "perl" | "python" | "python3" if !args.iter().any(|arg| arg == "-i") => {
+            "To read part of a file, use `read_file` with `offset` and `limit`; to change \
+             one, use `edit_file`."
+        }
+        "sed" | "awk" | "perl" | "python" | "python3" | "tee" => {
+            "To change files, use `edit_file` or `write_file`."
+        }
+        "ls" | "find" | "tree" | "fd" => "To list files, use `list_dir` or `search`.",
+        "rm" | "mv" | "cp" | "mkdir" | "touch" => {
+            "Use `write_file` and `delete_file` to create and remove files."
+        }
+        _ => "Use the file tools for anything involving files.",
+    }
+}
+
 /// Returns `bytes` as text, eliding its middle if it exceeds `OUTPUT_LIMIT`.
 fn clip(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
@@ -121,4 +145,18 @@ fn clip(bytes: &[u8]) -> String {
         tail - head,
         &text[tail..]
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_instead_names_the_file_tool() {
+        let args = |args: &[&str]| args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+        assert!(instead("grep", &args(&["-n", "x"])).contains("`search`"));
+        assert!(instead("sed", &args(&["-n", "1,5p", "f"])).contains("`read_file`"));
+        assert!(instead("sed", &args(&["-i", "", "s/a/b/", "f"])).contains("`edit_file`"));
+        assert!(instead("make", &args(&[])).contains("file tools"));
+    }
 }

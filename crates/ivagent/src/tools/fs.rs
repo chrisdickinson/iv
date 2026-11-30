@@ -206,9 +206,17 @@ impl Substrate {
     /// escape it.
     async fn resolve(&self, path: &str) -> anyhow::Result<PathBuf> {
         let root = self.root().await?;
-        let candidate = tokio::fs::canonicalize(root.join(path.trim_start_matches('/')))
-            .await
-            .with_context(|| format!("no such path `{path}`"))?;
+        let Ok(candidate) = tokio::fs::canonicalize(root.join(path.trim_start_matches('/'))).await
+        else {
+            let (root, missing) = (root.clone(), path.to_owned());
+            let similar = tokio::task::spawn_blocking(move || similar(&root, &missing))
+                .await
+                .unwrap_or_default();
+            if similar.is_empty() {
+                anyhow::bail!("no such path `{path}`");
+            }
+            anyhow::bail!("no such path `{path}`; similar: `{}`", similar.join("`, `"));
+        };
         anyhow::ensure!(
             candidate.starts_with(&root),
             "`{path}` is outside the workspace"
@@ -441,4 +449,90 @@ fn display(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default()
+}
+
+/// The most suggestions a missing path's error lists.
+const SIMILAR_LIMIT: usize = 5;
+
+/// Returns existing paths like `path`, which doesn't exist: models misremember
+/// a path's version suffix or skip a directory (e.g. `kdl-4.0.0/src` for
+/// `index.crates.io-…/kdl-6.7.1/src`). Candidates share the first missing
+/// component's name up to its first digit and sit in the deepest existing
+/// directory or one level below it; each keeps the rest of `path` if that
+/// exists under it.
+fn similar(root: &Path, path: &str) -> Vec<String> {
+    let components: Vec<_> = Path::new(path.trim_start_matches('/'))
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(name) => name.to_str(),
+            _ => None,
+        })
+        .collect();
+    let Some(found) = (0..components.len()).find(|&depth| {
+        !root
+            .join(components[..=depth].iter().collect::<PathBuf>())
+            .exists()
+    }) else {
+        return Vec::new();
+    };
+    let dir: PathBuf = root.join(components[..found].iter().collect::<PathBuf>());
+    let stem = components[found]
+        .split(|c: char| c.is_ascii_digit())
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(['-', '_', '.'])
+        .to_lowercase();
+    if stem.len() < 2 {
+        return Vec::new();
+    }
+    let rest: PathBuf = components[found + 1..].iter().collect();
+    let entries = |dir: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+            .unwrap_or_default()
+    };
+    let mut candidates = entries(&dir);
+    let below: Vec<_> = candidates
+        .iter()
+        .filter(|candidate| candidate.is_dir())
+        .flat_map(|candidate| entries(candidate))
+        .collect();
+    candidates.extend(below);
+    let mut similar: Vec<String> = candidates
+        .into_iter()
+        .filter(|candidate| {
+            candidate
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.to_lowercase().starts_with(&stem))
+        })
+        .map(|candidate| {
+            let full = candidate.join(&rest);
+            let shown = if full.exists() { full } else { candidate };
+            shown
+                .strip_prefix(root)
+                .unwrap_or(&shown)
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    similar.sort();
+    similar.truncate(SIMILAR_LIMIT);
+    similar
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_similar_finds_other_versions_one_level_down() {
+        let root = std::env::temp_dir().join(format!("iv-fs-similar-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("index/kdl-6.7.1/src")).unwrap();
+        std::fs::create_dir_all(root.join("index/serde-1.0.0")).unwrap();
+        assert_eq!(similar(&root, "kdl-4.0.0/src"), ["index/kdl-6.7.1/src"]);
+        assert_eq!(similar(&root, "index/kdl-4.0.0"), ["index/kdl-6.7.1"]);
+        assert!(similar(&root, "index/zstd-1.0.0").is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }

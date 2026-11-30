@@ -624,3 +624,65 @@ async fn test_agent_asks_for_text_when_reply_is_only_reasoning() {
         .collect();
     assert_eq!(roles, ["user", "assistant", "user"]);
 }
+
+#[tokio::test]
+async fn test_repeated_call_with_same_result_is_flagged() {
+    let read = |id: &str| Message::Assistant {
+        content: String::new(),
+        reasoning: None,
+        tool_calls: vec![ToolCall {
+            id: id.to_owned(),
+            name: "read_file".to_owned(),
+            arguments: json!({"path": "Cargo.toml"}),
+        }],
+    };
+    let provider = Arc::new(ScriptedProvider::new([
+        read("call-1"),
+        read("call-2"),
+        Message::assistant("done"),
+    ]));
+    let services = Services {
+        store: Arc::new(MemoryStore::default()),
+        events: broadcast::channel(16).0,
+        proxy: Arc::new(AllowAll),
+    };
+    let fs = tools::fs::FsConfig {
+        root: env!("CARGO_MANIFEST_DIR").into(),
+        write: false,
+        prefix: String::new(),
+    };
+    let patch = Agent {
+        name: "reader".to_owned(),
+        provider: provider.clone(),
+        system: "Be brief.".to_owned(),
+        prompt: "{{message}}".parse().unwrap(),
+        world: World {
+            profiles: vec![tools::fs::profile("files", fs)],
+        },
+        exits: Vec::new(),
+        max_turns: 4,
+    }
+    .build(services)
+    .unwrap();
+    let harness = ivcore::spawn(None);
+    harness
+        .call(
+            &patch,
+            START,
+            json!({"message": "read it twice"}),
+            CallOptions::default(),
+        )
+        .unwrap()
+        .outcome()
+        .await;
+    let results: Vec<_> = provider.seen()[2]
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::Tool { content, .. } => Some(content.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(results[0].contains("[package]"), "{}", results[0]);
+    assert!(results[1].starts_with("Same result"), "{}", results[1]);
+}

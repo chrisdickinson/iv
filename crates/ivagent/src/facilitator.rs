@@ -1,13 +1,15 @@
 //! The Facilitator: drives a conversation with a provider, handling tool use.
 
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::Context;
 use async_trait::async_trait;
 use ivcore::{ActionContext, Behavior, Emission, Intrinsic, Schema, SessionId, Signature};
 use ivllm::{
-    ConversationId, ConversationStatus, FinishReason, Message, Provider, Request, ToolCall,
-    ToolChoice, ToolDefinition,
+    ConversationId, ConversationStatus, FinishReason, Message, Provider, Request, Response,
+    ToolCall, ToolChoice, ToolDefinition,
 };
 use serde_json::{Value, json};
 
@@ -174,12 +176,7 @@ impl Facilitator {
     ) -> anyhow::Result<()> {
         for _ in 0..self.max_turns {
             let response = self
-                .provider
-                .complete(Request {
-                    messages: &transcript.messages,
-                    tools: &self.spec.tools,
-                    tool_choice: ToolChoice::Auto,
-                })
+                .complete(&transcript.messages, &self.spec.tools, ToolChoice::Auto)
                 .await?;
             let calls = response.message.tool_calls().to_vec();
             let silent = matches!(
@@ -208,7 +205,18 @@ impl Facilitator {
             }
             let results =
                 futures::future::join_all(calls.iter().map(|call| self.invoke(ctx, call))).await;
-            for (call, result) in calls.into_iter().zip(results) {
+            for (call, mut result) in calls.into_iter().zip(results) {
+                // Small models fall into repeating a call (e.g. a formatter)
+                // while saying they'll do something else, and an identical
+                // result reads as "carry on".
+                if repeats(&transcript.messages, &call, &result.content) {
+                    tracing::warn!(agent = %self.agent, tool = %call.name, "repeated call");
+                    result.content = format!(
+                        "Same result as your earlier identical `{}` call (see that result). If \
+                         you meant to take a different step, take it now.",
+                        call.name
+                    );
+                }
                 transcript.push(result.into_message(call)).await?;
             }
         }
@@ -226,12 +234,7 @@ impl Facilitator {
             )))
             .await?;
         let response = self
-            .provider
-            .complete(Request {
-                messages: &transcript.messages,
-                tools: &self.spec.tools,
-                tool_choice: ToolChoice::None,
-            })
+            .complete(&transcript.messages, &self.spec.tools, ToolChoice::None)
             .await?;
         let calls = response.message.tool_calls().to_vec();
         transcript.push(response.message).await?;
@@ -240,6 +243,33 @@ impl Facilitator {
             transcript.push(result.into_message(call)).await?;
         }
         Ok(())
+    }
+
+    /// Asks the provider for the next message, logging what it cost.
+    async fn complete(
+        &self,
+        messages: &[Message],
+        tools: &[ToolDefinition],
+        tool_choice: ToolChoice,
+    ) -> anyhow::Result<Response> {
+        let started = Instant::now();
+        let response = self
+            .provider
+            .complete(Request {
+                messages,
+                tools,
+                tool_choice,
+            })
+            .await?;
+        tracing::info!(
+            agent = %self.agent,
+            input_tokens = response.usage.input_tokens,
+            output_tokens = response.usage.output_tokens,
+            finish = ?response.finish,
+            elapsed = ?started.elapsed(),
+            "completion"
+        );
+        Ok(response)
     }
 
     async fn invoke(&self, ctx: &ActionContext, call: &ToolCall) -> ToolResult {
@@ -284,12 +314,7 @@ impl Facilitator {
             .await?;
         for _ in 0..EXIT_ATTEMPTS {
             let response = self
-                .provider
-                .complete(Request {
-                    messages: &transcript.messages,
-                    tools: &self.exits,
-                    tool_choice: ToolChoice::Required,
-                })
+                .complete(&transcript.messages, &self.exits, ToolChoice::Required)
                 .await?;
             let calls = response.message.tool_calls().to_vec();
             transcript.push(response.message).await?;
@@ -335,6 +360,31 @@ fn clip(text: &str) -> String {
         Some((end, _)) => format!("{}…", &text[..end]),
         None => text.to_owned(),
     }
+}
+
+/// Returns whether an earlier call in `messages` with `call`'s name and
+/// arguments got back `content`.
+fn repeats(messages: &[Message], call: &ToolCall, content: &str) -> bool {
+    let mut calls = HashMap::new();
+    messages.iter().any(|message| match message {
+        Message::Assistant { tool_calls, .. } => {
+            calls.extend(tool_calls.iter().map(|call| (call.id.as_str(), call)));
+            false
+        }
+        Message::Tool {
+            call_id,
+            content: earlier,
+            ..
+        } => {
+            earlier == content
+                && calls
+                    .get(call_id.as_str())
+                    .is_some_and(|earlier: &&ToolCall| {
+                        earlier.name == call.name && earlier.arguments == call.arguments
+                    })
+        }
+        _ => false,
+    })
 }
 
 /// Returns the tool calls in `messages` that have no result.

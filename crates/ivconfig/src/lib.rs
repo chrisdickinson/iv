@@ -10,8 +10,9 @@ use ivagent::tools;
 use ivagent::tools::command::CommandConfig;
 use ivagent::tools::fs::FsConfig;
 use ivagent::{Agent, AgentError, START, Services, Template, TemplateError, ToolProfile, World};
+use ivcore::schema::{Kind, Object};
 use ivcore::{Patch, Schema};
-use ivllm::{OpenAiCompatible, OpenAiConfig, Provider, ToolDefinition};
+use ivllm::{OpenAiCompatible, OpenAiConfig, Provider, SendReasoning, ToolDefinition};
 use kdl::KdlNode;
 
 #[derive(Clone, Debug)]
@@ -38,9 +39,8 @@ pub enum ProviderConfig {
         max_tokens: Option<u32>,
         temperature: Option<f32>,
         reasoning_effort: Option<String>,
-        /// Sends the model's reasoning back for the rest of its turn; see
-        /// `OpenAiConfig::send_reasoning`.
-        send_reasoning: bool,
+        /// `never`, `turn` or `always`; see `SendReasoning`.
+        send_reasoning: SendReasoning,
     },
 }
 
@@ -159,7 +159,7 @@ impl Config {
 fn format_kdl_error(input: &str, error: &kdl::KdlError) -> String {
     let mut lines = Vec::new();
     for diagnostic in error.diagnostics.iter().take(5) {
-        let offset = diagnostic.span.offset() as usize;
+        let offset = diagnostic.span.offset();
         let line = input[..offset.min(input.len())].matches('\n').count() + 1;
         let mut message = format!(
             "line {line}: {}",
@@ -178,7 +178,10 @@ fn format_kdl_error(input: &str, error: &kdl::KdlError) -> String {
     } else {
         let mut message = lines.join("; ");
         if error.diagnostics.len() > 5 {
-            message.push_str(&format!(" (and {} more diagnostics)", error.diagnostics.len() - 5));
+            message.push_str(&format!(
+                " (and {} more diagnostics)",
+                error.diagnostics.len() - 5
+            ));
         }
         message
     }
@@ -280,11 +283,16 @@ fn prop<'a>(
 }
 
 fn prop_string(node: &KdlNode, key: &str, path: &Path) -> Result<Option<String>, ConfigError> {
-    let Some(value) = prop(node, key, path)? else { return Ok(None) };
-    value.as_string().map(|text| Some(text.to_owned())).ok_or_else(|| ConfigError::Parse {
-        path: path.to_owned(),
-        message: format!("node `{key}` must be a string argument"),
-    })
+    let Some(value) = prop(node, key, path)? else {
+        return Ok(None);
+    };
+    value
+        .as_string()
+        .map(|text| Some(text.to_owned()))
+        .ok_or_else(|| ConfigError::Parse {
+            path: path.to_owned(),
+            message: format!("node `{key}` must be a string argument"),
+        })
 }
 
 fn required_string(node: &KdlNode, key: &str, path: &Path) -> Result<String, ConfigError> {
@@ -295,59 +303,67 @@ fn required_string(node: &KdlNode, key: &str, path: &Path) -> Result<String, Con
 }
 
 fn prop_bool(node: &KdlNode, key: &str, path: &Path) -> Result<Option<bool>, ConfigError> {
-    let Some(value) = prop(node, key, path)? else { return Ok(None) };
+    let Some(value) = prop(node, key, path)? else {
+        return Ok(None);
+    };
     value.as_bool().map(Some).ok_or_else(|| ConfigError::Parse {
         path: path.to_owned(),
         message: format!("node `{key}` must be a boolean argument"),
     })
 }
 
-fn prop_u32(node: &KdlNode, key: &str, path: &Path) -> Result<Option<u32>, ConfigError> {
-    let Some(value) = prop(node, key, path)? else { return Ok(None) };
-    value.as_integer().and_then(|i| u32::try_from(i).ok()).map(Some).ok_or_else(|| ConfigError::Parse {
-        path: path.to_owned(),
-        message: format!("node `{key}` must be a non-negative integer argument"),
-    })
-}
-
-fn prop_u64(node: &KdlNode, key: &str, path: &Path) -> Result<Option<u64>, ConfigError> {
-    let Some(value) = prop(node, key, path)? else { return Ok(None) };
-    value.as_integer().and_then(|i| u64::try_from(i).ok()).map(Some).ok_or_else(|| ConfigError::Parse {
-        path: path.to_owned(),
-        message: format!("node `{key}` must be a non-negative integer argument"),
-    })
-}
-
-fn prop_usize(node: &KdlNode, key: &str, path: &Path) -> Result<Option<usize>, ConfigError> {
-    let Some(value) = prop(node, key, path)? else { return Ok(None) };
-    value.as_integer().and_then(|i| usize::try_from(i).ok()).map(Some).ok_or_else(|| ConfigError::Parse {
-        path: path.to_owned(),
-        message: format!("node `{key}` must be a non-negative integer argument"),
-    })
+fn prop_int<T>(node: &KdlNode, key: &str, path: &Path) -> Result<Option<T>, ConfigError>
+where
+    T: TryFrom<i128>,
+{
+    let Some(value) = prop(node, key, path)? else {
+        return Ok(None);
+    };
+    value
+        .as_integer()
+        .and_then(|i| T::try_from(i).ok())
+        .map(Some)
+        .ok_or_else(|| ConfigError::Parse {
+            path: path.to_owned(),
+            message: format!("node `{key}` must be a non-negative integer argument"),
+        })
 }
 
 fn prop_f32(node: &KdlNode, key: &str, path: &Path) -> Result<Option<f32>, ConfigError> {
-    let Some(value) = prop(node, key, path)? else { return Ok(None) };
-    value.as_float().map(|f| Some(f as f32)).ok_or_else(|| ConfigError::Parse {
-        path: path.to_owned(),
-        message: format!("node `{key}` must be a number argument"),
-    })
+    let Some(value) = prop(node, key, path)? else {
+        return Ok(None);
+    };
+    value
+        .as_float()
+        .map(|f| Some(f as f32))
+        .ok_or_else(|| ConfigError::Parse {
+            path: path.to_owned(),
+            message: format!("node `{key}` must be a number argument"),
+        })
 }
 
 fn prop_strings(node: &KdlNode, key: &str, path: &Path) -> Result<Vec<String>, ConfigError> {
     children_named(node, key)
         .iter()
-        .map(|candidate| child_arg0(candidate, path, key).and_then(|value| value.as_string().map(str::to_owned).ok_or_else(|| ConfigError::Parse {
-            path: path.to_owned(),
-            message: format!("node `{key}` must be a string argument"),
-        })))
+        .map(|candidate| {
+            child_arg0(candidate, path, key).and_then(|value| {
+                value
+                    .as_string()
+                    .map(str::to_owned)
+                    .ok_or_else(|| ConfigError::Parse {
+                        path: path.to_owned(),
+                        message: format!("node `{key}` must be a string argument"),
+                    })
+            })
+        })
         .collect()
 }
 
 fn parse_provider(node: &KdlNode, name: &str, path: &Path) -> Result<ProviderConfig, ConfigError> {
     for child in node.iter_children() {
         match child.name().value() {
-            "kind" | "base_url" | "model" | "api_key_env" | "max_tokens" | "temperature" | "reasoning_effort" | "send_reasoning" => {}
+            "kind" | "base_url" | "model" | "api_key_env" | "max_tokens" | "temperature"
+            | "reasoning_effort" | "send_reasoning" => {}
             other => {
                 return Err(ConfigError::Parse {
                     path: path.to_owned(),
@@ -362,10 +378,23 @@ fn parse_provider(node: &KdlNode, name: &str, path: &Path) -> Result<ProviderCon
             base_url: required_string(node, "base_url", path)?,
             model: required_string(node, "model", path)?,
             api_key_env: prop_string(node, "api_key_env", path)?,
-            max_tokens: prop_u32(node, "max_tokens", path)?,
+            max_tokens: prop_int::<u32>(node, "max_tokens", path)?,
             temperature: prop_f32(node, "temperature", path)?,
             reasoning_effort: prop_string(node, "reasoning_effort", path)?,
-            send_reasoning: prop_bool(node, "send_reasoning", path)?.unwrap_or(false),
+            send_reasoning: match prop_string(node, "send_reasoning", path)?.as_deref() {
+                None | Some("never") => SendReasoning::Never,
+                Some("turn") => SendReasoning::Turn,
+                Some("always") => SendReasoning::Always,
+                Some(other) => {
+                    return Err(ConfigError::Parse {
+                        path: path.to_owned(),
+                        message: format!(
+                            "provider `{name}`: `send_reasoning` must be \"never\", \"turn\" or \
+                             \"always\", not `{other}`"
+                        ),
+                    });
+                }
+            },
         }),
         other => Err(ConfigError::Parse {
             path: path.to_owned(),
@@ -377,7 +406,8 @@ fn parse_provider(node: &KdlNode, name: &str, path: &Path) -> Result<ProviderCon
 fn parse_profile(node: &KdlNode, name: &str, path: &Path) -> Result<ProfileConfig, ConfigError> {
     for child in node.iter_children() {
         match child.name().value() {
-            "kind" | "root" | "write" | "prefix" | "allow" | "timeout_secs" | "agent" | "description" => {}
+            "kind" | "root" | "write" | "prefix" | "allow" | "timeout_secs" | "agent"
+            | "description" => {}
             other => {
                 return Err(ConfigError::Parse {
                     path: path.to_owned(),
@@ -399,7 +429,7 @@ fn parse_profile(node: &KdlNode, name: &str, path: &Path) -> Result<ProfileConfi
             Ok(ProfileConfig::Command {
                 root: PathBuf::from(required_string(node, "root", path)?),
                 allow,
-                timeout_secs: prop_u64(node, "timeout_secs", path)?
+                timeout_secs: prop_int::<u64>(node, "timeout_secs", path)?
                     .unwrap_or_else(default_timeout_secs),
             })
         }
@@ -435,7 +465,7 @@ fn parse_agent(node: &KdlNode, name: &str, path: &Path) -> Result<AgentConfig, C
         prompt: prop_string(node, "prompt", path)?.unwrap_or_else(default_prompt),
         world,
         exits,
-        max_turns: prop_usize(node, "max_turns", path)?.unwrap_or_else(default_max_turns),
+        max_turns: prop_int::<usize>(node, "max_turns", path)?.unwrap_or_else(default_max_turns),
         description: prop_string(node, "description", path)?,
     })
 }
@@ -444,33 +474,186 @@ fn parse_exit(node: &KdlNode, agent: &str, path: &Path) -> Result<ExitConfig, Co
     let name = arg_string(node, 0, path)?;
     for child in node.iter_children() {
         match child.name().value() {
-            "description" | "parameters" => {}
+            "description" | "param" => {}
             other => {
                 return Err(ConfigError::Parse {
                     path: path.to_owned(),
-                    message: format!("agent `{agent}` exit `{name}` has unknown child node `{other}`"),
+                    message: format!(
+                        "agent `{agent}` exit `{name}` has unknown child node `{other}`"
+                    ),
                 });
             }
         }
     }
     let description = prop_string(node, "description", path)?.unwrap_or_default();
-    let parameters_text = required_string(node, "parameters", path)?;
-    let value: serde_json::Value =
-        serde_json::from_str(&parameters_text).map_err(|error| ConfigError::Parse {
-            path: path.to_owned(),
-            message: format!(
-                "agent `{agent}` exit `{name}`: parameters is not valid JSON Schema: {error}"
-            ),
-        })?;
-    let parameters = Schema::try_from(value).map_err(|error| ConfigError::Parse {
-        path: path.to_owned(),
-        message: format!("agent `{agent}` exit `{name}`: invalid JSON Schema: {error}"),
-    })?;
+    let params = parse_param_children(node, agent, &name, path)?;
+    let parameters = object_schema(params);
     Ok(ExitConfig {
         name,
         description,
         parameters,
     })
+}
+
+struct Param {
+    name: String,
+    schema: Schema,
+    optional: bool,
+}
+
+fn parse_param_children(
+    node: &KdlNode,
+    agent: &str,
+    exit: &str,
+    path: &Path,
+) -> Result<Vec<Param>, ConfigError> {
+    let mut params = Vec::new();
+    for child in node.iter_children() {
+        if child.name().value() != "param" {
+            continue;
+        }
+        params.push(parse_param(child, agent, exit, path)?);
+    }
+    Ok(params)
+}
+
+fn parse_param(node: &KdlNode, agent: &str, exit: &str, path: &Path) -> Result<Param, ConfigError> {
+    let mut args = Vec::new();
+    let mut description = None;
+    let mut optional = false;
+    let mut items: Option<String> = None;
+    for entry in node.entries() {
+        match entry.name() {
+            Some(key) => {
+                match key.value() {
+                    "description" => {
+                        description = Some(entry.value().as_string().ok_or_else(|| ConfigError::Parse {
+                        path: path.to_owned(),
+                        message: format!("agent `{agent}` exit `{exit}` param: `description=` must be a string"),
+                    })?.to_owned());
+                    }
+                    "optional" => {
+                        optional = entry.value().as_bool().ok_or_else(|| ConfigError::Parse {
+                            path: path.to_owned(),
+                            message: format!(
+                                "agent `{agent}` exit `{exit}` param: `optional=` must be a boolean"
+                            ),
+                        })?;
+                    }
+                    "items" => {
+                        items = Some(entry.value().as_string().ok_or_else(|| ConfigError::Parse {
+                        path: path.to_owned(),
+                        message: format!("agent `{agent}` exit `{exit}` param: `items=` must be a string"),
+                    })?.to_owned());
+                    }
+                    other => {
+                        return Err(ConfigError::Parse {
+                            path: path.to_owned(),
+                            message: format!(
+                                "agent `{agent}` exit `{exit}` param has unknown property `{other}`"
+                            ),
+                        });
+                    }
+                }
+            }
+            None => args.push(entry.value().clone()),
+        }
+    }
+    if args.len() != 2 {
+        return Err(ConfigError::Parse {
+            path: path.to_owned(),
+            message: format!("agent `{agent}` exit `{exit}` param must have a name and a type"),
+        });
+    }
+    let name = args[0].as_string().ok_or_else(|| ConfigError::Parse {
+        path: path.to_owned(),
+        message: format!("agent `{agent}` exit `{exit}` param must have a string name"),
+    })?;
+    let type_name = args[1].as_string().ok_or_else(|| ConfigError::Parse {
+        path: path.to_owned(),
+        message: format!("agent `{agent}` exit `{exit}` param `{name}` must have a string type"),
+    })?;
+    for child in node.iter_children() {
+        if child.name().value() != "param" {
+            return Err(ConfigError::Parse {
+                path: path.to_owned(),
+                message: format!(
+                    "agent `{agent}` exit `{exit}` param `{name}` has unknown child node `{}`",
+                    child.name().value()
+                ),
+            });
+        }
+    }
+    let mut schema = build_type(type_name, items.as_deref(), node, agent, exit, path)?;
+    if let Some(description) = description {
+        schema = schema.describe(description);
+    }
+    Ok(Param {
+        name: name.to_owned(),
+        schema,
+        optional,
+    })
+}
+
+fn build_type(
+    type_name: &str,
+    items: Option<&str>,
+    node: &KdlNode,
+    agent: &str,
+    exit: &str,
+    path: &Path,
+) -> Result<Schema, ConfigError> {
+    let error = |message: String| ConfigError::Parse {
+        path: path.to_owned(),
+        message: format!("agent `{agent}` exit `{exit}` param: {message}"),
+    };
+    match type_name {
+        "string" => Ok(Schema::string()),
+        "integer" => Ok(Schema::integer()),
+        "number" => Ok(Schema::number()),
+        "boolean" => Ok(Schema::boolean()),
+        "array" => {
+            let items = items.ok_or_else(|| error("array param is missing `items=`".to_owned()))?;
+            let element = match items {
+                "string" => Schema::string(),
+                "integer" => Schema::integer(),
+                "number" => Schema::number(),
+                "boolean" => Schema::boolean(),
+                "object" => object_schema(parse_param_children(node, agent, exit, path)?),
+                other => {
+                    return Err(error(format!(
+                        "array param `items=` must be a scalar type or \"object\", found `{other}`"
+                    )));
+                }
+            };
+            Ok(Schema::array(element))
+        }
+        "object" => Ok(object_schema(parse_param_children(
+            node, agent, exit, path,
+        )?)),
+        other => Err(error(format!(
+            "unknown param type `{other}` (expected string, integer, number, boolean, array or object)"
+        ))),
+    }
+}
+
+fn object_schema(params: Vec<Param>) -> Schema {
+    let mut properties = IndexMap::new();
+    let mut required = IndexSet::new();
+    for param in params {
+        if !param.optional {
+            required.insert(param.name.clone());
+        }
+        properties.insert(param.name, param.schema);
+    }
+    Schema {
+        description: None,
+        kind: Kind::Object(Object {
+            properties,
+            required,
+            closed: true,
+        }),
+    }
 }
 
 impl Config {
@@ -681,5 +864,101 @@ impl Assembler<'_> {
                 tools::patch::profile(name, description, patch, START.into()).ok_or_else(unknown)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ivcore::schema::{Kind, Object};
+
+    fn parse_exit_text(text: &str) -> Result<ExitConfig, ConfigError> {
+        let doc: kdl::KdlDocument = text.parse().unwrap();
+        let node = doc.nodes().first().expect("one exit node");
+        parse_exit(node, "agent", Path::new("iv.kdl"))
+    }
+
+    fn object_of(schema: &Schema) -> &Object {
+        match &schema.kind {
+            Kind::Object(object) => object,
+            other => panic!("expected an object schema, found {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_required_and_optional_params() {
+        let exit = parse_exit_text(
+            r#"
+exit report {
+    param answer "string" description="The answer."
+    param note "string" optional=#true
+}
+"#,
+        )
+        .unwrap();
+        let object = object_of(&exit.parameters);
+        assert!(object.required.contains("answer"));
+        assert!(!object.required.contains("note"));
+        assert!(object.properties.contains_key("answer"));
+        assert!(object.properties.contains_key("note"));
+        assert_eq!(
+            object.properties["answer"].description.as_deref(),
+            Some("The answer.")
+        );
+    }
+
+    #[test]
+    fn test_object_param_with_nested_params() {
+        let exit = parse_exit_text(
+            r#"
+exit report {
+    param meta "object" {
+        param name "string"
+        param count "integer" optional=#true
+    }
+}
+"#,
+        )
+        .unwrap();
+        let object = object_of(&exit.parameters);
+        let nested = object_of(&object.properties["meta"]);
+        assert!(nested.required.contains("name"));
+        assert!(!nested.required.contains("count"));
+        assert_eq!(nested.properties["count"].kind, Kind::Integer);
+    }
+
+    #[test]
+    fn test_array_param_with_object_items() {
+        let exit = parse_exit_text(
+            r#"
+exit report {
+    param items "array" items="object" {
+        param id "string"
+    }
+}
+"#,
+        )
+        .unwrap();
+        let object = object_of(&exit.parameters);
+        match &object.properties["items"].kind {
+            Kind::Array(element) => {
+                let nested = object_of(element);
+                assert!(nested.required.contains("id"));
+            }
+            other => panic!("expected an array schema, found {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_unknown_type_is_an_error() {
+        let error = parse_exit_text(
+            r#"
+exit report {
+    param x "wat"
+}
+"#,
+        )
+        .unwrap_err();
+        assert!(matches!(error, ConfigError::Parse { .. }));
     }
 }

@@ -13,9 +13,12 @@ ivcore.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sqlx.workspace = true
+sqlx = { workspace = true, optional = true }
 thiserror.workspace = true
 uuid.workspace = true
+
+[features]
+sqlx = ["dep:sqlx"]
 
 [lints]
 workspace = true

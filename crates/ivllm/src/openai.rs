@@ -18,11 +18,25 @@ pub struct OpenAiConfig {
     pub max_tokens: Option<u32>,
     pub temperature: Option<f32>,
     pub reasoning_effort: Option<String>,
-    /// Whether to send the model's reasoning back with the rest of its turn,
-    /// as models trained for interleaved thinking expect. Without it, such a
-    /// model re-plans from scratch after every tool call. Some servers reject
-    /// the field.
-    pub send_reasoning: bool,
+    pub send_reasoning: SendReasoning,
+}
+
+/// Which of the model's earlier reasoning goes back to it. Models trained for
+/// interleaved thinking expect at least their current turn's: without it,
+/// they re-plan from scratch after every tool call. Some servers reject the
+/// field.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SendReasoning {
+    #[default]
+    Never,
+    /// Reasoning since the last user message. Dropping a finished turn's
+    /// reasoning changes the conversation's prefix, so a server's prompt
+    /// cache misses from that turn on: after a long turn, the next request
+    /// reprocesses all of it.
+    Turn,
+    /// All reasoning, so each request extends the last and the prompt cache
+    /// always hits, at the cost of the context the reasoning takes.
+    Always,
 }
 
 #[derive(Clone, Debug)]
@@ -44,20 +58,20 @@ impl OpenAiCompatible {
     fn body(&self, request: Request<'_>) -> Value {
         let mut body = Map::new();
         body.insert("model".to_owned(), json!(self.config.model));
-        // Reasoning is sent back only within the current turn: the messages
-        // after the last user message.
-        let turn = request
-            .messages
-            .iter()
-            .rposition(|message| matches!(message, Message::User { .. }))
-            .map_or(0, |index| index + 1);
+        let from = match self.config.send_reasoning {
+            SendReasoning::Never => usize::MAX,
+            SendReasoning::Turn => request
+                .messages
+                .iter()
+                .rposition(|message| matches!(message, Message::User { .. }))
+                .map_or(0, |index| index + 1),
+            SendReasoning::Always => 0,
+        };
         let messages = request
             .messages
             .iter()
             .enumerate()
-            .map(|(index, message)| {
-                wire_message(message, self.config.send_reasoning && index >= turn)
-            })
+            .map(|(index, message)| wire_message(message, index >= from))
             .collect();
         body.insert("messages".to_owned(), messages);
         if !request.tools.is_empty() {
@@ -151,7 +165,7 @@ impl Provider for OpenAiCompatible {
         });
         Ok(Response {
             message: Message::Assistant {
-                content: choice.message.content.unwrap_or_default(),
+                content: untag(choice.message.content.unwrap_or_default()),
                 reasoning: choice
                     .message
                     .reasoning_content
@@ -165,6 +179,23 @@ impl Provider for OpenAiCompatible {
             usage,
         })
     }
+}
+
+/// Removes `<think>` tags wrapping the start of `content`. Models sometimes
+/// put their note on what they're doing next in them; left in, the tags show
+/// up in the transcript and the model copies them into later replies.
+fn untag(content: String) -> String {
+    let Some(rest) = content.trim_start().strip_prefix("<think>") else {
+        return content;
+    };
+    let Some((note, reply)) = rest.split_once("</think>") else {
+        return rest.trim().to_owned();
+    };
+    [note.trim(), reply.trim()]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 fn parse_arguments(raw: String) -> Value {
@@ -263,19 +294,35 @@ mod tests {
     use crate::provider::ToolChoice;
 
     #[test]
-    fn test_body_sends_reasoning_only_within_current_turn() {
-        let provider = OpenAiCompatible::new(
-            "local",
-            OpenAiConfig {
-                base_url: "http://localhost".to_owned(),
-                model: "model".to_owned(),
-                api_key: None,
-                max_tokens: None,
-                temperature: None,
-                reasoning_effort: None,
-                send_reasoning: true,
-            },
+    fn test_untag_keeps_text_wrapped_in_think_tags() {
+        assert_eq!(
+            untag("<think>I'll read it.</think>".to_owned()),
+            "I'll read it."
         );
+        assert_eq!(
+            untag("<think>Plan.</think>\n\nDone.".to_owned()),
+            "Plan.\n\nDone."
+        );
+        assert_eq!(untag("<think>cut off".to_owned()), "cut off");
+        assert_eq!(untag("Uses <think> tags.".to_owned()), "Uses <think> tags.");
+    }
+
+    #[test]
+    fn test_body_sends_reasoning_as_configured() {
+        let provider = |send_reasoning| {
+            OpenAiCompatible::new(
+                "local",
+                OpenAiConfig {
+                    base_url: "http://localhost".to_owned(),
+                    model: "model".to_owned(),
+                    api_key: None,
+                    max_tokens: None,
+                    temperature: None,
+                    reasoning_effort: None,
+                    send_reasoning,
+                },
+            )
+        };
         let thinking = |thought: &str, id: &str| Message::Assistant {
             content: String::new(),
             reasoning: Some(thought.to_owned()),
@@ -297,17 +344,28 @@ mod tests {
             Message::user("two"),
             thinking("this turn", "call-2"),
         ];
-        let body = provider.body(Request {
-            messages: &messages,
-            tools: &[],
-            tool_choice: ToolChoice::Auto,
-        });
-        let sent: Vec<_> = body["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|message| message.get("reasoning_content").cloned())
-            .collect();
-        assert_eq!(sent, [None, None, None, None, Some(json!("this turn"))]);
+        let sent = |send_reasoning| -> Vec<_> {
+            let body = provider(send_reasoning).body(Request {
+                messages: &messages,
+                tools: &[],
+                tool_choice: ToolChoice::Auto,
+            });
+            body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|message| message.get("reasoning_content").cloned())
+                .collect()
+        };
+        let (earlier, this) = (Some(json!("earlier turn")), Some(json!("this turn")));
+        assert_eq!(sent(SendReasoning::Never), [None, None, None, None, None]);
+        assert_eq!(
+            sent(SendReasoning::Turn),
+            [None, None, None, None, this.clone()]
+        );
+        assert_eq!(
+            sent(SendReasoning::Always),
+            [None, earlier, None, None, this]
+        );
     }
 }
