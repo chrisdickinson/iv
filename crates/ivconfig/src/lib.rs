@@ -12,10 +12,10 @@ use indexmap::{IndexMap, IndexSet};
 use ivagent::interface::ProfileError;
 use ivagent::tools;
 use ivagent::{
-    Agent, AgentError, Interface, Linked, ProfileSpec, Registry, Rename, START, Services, Template,
-    TemplateError, ToolProfile, World,
+    Agent, AgentError, Interface, Linked, Parameters, ProfileSpec, ProviderPath, Registry, Rename,
+    START, Services, Template, Text, ToolProfile, World,
 };
-use ivcore::{Patch, Schema};
+use ivcore::Patch;
 use ivllm::{OpenAiCompatible, OpenAiConfig, Provider, SendReasoning, ToolDefinition};
 
 mod parse;
@@ -35,7 +35,15 @@ pub struct Config {
 }
 
 #[derive(Clone, Debug)]
-pub enum ProviderConfig {
+pub struct ProviderConfig {
+    /// Selects text variants for agents bound to this provider. With none,
+    /// only fallbacks apply.
+    pub path: ProviderPath,
+    pub kind: ProviderKind,
+}
+
+#[derive(Clone, Debug)]
+pub enum ProviderKind {
     /// An OpenAI-compatible chat completions API, e.g. LM Studio.
     Openai {
         base_url: String,
@@ -54,16 +62,18 @@ pub enum ProviderConfig {
 #[derive(Clone, Debug)]
 pub struct AgentConfig {
     pub provider: String,
-    pub system: String,
-    /// The prompt template; the agent's input schema is inferred from it.
-    pub prompt: String,
+    pub system: Text,
+    /// The prompt template; the agent's input schema is inferred from it,
+    /// and every variant infers the same one.
+    pub prompt: Text<Template>,
     /// What the agent can use: profiles and other agents.
     pub world: Vec<WorldEntry>,
     /// The exit requirement: tools the agent must conclude by calling.
     pub exits: Vec<ExitConfig>,
     pub max_turns: usize,
-    /// Describes the agent to callers that use it as a tool.
-    pub description: Option<String>,
+    /// Describes the agent to callers that use it as a tool, resolved for
+    /// each caller's provider.
+    pub description: Option<Text>,
 }
 
 /// One item in an agent's `world { }` block.
@@ -87,8 +97,8 @@ pub enum WorldEntry {
 #[derive(Clone, Debug)]
 pub struct ExitConfig {
     pub name: String,
-    pub description: String,
-    pub parameters: Schema,
+    pub description: Text,
+    pub parameters: Parameters,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -112,10 +122,11 @@ pub enum ConfigError {
     UnknownCallee { agent: String, callee: String },
     #[error("provider `{provider}` reads its API key from `{var}`, which is not set")]
     MissingKey { provider: String, var: String },
-    #[error("agent `{agent}` has an invalid prompt: {source}")]
-    Template {
+    #[error("agent `{agent}`: {what} has no variant for provider path `{path}` and no fallback")]
+    NoVariant {
         agent: String,
-        source: TemplateError,
+        what: String,
+        path: ProviderPath,
     },
     #[error("agents call each other in a cycle: {0}")]
     Cycle(String),
@@ -162,9 +173,12 @@ pub fn assemble(
     services: &Services,
     registry: &Registry,
 ) -> Result<Runtime, ConfigError> {
-    let mut providers: IndexMap<&str, Arc<dyn Provider>> = IndexMap::new();
+    let mut providers = IndexMap::new();
     for (name, provider) in &config.providers {
-        providers.insert(name, build_provider(name, provider)?);
+        providers.insert(
+            name.as_str(),
+            (build_provider(name, &provider.kind)?, &provider.path),
+        );
     }
     let mut linked = IndexMap::new();
     for (name, profile) in &config.profiles {
@@ -202,9 +216,9 @@ pub fn assemble(
     })
 }
 
-fn build_provider(name: &str, config: &ProviderConfig) -> Result<Arc<dyn Provider>, ConfigError> {
-    match config {
-        ProviderConfig::Openai {
+fn build_provider(name: &str, kind: &ProviderKind) -> Result<Arc<dyn Provider>, ConfigError> {
+    match kind {
+        ProviderKind::Openai {
             base_url,
             model,
             api_key_env,
@@ -239,7 +253,8 @@ fn build_provider(name: &str, config: &ProviderConfig) -> Result<Arc<dyn Provide
 struct Assembler<'a> {
     config: &'a Config,
     services: &'a Services,
-    providers: IndexMap<&'a str, Arc<dyn Provider>>,
+    /// Each provider, with the path its agents' text is resolved for.
+    providers: IndexMap<&'a str, (Arc<dyn Provider>, &'a ProviderPath)>,
     linked: IndexMap<&'a str, Linked>,
     built: IndexMap<String, Arc<Patch>>,
     visiting: IndexSet<String>,
@@ -260,7 +275,7 @@ impl Assembler<'_> {
             .agents
             .get(name)
             .ok_or_else(|| ConfigError::UnknownAgent(name.to_owned()))?;
-        let provider = self
+        let (provider, path) = self
             .providers
             .get(config.provider.as_str())
             .cloned()
@@ -268,32 +283,44 @@ impl Assembler<'_> {
                 agent: name.to_owned(),
                 provider: config.provider.clone(),
             })?;
-        let prompt: Template = config
+        let no_variant = |what: String| ConfigError::NoVariant {
+            agent: name.to_owned(),
+            what,
+            path: path.clone(),
+        };
+        let system = config
+            .system
+            .resolve(path)
+            .ok_or_else(|| no_variant("`system`".to_owned()))?;
+        let prompt = config
             .prompt
-            .parse()
-            .map_err(|source| ConfigError::Template {
-                agent: name.to_owned(),
-                source,
-            })?;
+            .resolve(path)
+            .ok_or_else(|| no_variant("`prompt`".to_owned()))?;
+        let mut exits = Vec::with_capacity(config.exits.len());
+        for exit in &config.exits {
+            exits.push(ToolDefinition {
+                name: exit.name.clone(),
+                description: exit
+                    .description
+                    .resolve(path)
+                    .ok_or_else(|| no_variant(format!("exit `{}` description", exit.name)))?
+                    .clone(),
+                parameters: exit.parameters.resolve(path).map_err(|parameter| {
+                    no_variant(format!("exit `{}` parameter `{parameter}`", exit.name))
+                })?,
+            });
+        }
         let mut profiles = Vec::with_capacity(config.world.len());
         for entry in &config.world {
-            profiles.push(self.entry(name, entry)?);
+            profiles.push(self.entry(name, path, entry)?);
         }
         let agent = Agent {
             name: name.to_owned(),
             provider,
-            system: config.system.clone(),
-            prompt,
+            system: system.clone(),
+            prompt: prompt.clone(),
             world: World { profiles },
-            exits: config
-                .exits
-                .iter()
-                .map(|exit| ToolDefinition {
-                    name: exit.name.clone(),
-                    description: exit.description.clone(),
-                    parameters: exit.parameters.clone(),
-                })
-                .collect(),
+            exits,
             max_turns: config.max_turns,
         };
         let patch = agent
@@ -307,8 +334,14 @@ impl Assembler<'_> {
         Ok(patch)
     }
 
-    /// Returns the tool profile `agent` gets for one item of its world.
-    fn entry(&mut self, agent: &str, entry: &WorldEntry) -> Result<ToolProfile, ConfigError> {
+    /// Returns the tool profile `agent`, bound to a provider at `path`, gets
+    /// for one item of its world.
+    fn entry(
+        &mut self,
+        agent: &str,
+        path: &ProviderPath,
+        entry: &WorldEntry,
+    ) -> Result<ToolProfile, ConfigError> {
         match entry {
             WorldEntry::Profile { profile, rename } => {
                 let linked = self.linked.get(profile.as_str()).ok_or_else(|| {
@@ -317,7 +350,7 @@ impl Assembler<'_> {
                         profile: profile.clone(),
                     }
                 })?;
-                Ok(linked.instantiate(rename.as_ref())?)
+                Ok(linked.instantiate(rename.as_ref(), path)?)
             }
             WorldEntry::Agent {
                 agent: callee,
@@ -330,10 +363,18 @@ impl Assembler<'_> {
                         callee: callee.clone(),
                     });
                 };
-                let description = description
-                    .clone()
-                    .or_else(|| callee_config.description.clone())
-                    .unwrap_or_else(|| format!("Delegates to the `{callee}` agent."));
+                let description = match (description, &callee_config.description) {
+                    (Some(description), _) => description.clone(),
+                    (None, Some(text)) => text
+                        .resolve(path)
+                        .ok_or_else(|| ConfigError::NoVariant {
+                            agent: agent.to_owned(),
+                            what: format!("the description of agent `{callee}`"),
+                            path: path.clone(),
+                        })?
+                        .clone(),
+                    (None, None) => format!("Delegates to the `{callee}` agent."),
+                };
                 let patch = self.agent(callee)?;
                 let tool = name.as_deref().unwrap_or(callee);
                 Ok(
@@ -350,7 +391,7 @@ mod tests {
     use std::path::Path;
     use std::sync::Arc;
 
-    use ivagent::{AllowAll, MemoryStore, Registry, Services, World, tools};
+    use ivagent::{AllowAll, MemoryStore, ProviderPath, Registry, Services, World, tools};
     use serde_json::json;
 
     use super::{Config, ConfigError, WorldEntry, assemble};
@@ -455,7 +496,7 @@ profile reader {
         let linked = Registry::builtin()
             .link(&config.profiles["reader"], &config.root)
             .unwrap();
-        let profile = linked.instantiate(None).unwrap();
+        let profile = linked.instantiate(None, &ProviderPath::default()).unwrap();
         let instructions = profile.instructions.clone().unwrap();
         let (spec, binding) = World {
             profiles: vec![profile],
@@ -488,7 +529,7 @@ profile deps {
             .link(&config.profiles["deps"], &config.root)
             .unwrap();
         let profile = linked
-            .instantiate(Some(&"deps_*".parse().unwrap()))
+            .instantiate(Some(&"deps_*".parse().unwrap()), &ProviderPath::default())
             .unwrap();
         let names: Vec<&str> = profile
             .tools
@@ -523,7 +564,11 @@ profile workspace {
         let linked = Registry::builtin()
             .link(&config.profiles["workspace"], &config.root)
             .unwrap();
-        let instructions = linked.instantiate(None).unwrap().instructions.unwrap();
+        let instructions = linked
+            .instantiate(None, &ProviderPath::default())
+            .unwrap()
+            .instructions
+            .unwrap();
         assert!(
             instructions.ends_with(
                 "one by one. `write_file` creates or overwrites a file. `edit_file` replaces \
@@ -557,7 +602,7 @@ profile cargo {
         let linked = Registry::builtin()
             .link(&config.profiles["cargo"], &config.root)
             .unwrap();
-        let profile = linked.instantiate(None).unwrap();
+        let profile = linked.instantiate(None, &ProviderPath::default()).unwrap();
         assert_eq!(
             profile.tools[0].definition.description,
             "Runs a command without a shell and returns its exit status and output. Allowed \
@@ -758,6 +803,186 @@ profile tracker {
                 "scopes": ["read", "write"],
                 "limits": {"per_minute": 60},
             })
+        );
+    }
+
+    // MARK: Text variants
+
+    #[test]
+    fn test_variants_resolve_for_the_agents_provider() {
+        let config = Config::parse(
+            r#"
+provider local {
+    kind "openai"
+    base_url "http://localhost:1234/v1"
+    model "thinkingmachines/inkling-2-mini"
+    path "thinkingmachines:inkling:2-mini"
+}
+agent researcher {
+    provider "local"
+    system "Be thorough." {
+        anthropic "Be thorough, Claude."
+    }
+    prompt "{{question}}"
+    exit report {
+        description "Reports findings." {
+            thinkingmachines "Reports findings to the caller."
+        }
+        param answer "string" {
+            description "The answer, in a few sentences." {
+                thinkingmachines:inkling "The answer, in at most three sentences."
+                thinkingmachines:inkling:3 "Unused."
+            }
+        }
+        param sources "array" items="string" description="Workspace paths."
+    }
+}
+"#,
+            Path::new("iv.kdl"),
+        )
+        .unwrap();
+        let services = Services {
+            store: Arc::new(MemoryStore::default()),
+            events: tokio::sync::broadcast::channel(1).0,
+            proxy: Arc::new(AllowAll),
+        };
+        let runtime = assemble(&config, &services, &Registry::builtin()).unwrap();
+        let (_, report) = runtime.agents["researcher"]
+            .terminals()
+            .find(|(terminal, _)| terminal.as_str() == "report")
+            .unwrap();
+        let report = serde_json::to_value(report).unwrap();
+        assert_eq!(
+            report["properties"]["answer"]["description"],
+            "The answer, in at most three sentences."
+        );
+        assert_eq!(
+            report["properties"]["sources"]["description"],
+            "Workspace paths."
+        );
+    }
+
+    #[test]
+    fn test_text_without_a_match_or_fallback_fails_assemble() {
+        let config = Config::parse(
+            r#"
+provider local {
+    kind "openai"
+    base_url "http://localhost:1234/v1"
+    model "gpt"
+    path "openai:gpt"
+}
+agent a {
+    provider "local"
+    system {
+        anthropic "Hello, Claude."
+    }
+}
+"#,
+            Path::new("iv.kdl"),
+        )
+        .unwrap();
+        let services = Services {
+            store: Arc::new(MemoryStore::default()),
+            events: tokio::sync::broadcast::channel(1).0,
+            proxy: Arc::new(AllowAll),
+        };
+        let error = assemble(&config, &services, &Registry::builtin()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "agent `a`: `system` has no variant for provider path `openai:gpt` and no fallback"
+        );
+    }
+
+    #[test]
+    fn test_tool_text_resolves_for_the_provider_path() {
+        let config = Config::parse(
+            r#"
+interface clock {
+    instructions "Call `{{tool.now}}` for the time." {
+        openai "Call `{{tool.now}}` whenever the time matters."
+    }
+    tool now {
+        description "Returns the time." {
+            openai:gpt "Returns the current time."
+        }
+    }
+}
+profile clock {
+    interface "clock"
+}
+"#,
+            Path::new("iv.kdl"),
+        )
+        .unwrap();
+        let mut registry = Registry::builtin();
+        registry.register("clock", tools::time::provide);
+        let linked = registry
+            .link(&config.profiles["clock"], &config.root)
+            .unwrap();
+        let profile = linked
+            .instantiate(
+                Some(&"clock_*".parse().unwrap()),
+                &"openai:gpt:5".parse().unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            profile.instructions.as_deref(),
+            Some("Call `clock_now` whenever the time matters.")
+        );
+        assert_eq!(
+            profile.tools[0].definition.description,
+            "Returns the current time."
+        );
+        let fallback = linked
+            .instantiate(None, &"anthropic".parse().unwrap())
+            .unwrap();
+        assert_eq!(
+            fallback.tools[0].definition.description,
+            "Returns the time."
+        );
+    }
+
+    #[test]
+    fn test_prompt_variants_must_infer_the_same_input() {
+        let error = Config::parse(
+            r#"
+agent a {
+    provider "local"
+    prompt "{{message}}" {
+        anthropic "{{message}} ({{context}})"
+    }
+}
+"#,
+            Path::new("iv.kdl"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "parsing `iv.kdl`: line 4: agent `a`: every `prompt` variant must infer the same \
+             input, but `anthropic` infers {message, context, ..} and the fallback infers \
+             {message, ..}"
+        );
+    }
+
+    #[test]
+    fn test_variant_keys_must_be_provider_paths() {
+        let error = Config::parse(
+            r#"
+agent a {
+    provider "local"
+    system "Hi." {
+        "anthropic::claude" "Hi, Claude."
+    }
+}
+"#,
+            Path::new("iv.kdl"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "parsing `iv.kdl`: line 5: agent `a`: `system` variant: `anthropic::claude` is not \
+             a provider path (`:`-separated, non-empty segments)"
         );
     }
 

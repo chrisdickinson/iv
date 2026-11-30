@@ -7,6 +7,10 @@ provider lmstudio {
     kind "openai"
     base_url "http://localhost:1234/v1"
     model "thinkingmachines/inkling-2-mini"
+    // Selects text variants: model-facing text (`system`, `prompt`,
+    // descriptions, instructions) may have children keyed by provider path,
+    // and the longest key that's a prefix of this path wins.
+    path "thinkingmachines:inkling:2-mini"
     max_tokens 24576
     // The model's default deliberates at length every turn, often exhausting
     // `max_tokens` before acting; `low` reasons about a quarter as much.
