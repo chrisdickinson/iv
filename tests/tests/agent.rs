@@ -23,6 +23,7 @@ async fn test_agent_replies_after_tool_use() {
         Message::Assistant {
             content: String::new(),
             reasoning: None,
+            native: None,
             tool_calls: vec![ToolCall {
                 id: "call-1".to_owned(),
                 name: "now".to_owned(),
@@ -93,15 +94,7 @@ profile time {
 async fn test_agent_exits_through_named_terminal() {
     let provider = Arc::new(ScriptedProvider::new([
         Message::assistant("Ada, I think."),
-        Message::Assistant {
-            content: String::new(),
-            reasoning: None,
-            tool_calls: vec![ToolCall {
-                id: "call-1".to_owned(),
-                name: "submit".to_owned(),
-                arguments: json!({"name": "Ada"}),
-            }],
-        },
+        Message::assistant(r#"{"submit": {"name": "Ada"}}"#),
     ]));
     let services = Services {
         store: Arc::new(MemoryStore::default()),
@@ -142,33 +135,23 @@ async fn test_agent_exits_through_named_terminal() {
         }
     );
     let seen = provider.seen();
-    assert_eq!(seen[0].tools, Vec::<String>::new());
-    assert_eq!(seen[1].tools, ["submit"]);
-    assert_eq!(seen[1].tool_choice, ToolChoice::Required);
+    assert_eq!(seen[0].format, None);
+    assert_eq!(seen[1].tools, Vec::<String>::new());
+    assert_eq!(
+        seen[1].format,
+        Some(
+            Schema::object([("submit", Schema::object([("name", Schema::string())]))])
+                .describe("Submits a name.")
+        )
+    );
 }
 
 #[tokio::test]
 async fn test_agent_retries_invalid_exit_arguments() {
     let provider = Arc::new(ScriptedProvider::new([
         Message::assistant("Done."),
-        Message::Assistant {
-            content: String::new(),
-            reasoning: None,
-            tool_calls: vec![ToolCall {
-                id: "call-1".to_owned(),
-                name: "submit".to_owned(),
-                arguments: json!({}),
-            }],
-        },
-        Message::Assistant {
-            content: String::new(),
-            reasoning: None,
-            tool_calls: vec![ToolCall {
-                id: "call-2".to_owned(),
-                name: "submit".to_owned(),
-                arguments: json!({"name": "Ada"}),
-            }],
-        },
+        Message::assistant(r#"{"submit": {}}"#),
+        Message::assistant(r#"{"submit": {"name": "Ada"}}"#),
     ]));
     let services = Services {
         store: Arc::new(MemoryStore::default()),
@@ -205,10 +188,9 @@ async fn test_agent_retries_invalid_exit_arguments() {
     );
     let seen = provider.seen();
     assert_eq!(seen.len(), 3);
-    let Some(Message::Tool { error, content, .. }) = seen[2].messages.last() else {
-        panic!("expected a tool error, saw {:?}", seen[2].messages.last());
+    let Some(Message::User { content }) = seen[2].messages.last() else {
+        panic!("expected a retry prompt, saw {:?}", seen[2].messages.last());
     };
-    assert!(error);
     assert!(
         content.contains("missing required property `name`"),
         "{content}"
@@ -272,15 +254,7 @@ async fn test_patch_tool_calls_subagent() {
         name: "helper".to_owned(),
         provider: Arc::new(ScriptedProvider::new([
             Message::assistant("Thinking it over."),
-            Message::Assistant {
-                content: String::new(),
-                reasoning: None,
-                tool_calls: vec![ToolCall {
-                    id: "call-1".to_owned(),
-                    name: "answer".to_owned(),
-                    arguments: json!({"text": "hi back"}),
-                }],
-            },
+            Message::assistant(r#"{"answer": {"text": "hi back"}}"#),
         ])),
         system: String::new(),
         prompt: "{{question}}".parse().unwrap(),
@@ -298,6 +272,7 @@ async fn test_patch_tool_calls_subagent() {
         Message::Assistant {
             content: String::new(),
             reasoning: None,
+            native: None,
             tool_calls: vec![ToolCall {
                 id: "call-1".to_owned(),
                 name: "helper".to_owned(),
@@ -360,6 +335,7 @@ async fn test_agent_replies_without_tools_when_turns_run_out() {
         Message::Assistant {
             content: String::new(),
             reasoning: None,
+            native: None,
             tool_calls: vec![ToolCall {
                 id: "call-1".to_owned(),
                 name: "now".to_owned(),
@@ -495,6 +471,7 @@ async fn test_resume_answers_interrupted_tool_calls() {
         Message::Assistant {
             content: String::new(),
             reasoning: None,
+            native: None,
             tool_calls: vec![interrupted],
         },
     ] {
@@ -552,6 +529,7 @@ async fn test_agent_continues_after_truncated_response() {
             message: Message::Assistant {
                 content: String::new(),
                 reasoning: Some("Hmm. Let me think again.".to_owned()),
+                native: None,
                 tool_calls: Vec::new(),
             },
             finish: FinishReason::Length,
@@ -611,6 +589,7 @@ async fn test_agent_asks_for_text_when_reply_is_only_reasoning() {
         Message::Assistant {
             content: String::new(),
             reasoning: Some("The answer is 4.".to_owned()),
+            native: None,
             tool_calls: Vec::new(),
         },
         Message::assistant("4"),
@@ -662,6 +641,7 @@ async fn test_repeated_call_with_same_result_is_flagged() {
     let read = |id: &str| Message::Assistant {
         content: String::new(),
         reasoning: None,
+        native: None,
         tool_calls: vec![ToolCall {
             id: id.to_owned(),
             name: "read_file".to_owned(),

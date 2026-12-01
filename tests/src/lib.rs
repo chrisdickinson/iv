@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
+use ivcore::Schema;
 use ivllm::{FinishReason, Message, Provider, ProviderError, Request, Response, ToolChoice, Usage};
 
 pub mod mcp;
@@ -14,6 +15,7 @@ pub struct Seen {
     pub messages: Vec<Message>,
     pub tools: Vec<String>,
     pub tool_choice: ToolChoice,
+    pub format: Option<Schema>,
 }
 
 /// A provider that answers with a fixed sequence of assistant messages and
@@ -74,6 +76,7 @@ impl Provider for ScriptedProvider {
                 messages: request.messages.to_vec(),
                 tools: request.tools.iter().map(|tool| tool.name.clone()).collect(),
                 tool_choice: request.tool_choice,
+                format: request.format.cloned(),
             });
         self.replies
             .lock()

@@ -13,7 +13,7 @@ use ivagent::{
 };
 use ivcore::Schema;
 use ivcore::schema::{Kind, Object};
-use ivllm::SendReasoning;
+use ivllm::{AnthropicConfig, SendReasoning};
 use kdl::{KdlDocument, KdlNode, KdlValue};
 use serde_json::{Map, Number, Value};
 
@@ -412,19 +412,40 @@ impl Source<'_> {
 
 // MARK: Providers
 
-/// The children of a runner's `provider`, which say how to reach it.
-const PROVIDER_KEYS: &[&str] = &[
-    "kind",
-    "path",
-    "capabilities",
-    "base_url",
-    "model",
-    "api_key_env",
-    "max_tokens",
-    "temperature",
-    "reasoning_effort",
-    "send_reasoning",
+/// The children every runner `provider` takes.
+const PROVIDER_KEYS: &[&str] = &["kind", "path", "capabilities"];
+
+/// The children each kind of provider takes besides those, which say how to
+/// reach it.
+const KIND_KEYS: &[(&str, &[&str])] = &[
+    (
+        "openai",
+        &[
+            "base_url",
+            "model",
+            "api_key_env",
+            "max_tokens",
+            "temperature",
+            "reasoning_effort",
+            "send_reasoning",
+        ],
+    ),
+    (
+        "anthropic",
+        &[
+            "base_url",
+            "model",
+            "api_key_env",
+            "max_tokens",
+            "effort",
+            "fallbacks",
+        ],
+    ),
 ];
+
+fn is_provider_key(key: &str) -> bool {
+    PROVIDER_KEYS.contains(&key) || KIND_KEYS.iter().any(|(_, keys)| keys.contains(&key))
+}
 
 impl Source<'_> {
     /// Parses a provider requirement slot in `iv.kdl`.
@@ -443,7 +464,7 @@ impl Source<'_> {
                         });
                     }
                 }
-                key if PROVIDER_KEYS.contains(&key) => {
+                key if is_provider_key(key) => {
                     return Err(self.error(
                         child,
                         format!(
@@ -465,9 +486,19 @@ impl Source<'_> {
 
     /// Parses a provider in `runner.kdl`.
     fn provider(&self, node: &KdlNode, name: &str) -> Result<ProviderConfig, ConfigError> {
+        let kind = self.required_string(node, "kind")?;
+        let Some((_, kind_keys)) = KIND_KEYS.iter().find(|(known, _)| *known == kind) else {
+            return Err(self.error(node, format!("provider `{name}` has unknown kind `{kind}`")));
+        };
         for child in node.iter_children() {
             match child.name().value() {
-                key if PROVIDER_KEYS.contains(&key) => {}
+                key if PROVIDER_KEYS.contains(&key) || kind_keys.contains(&key) => {}
+                key if is_provider_key(key) => {
+                    return Err(self.error(
+                        child,
+                        format!("provider `{name}`: kind `{kind}` doesn't take `{key}`"),
+                    ));
+                }
                 "requires" => {
                     return Err(self.error(
                         child,
@@ -492,7 +523,7 @@ impl Source<'_> {
                 .parse()
                 .map_err(|error| self.error(child, format!("provider `{name}`: {error}")))?,
         };
-        let kind = match self.required_string(node, "kind")?.as_str() {
+        let kind = match kind.as_str() {
             "openai" => ProviderKind::Openai {
                 base_url: self.required_string(node, "base_url")?,
                 model: self.required_string(node, "model")?,
@@ -515,12 +546,33 @@ impl Source<'_> {
                     }
                 },
             },
-            other => {
-                return Err(self.error(
-                    node,
-                    format!("provider `{name}` has unknown kind `{other}`"),
-                ));
-            }
+            "anthropic" => ProviderKind::Anthropic {
+                base_url: self
+                    .child_string(node, "base_url")?
+                    .unwrap_or_else(|| AnthropicConfig::DEFAULT_BASE_URL.to_owned()),
+                model: self.required_string(node, "model")?,
+                api_key_env: self
+                    .child_string(node, "api_key_env")?
+                    .unwrap_or_else(|| "ANTHROPIC_API_KEY".to_owned()),
+                max_tokens: self
+                    .child_int(node, "max_tokens")?
+                    .unwrap_or(AnthropicConfig::DEFAULT_MAX_TOKENS),
+                effort: self.child_string(node, "effort")?,
+                fallbacks: match self.child_string(node, "fallbacks")?.as_deref() {
+                    None | Some("default") => true,
+                    Some("none") => false,
+                    Some(other) => {
+                        return Err(self.error(
+                            node,
+                            format!(
+                                "provider `{name}`: `fallbacks` must be \"default\" or \"none\", \
+                                 not `{other}`"
+                            ),
+                        ));
+                    }
+                },
+            },
+            _ => unreachable!("kinds are checked against `KIND_KEYS`"),
         };
         let mut capabilities = IndexSet::new();
         if let Some(child) = self.child(node, "capabilities")? {

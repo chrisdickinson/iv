@@ -7,7 +7,7 @@ database_url "postgres://iv:iv@localhost:54329/iv"
 // linking checks it against `capabilities`.
 provider main {
     kind "openai"
-    capabilities "tools" "tool_choice"
+    capabilities "tools" "structured_output"
     base_url "http://localhost:1234/v1"
     model "thinkingmachines/inkling-2-mini"
     // Selects text variants: model-facing text (`system`, `prompt`,
@@ -24,6 +24,20 @@ provider main {
     // `turn`, a follow-up to a long agent turn reprocesses that whole turn.
     send_reasoning "always"
 }
+
+// Anthropic's Messages API. The key comes from the environment
+// (`api_key_env`, by default ANTHROPIC_API_KEY), never from this file.
+// `base_url`, `max_tokens` (16000) and `fallbacks` ("default": a declined
+// request is retried server-side on another model; "none" turns that off)
+// are optional.
+//
+// provider main {
+//     kind "anthropic"
+//     capabilities "tools" "structured_output"
+//     model "claude-opus-5-5"
+//     path "anthropic:claude:opus-5-5"
+//     effort "medium"
+// }
 
 // An MCP server can implement an interface in place of the built-in one,
 // spawned (`command "npx" "-y" "…"`, with optional `env KEY="…"`) or remote

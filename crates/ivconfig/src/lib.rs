@@ -20,7 +20,7 @@ use ivagent::{
     LinkFailure, ProfileSpec, ProviderBinding, ProviderPath, Registry, Runtime, Services, Slot,
     Template, Text, WorldEntry,
 };
-use ivllm::{OpenAiCompatible, OpenAiConfig, Provider, SendReasoning};
+use ivllm::{Anthropic, AnthropicConfig, OpenAiCompatible, OpenAiConfig, Provider, SendReasoning};
 
 mod parse;
 
@@ -93,6 +93,18 @@ pub enum ProviderKind {
         reasoning_effort: Option<String>,
         /// `never`, `turn` or `always`; see `SendReasoning`.
         send_reasoning: SendReasoning,
+    },
+    /// Anthropic's Messages API.
+    Anthropic {
+        base_url: String,
+        model: String,
+        /// The environment variable holding the API key; by default
+        /// `ANTHROPIC_API_KEY`.
+        api_key_env: String,
+        max_tokens: u32,
+        effort: Option<String>,
+        /// Whether declined requests are retried on a fallback model.
+        fallbacks: bool,
     },
 }
 
@@ -248,7 +260,7 @@ fn read(path: &Path) -> Result<String, ConfigError> {
 // MARK: Building
 
 /// Validates `config` and builds its image. Each slot's requirements are
-/// those it declares plus those its agents imply, e.g. forced tool choice
+/// those it declares plus those its agents imply, e.g. structured output
 /// for an agent with exits.
 pub fn build(config: &Config) -> Result<Image, ConfigError> {
     let default_agent = match &config.default_agent {
@@ -426,13 +438,10 @@ fn build_provider(name: &str, kind: &ProviderKind) -> Result<Arc<dyn Provider>, 
             reasoning_effort,
             send_reasoning,
         } => {
-            let api_key = match api_key_env {
-                None => None,
-                Some(var) => Some(std::env::var(var).map_err(|_| ConfigError::MissingKey {
-                    provider: name.to_owned(),
-                    var: var.clone(),
-                })?),
-            };
+            let api_key = api_key_env
+                .as_deref()
+                .map(|var| api_key(name, var))
+                .transpose()?;
             Ok(Arc::new(OpenAiCompatible::new(
                 name,
                 OpenAiConfig {
@@ -446,7 +455,32 @@ fn build_provider(name: &str, kind: &ProviderKind) -> Result<Arc<dyn Provider>, 
                 },
             )))
         }
+        ProviderKind::Anthropic {
+            base_url,
+            model,
+            api_key_env,
+            max_tokens,
+            effort,
+            fallbacks,
+        } => Ok(Arc::new(Anthropic::new(
+            name,
+            AnthropicConfig {
+                base_url: base_url.clone(),
+                model: model.clone(),
+                api_key: api_key(name, api_key_env)?,
+                max_tokens: *max_tokens,
+                effort: effort.clone(),
+                fallbacks: *fallbacks,
+            },
+        ))),
     }
+}
+
+fn api_key(provider: &str, var: &str) -> Result<String, ConfigError> {
+    std::env::var(var).map_err(|_| ConfigError::MissingKey {
+        provider: provider.to_owned(),
+        var: var.to_owned(),
+    })
 }
 
 #[cfg(test)]
@@ -463,7 +497,9 @@ mod tests {
     use ivagent::mcp::{Auth, Transport};
     use ivcore::PatchSpec;
 
-    use super::{Config, ConfigError, RunnerConfig, Text, WorldEntry, assemble, build};
+    use super::{
+        Config, ConfigError, ProviderKind, RunnerConfig, Text, WorldEntry, assemble, build,
+    };
 
     // MARK: Linking
 
@@ -502,7 +538,7 @@ agent a {
             r#"
 provider local {
     kind "openai"
-    capabilities "tools" "tool_choice"
+    capabilities "tools" "structured_output"
     base_url "http://localhost:1234/v1"
     model "m"
 }
@@ -560,7 +596,7 @@ agent a {
             r#"
 provider local {
     kind "openai"
-    capabilities "tools" "tool_choice"
+    capabilities "tools" "structured_output"
     base_url "http://localhost:1234/v1"
     model "m"
 }
@@ -947,7 +983,7 @@ agent researcher {
             r#"
 provider local {
     kind "openai"
-    capabilities "tools" "tool_choice"
+    capabilities "tools" "structured_output"
     base_url "http://localhost:1234/v1"
     model "thinkingmachines/inkling-2-mini"
     path "thinkingmachines:inkling:2-mini"
@@ -1004,7 +1040,7 @@ agent a {
             r#"
 provider local {
     kind "openai"
-    capabilities "tools" "tool_choice"
+    capabilities "tools" "structured_output"
     base_url "http://localhost:1234/v1"
     model "gpt"
     path "openai:gpt"
@@ -1181,7 +1217,7 @@ agent a {
             r#"
 provider local {
     kind "openai"
-    capabilities "tools" "tool_choice"
+    capabilities "tools" "structured_output"
     base_url "http://localhost:1234/v1"
     model "m"
 }
@@ -1276,7 +1312,7 @@ agent b {
                 "the slot requires `tools`",
                 "agent `a` has tools and requires `tools`",
                 "agent `b` has tools and requires `tools`",
-                "agent `b` has exits and requires `tool_choice`",
+                "agent `b` has exits and requires `structured_output`",
             ]
         );
         assert_eq!(image.agents["a"].agents, ["b"]);
@@ -1349,7 +1385,7 @@ provider main {
         assert_eq!(
             problems,
             "  provider slot `main` (thinkingmachines:inkling:2-mini):\n    agent `c` has exits \
-             and requires `tool_choice`; the provider doesn't declare it\n  provider slot \
+             and requires `structured_output`; the provider doesn't declare it\n  provider slot \
              `spare`: the runner doesn't fill it\n  profile `tracker`: no implementation of \
              interface `issues` is registered"
         );
@@ -1488,6 +1524,61 @@ agent x {
     }
 
     #[test]
+    fn test_anthropic_provider_defaults() {
+        let runner = RunnerConfig::parse(
+            "provider main {\n    kind \"anthropic\"\n    model \"claude-opus-5-5\"\n}\n",
+            Path::new("runner.kdl"),
+        )
+        .unwrap();
+        let ProviderKind::Anthropic {
+            base_url,
+            model,
+            api_key_env,
+            max_tokens,
+            effort,
+            fallbacks,
+        } = &runner.providers["main"].kind
+        else {
+            panic!("{:?}", runner.providers["main"].kind);
+        };
+        assert_eq!(base_url, "https://api.anthropic.com");
+        assert_eq!(model, "claude-opus-5-5");
+        assert_eq!(api_key_env, "ANTHROPIC_API_KEY");
+        assert_eq!(*max_tokens, 16_000);
+        assert_eq!(*effort, None);
+        assert!(*fallbacks);
+    }
+
+    #[test]
+    fn test_provider_keys_belong_to_their_kind() {
+        let error = RunnerConfig::parse(
+            "provider main {\n    kind \"anthropic\"\n    model \"m\"\n    temperature 0.5\n}\n",
+            Path::new("runner.kdl"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "parsing `runner.kdl`: line 4: provider `main`: kind `anthropic` doesn't take \
+             `temperature`"
+        );
+    }
+
+    #[test]
+    fn test_retired_tool_choice_names_its_replacement() {
+        let error = RunnerConfig::parse(
+            "provider main {\n    kind \"anthropic\"\n    model \"m\"\n    capabilities \"tools\" \
+             \"tool_choice\"\n}\n",
+            Path::new("runner.kdl"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "parsing `runner.kdl`: line 4: provider `main`: `tool_choice` is retired: exits \
+             conclude with structured output; declare `structured_output`"
+        );
+    }
+
+    #[test]
     fn test_runner_root_resolves_against_its_file() {
         let runner = RunnerConfig::parse("", Path::new("deploy/runner.kdl")).unwrap();
         assert_eq!(runner.root, Path::new("deploy"));
@@ -1594,7 +1685,7 @@ agent a {
             r#"
 provider main {
     kind "openai"
-    capabilities "tools" "tool_choice"
+    capabilities "tools" "structured_output"
     base_url "http://localhost:1234/v1"
     model "m"
 }

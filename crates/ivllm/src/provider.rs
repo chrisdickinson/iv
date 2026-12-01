@@ -1,6 +1,7 @@
 //! The provider interface.
 
 use async_trait::async_trait;
+use ivcore::Schema;
 use serde::{Deserialize, Serialize};
 
 use crate::message::{Message, ToolDefinition};
@@ -9,8 +10,7 @@ use crate::message::{Message, ToolDefinition};
 pub enum ToolChoice {
     #[default]
     Auto,
-    /// The model must call one of the offered tools ("must use").
-    Required,
+    /// The tools stay declared but can't be called.
     None,
 }
 
@@ -19,6 +19,9 @@ pub struct Request<'a> {
     pub messages: &'a [Message],
     pub tools: &'a [ToolDefinition],
     pub tool_choice: ToolChoice,
+    /// Constrains the reply's text to JSON this schema accepts, for
+    /// providers that declare structured output.
+    pub format: Option<&'a Schema>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -62,6 +65,9 @@ pub enum ProviderError {
     Status { status: u16, body: String },
     #[error("unexpected response from provider: {0}")]
     Decode(String),
+    /// The provider declined the request. Resending it gets the same answer.
+    #[error("provider declined the request ({category})")]
+    Refusal { category: String },
 }
 
 /// An LLM provider, configured with a model.

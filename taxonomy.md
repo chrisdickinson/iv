@@ -62,7 +62,7 @@ Patches with incompatible output/input schemata along an edge are rejected
 when the patch is built: they cannot be executed, so activations within a
 patch are not type-checked at runtime. Untrusted data is type-checked at
 runtime instead. Untrusted data is input from external hook calls, and
-arguments an LLM supplies to tools, exit tools included.
+arguments an LLM supplies to tools and exits.
 
 Traversing an edge is a tail call. When an action completes and emits an
 activation along an output edge, the downstream record _replaces_ the emitter's
@@ -148,11 +148,11 @@ An agent is an action defined by an internal patch: **Hook → Render →
 Facilitator → Terminal Actions**. The hook's input schema is inferred from the
 prompt template. Render is an **Intrinsic** that renders the template with the
 hook's input, producing the `{prompt}` the Facilitator takes. The patch has one
-Terminal Action per exit requirement tool, named after that tool, whose input
-schema is the tool's parameter schema. The agent's outputs are therefore named
-after its exit tools. An agent without an exit requirement has a single
+Terminal Action per exit, named after that exit, whose input schema is the
+exit's parameter schema. The agent's outputs are therefore named after its
+exits. An agent without an exit requirement has a single
 Terminal Action, `reply`, carrying the final assistant message as `{text}`.
-Terminal schemas carry the exit tools' fallback descriptions; the
+Terminal schemas carry the exits' fallback descriptions; the
 Facilitator, linked for its provider, carries the resolved **Text**.
 
 From a certain point of view, an agent is a sort of virtual machine (in the
@@ -160,15 +160,17 @@ tradition of an OS process), a set of instructions which execute towards an
 outcome with an interface to the outside world, with the ability (through that
 interface) to invoke sub-processes.
 
-The agent may hold exit requirements, sent as a final message with "must use"
-tools after the conversation has quiesced. The exit tool invoked determines
-which Terminal Action is reached, and thus which output the agent emits on.
-Exit tools are offered only then, and only by themselves, so the model cannot
-exit early. A call with invalid arguments is answered with an error and the
-model tries again, for up to three attempts in all; then the agent fails.
+The agent may hold exit requirements. Once the conversation has quiesced, a
+final message asks the model to conclude, and its reply is constrained by
+structured output to name one exit with that exit's arguments. The exit named
+determines which Terminal Action is reached, and thus which output the agent
+emits on. Exits are offered only then, so the model cannot exit early. The
+world's tools stay declared but can't be called. An invalid reply is answered
+with what's wrong and the model tries again, for up to three attempts in all;
+then the agent fails.
 
-Exit tools belong to the agent, not to its World. They are absent from the
-World Spec, and they have no implementation, since calling one concludes the
+Exits belong to the agent, not to its World. They are absent from the World
+Spec, and they have no implementation, since naming one concludes the
 conversation. Their names must not collide with World Spec tools.
 
 Input to an agent comes in the form of JSON; it is templated into the agent's
@@ -239,10 +241,9 @@ in a conversation.
 
 Conversations may quiesce: after an initial prompt, tool use invocations, &
 responses from the provider there may be no further messages until another
-**Prompt** is sent. Providers _may_ allow conversations to specify "must use"
-tools to provide **Exit Requirements**. Invoking a tool as an **Exit
-Requirement** concludes the conversation, & the result of that tool invocation
-should not be sent to the provider to continue the conversation.
+**Prompt** is sent. Providers _may_ constrain a reply to a schema (structured
+output), which provides **Exit Requirements**: a reply naming an exit
+concludes the conversation.
 
 Conversations may be "in progress", "inactive", or "concluded". A quiesced
 conversation is "inactive".
@@ -443,7 +444,7 @@ An LLM provider: LM Studio, OpenAI, Anthropic, etc. Requires configuration: a
 base URL, authentication credentials, token limits, model & effort.
 
 An agent names a provider slot, not a provider. The **Image** records what
-each slot requires: tools, for an agent with any, and forced tool choice, for
+each slot requires: tools, for an agent with any, and structured output, for
 an agent with exits. The **Runner** fills each slot with a provider, a
 provider path, and the capabilities it declares.
 

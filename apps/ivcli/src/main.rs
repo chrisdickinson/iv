@@ -249,6 +249,7 @@ async fn echo(mut events: broadcast::Receiver<AgentEvent>) {
                 content,
                 reasoning,
                 tool_calls,
+                ..
             } => {
                 if let Some(reasoning) = reasoning {
                     eprintln!("[{agent}] thinking: {reasoning}");

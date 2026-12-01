@@ -26,6 +26,10 @@ pub enum Message {
         reasoning: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         tool_calls: Vec<ToolCall>,
+        /// The reply as the provider sent it, for providers that need it
+        /// back verbatim. Others ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        native: Option<Native>,
     },
     Tool {
         call_id: String,
@@ -54,6 +58,7 @@ impl Message {
             content: content.into(),
             reasoning: None,
             tool_calls: Vec::new(),
+            native: None,
         }
     }
 
@@ -84,6 +89,16 @@ pub struct ToolCall {
     /// The arguments as parsed JSON. Arguments that fail to parse are kept as
     /// the raw string, so validation reports them to the model.
     pub arguments: Value,
+}
+
+/// An assistant reply in a provider's wire format.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "format", rename_all = "snake_case")]
+pub enum Native {
+    /// Messages API content blocks. Thinking blocks are signed over the
+    /// conversation before them, so a reply rebuilt from `content` and
+    /// `tool_calls` would invalidate them.
+    Anthropic { content: Vec<Value> },
 }
 
 /// A tool as presented to the provider.
