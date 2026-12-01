@@ -29,8 +29,9 @@ const EXIT_ATTEMPTS: usize = 3;
 /// tools until the conversation quiesces, then satisfies the agent's exit
 /// requirement.
 ///
-/// Exit tools are offered only once the conversation has quiesced, alone and
-/// as "must use"; they are never part of the world spec.
+/// Exits are never part of the world spec. Once the conversation has
+/// quiesced, the model concludes with a reply constrained to name one, so it
+/// can't exit early.
 pub struct Facilitator {
     pub(crate) agent: Arc<str>,
     pub(crate) provider: Arc<dyn Provider>,
@@ -38,6 +39,8 @@ pub struct Facilitator {
     pub(crate) spec: WorldSpec,
     pub(crate) binding: WorldBinding,
     pub(crate) exits: Vec<ToolDefinition>,
+    /// Accepts `{"<exit>": <arguments>}` for each exit.
+    pub(crate) conclusion: Schema,
     pub(crate) max_turns: usize,
     pub(crate) services: Services,
 }
@@ -72,12 +75,23 @@ impl Facilitator {
             .filter(|section| !section.is_empty())
             .collect::<Vec<_>>()
             .join("\n\n");
+        let conclusion = Schema::any_of(
+            parts
+                .exits
+                .iter()
+                .map(|exit| {
+                    Schema::object([(exit.name.as_str(), exit.parameters.clone())])
+                        .describe(&exit.description)
+                })
+                .collect(),
+        );
         Ok(Self {
             agent: parts.agent.into(),
             provider: parts.provider,
             system,
             spec,
             binding,
+            conclusion,
             exits: parts.exits,
             max_turns: parts.max_turns,
             services,
@@ -228,7 +242,12 @@ impl Facilitator {
     ) -> anyhow::Result<()> {
         for _ in 0..self.max_turns {
             let response = self
-                .complete(&transcript.messages, &self.spec.tools, ToolChoice::Auto)
+                .complete(
+                    &transcript.messages,
+                    &self.spec.tools,
+                    ToolChoice::Auto,
+                    None,
+                )
                 .await?;
             let calls = response.message.tool_calls().to_vec();
             let silent = matches!(
@@ -286,7 +305,12 @@ impl Facilitator {
             )))
             .await?;
         let response = self
-            .complete(&transcript.messages, &self.spec.tools, ToolChoice::None)
+            .complete(
+                &transcript.messages,
+                &self.spec.tools,
+                ToolChoice::None,
+                None,
+            )
             .await?;
         let calls = response.message.tool_calls().to_vec();
         transcript.push(response.message).await?;
@@ -303,6 +327,7 @@ impl Facilitator {
         messages: &[Message],
         tools: &[ToolDefinition],
         tool_choice: ToolChoice,
+        format: Option<&Schema>,
     ) -> anyhow::Result<Response> {
         let started = Instant::now();
         let response = self
@@ -311,6 +336,7 @@ impl Facilitator {
                 messages,
                 tools,
                 tool_choice,
+                format,
             })
             .await?;
         tracing::info!(
@@ -349,57 +375,97 @@ impl Facilitator {
         }
     }
 
-    /// Offers only the exit tools, as "must use", until the model calls one
-    /// with valid arguments. That call concludes the conversation; its result
-    /// is never sent to the provider.
+    /// Asks for a reply naming an exit and its arguments, constrained to
+    /// [`Self::conclusion`], until one is valid. That reply concludes the
+    /// conversation.
     async fn conclude(&self, transcript: &mut Transcript<'_>) -> anyhow::Result<(String, Value)> {
-        let names = self
-            .exits
-            .iter()
-            .map(|tool| format!("`{}`", tool.name))
-            .collect::<Vec<_>>()
-            .join(", ");
         transcript
-            .push(Message::user(format!(
-                "Conclude by calling one of: {names}."
-            )))
+            .push(Message::user(self.conclusion_prompt()))
             .await?;
         for _ in 0..EXIT_ATTEMPTS {
+            // The world's tools stay declared, so the request extends the
+            // last one and the provider's cache holds.
             let response = self
-                .complete(&transcript.messages, &self.exits, ToolChoice::Required)
+                .complete(
+                    &transcript.messages,
+                    &self.spec.tools,
+                    ToolChoice::None,
+                    Some(&self.conclusion),
+                )
                 .await?;
             let calls = response.message.tool_calls().to_vec();
+            let text = match &response.message {
+                Message::Assistant { content, .. } => content.clone(),
+                _ => String::new(),
+            };
             transcript.push(response.message).await?;
-
-            let mut problems = Vec::new();
-            for call in &calls {
-                let Some(tool) = self.exits.iter().find(|tool| tool.name == call.name) else {
-                    let problem = format!("`{}` is unavailable; call one of: {names}", call.name);
-                    problems.push(ToolResult::error(problem).into_message(call.clone()));
-                    continue;
-                };
-                match tool.parameters.validate(&call.arguments) {
-                    Ok(()) => return Ok((call.name.clone(), call.arguments.clone())),
-                    Err(error) => {
-                        let problem = format!(
-                            "invalid arguments {error}; you sent {}",
-                            clip(&call.arguments.to_string())
-                        );
-                        problems.push(ToolResult::error(problem).into_message(call.clone()));
-                    }
-                }
+            for call in calls {
+                let result = ToolResult::error("tools are unavailable while concluding".to_owned());
+                transcript.push(result.into_message(call)).await?;
             }
-            if calls.is_empty() {
-                problems.push(Message::user(format!("You must call one of: {names}.")));
-            }
-            for message in problems {
-                transcript.push(message).await?;
-            }
+            let problem = match self.exit(&text) {
+                Ok(exit) => return Ok(exit),
+                Err(problem) => problem,
+            };
+            transcript
+                .push(Message::user(format!(
+                    "That reply {problem}. Reply with only the JSON object."
+                )))
+                .await?;
         }
         anyhow::bail!(
             "`{}` did not satisfy its exit requirement in {EXIT_ATTEMPTS} attempts",
             self.agent
         )
+    }
+
+    /// Describes the exits and their arguments. Structured output constrains
+    /// the reply, but not every provider shows the model the schema.
+    fn conclusion_prompt(&self) -> String {
+        let exits = self
+            .exits
+            .iter()
+            .map(|exit| {
+                let arguments = Value::from(exit.parameters.clone());
+                match exit.description.trim() {
+                    "" => format!("- `{}`, with arguments: {arguments}", exit.name),
+                    description => {
+                        format!("- `{}`: {description} Arguments: {arguments}", exit.name)
+                    }
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!(
+            "Conclude: reply with only a JSON object whose one key names an exit below and \
+             whose value is that exit's arguments.\n\n{exits}"
+        )
+    }
+
+    /// Returns the exit `text` names and its arguments, or what's wrong
+    /// with it.
+    fn exit(&self, text: &str) -> Result<(String, Value), String> {
+        let value: Value = serde_json::from_str(text.trim())
+            .map_err(|error| format!("isn't a JSON object ({error})"))?;
+        let Some((name, arguments)) = value
+            .as_object()
+            .filter(|object| object.len() == 1)
+            .and_then(|object| object.iter().next())
+        else {
+            return Err(format!("isn't an object with one key: {}", clip(text)));
+        };
+        let exit = self
+            .exits
+            .iter()
+            .find(|exit| &exit.name == name)
+            .ok_or_else(|| format!("names `{name}`, which isn't an exit"))?;
+        exit.parameters.validate(arguments).map_err(|error| {
+            format!(
+                "has invalid arguments for `{name}` {error}; you sent {}",
+                clip(&arguments.to_string())
+            )
+        })?;
+        Ok((name.clone(), arguments.clone()))
     }
 }
 

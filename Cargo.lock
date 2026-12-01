@@ -1504,6 +1504,7 @@ dependencies = [
  "serde_json",
  "sqlx",
  "thiserror 2.0.21",
+ "tracing",
  "uuid",
 ]
 
@@ -1539,7 +1540,9 @@ dependencies = [
  "ivllm",
  "ratatui",
  "serde_json",
+ "signal-hook",
  "tokio",
+ "unicode-width 0.2.3",
 ]
 
 [[package]]

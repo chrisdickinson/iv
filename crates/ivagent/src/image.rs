@@ -34,13 +34,20 @@ pub const FORMAT: u32 = 1;
 pub enum Capability {
     /// Accepts tool definitions and returns tool calls.
     Tools,
-    /// Can be made to call a tool (`tool_choice=required`), as exits are.
-    ToolChoice,
+    /// Constrains a reply to JSON a schema accepts, as an agent's
+    /// conclusion is.
+    StructuredOutput,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("unknown capability `{0}`; expected `tools` or `tool_choice`")]
-pub struct CapabilityError(String);
+pub enum CapabilityError {
+    #[error("unknown capability `{0}`; expected `tools` or `structured_output`")]
+    Unknown(String),
+    #[error(
+        "`tool_choice` is retired: exits conclude with structured output; declare `structured_output`"
+    )]
+    Retired,
+}
 
 impl FromStr for Capability {
     type Err = CapabilityError;
@@ -48,8 +55,9 @@ impl FromStr for Capability {
     fn from_str(source: &str) -> Result<Self, Self::Err> {
         match source {
             "tools" => Ok(Self::Tools),
-            "tool_choice" => Ok(Self::ToolChoice),
-            other => Err(CapabilityError(other.to_owned())),
+            "structured_output" => Ok(Self::StructuredOutput),
+            "tool_choice" => Err(CapabilityError::Retired),
+            other => Err(CapabilityError::Unknown(other.to_owned())),
         }
     }
 }
@@ -58,7 +66,7 @@ impl fmt::Display for Capability {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Tools => "tools",
-            Self::ToolChoice => "tool_choice",
+            Self::StructuredOutput => "structured_output",
         })
     }
 }

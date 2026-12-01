@@ -18,6 +18,10 @@ ivllm.workspace = true
 ratatui.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+unicode-width.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+signal-hook.workspace = true
 
 [lints]
 workspace = true

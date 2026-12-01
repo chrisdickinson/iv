@@ -92,10 +92,22 @@ impl OpenAiCompatible {
             body.insert("tools".to_owned(), tools);
             let choice = match request.tool_choice {
                 ToolChoice::Auto => "auto",
-                ToolChoice::Required => "required",
                 ToolChoice::None => "none",
             };
             body.insert("tool_choice".to_owned(), json!(choice));
+        }
+        if let Some(schema) = request.format {
+            body.insert(
+                "response_format".to_owned(),
+                json!({
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "reply",
+                        "strict": true,
+                        "schema": Value::from(schema.clone()),
+                    },
+                }),
+            );
         }
         if let Some(max_tokens) = self.config.max_tokens {
             body.insert("max_tokens".to_owned(), json!(max_tokens));
@@ -171,6 +183,7 @@ impl Provider for OpenAiCompatible {
                     .reasoning_content
                     .filter(|reasoning| !reasoning.is_empty()),
                 tool_calls,
+                native: None,
             },
             finish: choice
                 .finish_reason
@@ -215,6 +228,7 @@ fn wire_message(message: &Message, reasoning: bool) -> Value {
             content,
             reasoning: thought,
             tool_calls,
+            ..
         } => {
             let mut wire = json!({"role": "assistant", "content": content});
             if reasoning && let Some(thought) = thought {
@@ -331,6 +345,7 @@ mod tests {
                 name: "now".to_owned(),
                 arguments: json!({}),
             }],
+            native: None,
         };
         let messages = [
             Message::user("one"),
@@ -349,6 +364,7 @@ mod tests {
                 messages: &messages,
                 tools: &[],
                 tool_choice: ToolChoice::Auto,
+                format: None,
             });
             body["messages"]
                 .as_array()

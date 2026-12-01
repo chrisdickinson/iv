@@ -5,7 +5,7 @@
 default_agent "assistant"
 
 // A provider requirement slot, filled by runner.kdl. The build adds what its
-// agents imply: tools, and forced tool choice for agents with exits.
+// agents imply: tools, and structured output for agents with exits.
 provider main
 
 // MARK: Tool profiles

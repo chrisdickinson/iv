@@ -22,6 +22,7 @@ async fn test_remote_tools_attach_and_answer_over_stdio() {
         Message::Assistant {
             content: String::new(),
             reasoning: None,
+            native: None,
             tool_calls: vec![ToolCall {
                 id: "call-1".to_owned(),
                 name: "echo".to_owned(),
@@ -205,6 +206,7 @@ async fn test_drifted_tool_fails_its_calls() {
         Message::Assistant {
             content: String::new(),
             reasoning: None,
+            native: None,
             tool_calls: vec![ToolCall {
                 id: "call-1".to_owned(),
                 name: "drift".to_owned(),
@@ -214,6 +216,7 @@ async fn test_drifted_tool_fails_its_calls() {
         Message::Assistant {
             content: String::new(),
             reasoning: None,
+            native: None,
             tool_calls: vec![ToolCall {
                 id: "call-2".to_owned(),
                 name: "echo".to_owned(),
@@ -327,6 +330,7 @@ async fn test_remote_tools_answer_over_http_with_a_bearer_token() {
         Message::Assistant {
             content: String::new(),
             reasoning: None,
+            native: None,
             tool_calls: vec![ToolCall {
                 id: "call-1".to_owned(),
                 name: "echo".to_owned(),

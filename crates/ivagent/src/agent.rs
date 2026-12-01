@@ -135,7 +135,8 @@ pub struct AgentSpec {
     pub prompt: Text<Template>,
     /// What the agent can use: profiles and other agents.
     pub world: Vec<WorldEntry>,
-    /// The exit requirement: tools the agent must conclude by calling.
+    /// The exit requirement: the agent concludes with one of these, named
+    /// with its arguments.
     pub exits: Vec<ExitSpec>,
     pub max_turns: usize,
 }
@@ -189,7 +190,7 @@ struct FacilitatorArgs {
 
 impl AgentSpec {
     /// Returns what the agent requires of its provider: tools when it has
-    /// any, and forced tool choice when it has exits.
+    /// any, and structured output when it has exits.
     pub fn requirements(&self) -> Vec<Requirement> {
         let mut requirements = Vec::new();
         if !self.world.is_empty() || !self.exits.is_empty() {
@@ -202,7 +203,7 @@ impl AgentSpec {
         }
         if !self.exits.is_empty() {
             requirements.push(Requirement {
-                capability: Capability::ToolChoice,
+                capability: Capability::StructuredOutput,
                 reason: Reason::Exits {
                     agent: self.name.clone(),
                 },

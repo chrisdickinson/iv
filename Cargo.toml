@@ -39,6 +39,9 @@ serde_json = { version = "1.0.154", features = ["preserve_order"] }
 # Hashes harness images, which name their content by SHA-256. Already in the
 # tree through sqlx.
 sha2 = "0.11.2"
+# Raises SIGTSTP safely, so the TUI can suspend on Ctrl+Z. Already in the tree
+# through crossterm.
+signal-hook = "0.3.18"
 sqlx = { version = "0.9.1", default-features = false, features = [
   "chrono",
   "json",
@@ -54,6 +57,9 @@ thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+# Measures chars in terminal cells, for the TUI's input wrapping. Already in
+# the tree through ratatui.
+unicode-width = "0.2.3"
 uuid = { version = "1.29.3", features = ["serde", "v7"] }
 
 [workspace.lints.rust]
