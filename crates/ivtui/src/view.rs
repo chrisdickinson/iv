@@ -3,15 +3,14 @@
 use std::collections::HashMap;
 
 use ivcore::{RecordId, RecordState, RecordView};
-use ivllm::Message;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Paragraph, Wrap};
+use ratatui::widgets::{Block, Paragraph};
 
 use crate::input::Wrapped;
-use crate::{App, Areas, Focus, Item, help};
+use crate::{App, Areas, Focus, help};
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 /// Below this width, only the transcript and input are shown.
@@ -122,8 +121,7 @@ impl App {
         let inner = block.inner(area);
         self.page = usize::from(inner.height.saturating_sub(2)).max(1);
 
-        let paragraph = Paragraph::new(self.transcript_lines()).wrap(Wrap { trim: false });
-        let total = paragraph.line_count(inner.width);
+        let total = self.transcript.measure(inner.width, self.reasoning);
         // Scrolled back, keep the view still as lines arrive below it.
         let (width, seen) = self.seen;
         let mut scroll = self.scroll;
@@ -133,7 +131,6 @@ impl App {
         let bottom = total.saturating_sub(usize::from(inner.height));
         // Clamp, so scrolling forward responds immediately after overshooting.
         let scroll = scroll.min(bottom);
-        let offset = u16::try_from(bottom - scroll).unwrap_or(u16::MAX);
         let block = if scroll > 0 {
             block.title_bottom(
                 Line::from(format!(" ↓ {scroll} more "))
@@ -144,87 +141,12 @@ impl App {
             block
         };
         frame.render_widget(block, area);
-        frame.render_widget(paragraph.scroll((offset, 0)), inner);
+        let window = self
+            .transcript
+            .window(bottom - scroll, usize::from(inner.height));
+        frame.render_widget(window, inner);
         self.seen = (inner.width, total);
         self.scroll = scroll;
-    }
-
-    fn transcript_lines(&self) -> Vec<Line<'_>> {
-        let mut lines = Vec::new();
-        for item in &self.transcript {
-            match item {
-                Item::Note { text, error } => {
-                    let style = if *error {
-                        Style::new().red()
-                    } else {
-                        Style::new().dark_gray()
-                    };
-                    lines.push(Line::styled(format!("· {text}"), style));
-                }
-                Item::Message { agent, message } => self.message_lines(agent, message, &mut lines),
-            }
-            lines.push(Line::default());
-        }
-        lines
-    }
-
-    fn message_lines<'a>(&self, agent: &'a str, message: &'a Message, lines: &mut Vec<Line<'a>>) {
-        match message {
-            Message::System { content } => {
-                let first = content.lines().next().unwrap_or_default();
-                lines.push(
-                    Line::from(format!(
-                        "system: {} ({} chars)",
-                        truncate(first, 60),
-                        content.len()
-                    ))
-                    .dark_gray(),
-                );
-            }
-            Message::User { content } => {
-                lines.push(Line::from("you").cyan().bold());
-                lines.extend(content.lines().map(Line::from));
-            }
-            Message::Assistant {
-                content,
-                reasoning,
-                tool_calls,
-                ..
-            } => {
-                lines.push(Line::from(agent).green().bold());
-                if let Some(reasoning) = reasoning {
-                    if self.reasoning {
-                        lines.extend(
-                            reasoning
-                                .lines()
-                                .map(|line| Line::from(line).dark_gray().italic()),
-                        );
-                    } else {
-                        let preview = reasoning.split_whitespace().collect::<Vec<_>>().join(" ");
-                        lines.push(
-                            Line::from(format!("thinking: {}", truncate(&preview, 100)))
-                                .dark_gray()
-                                .italic(),
-                        );
-                    }
-                }
-                lines.extend(content.lines().map(Line::from));
-                for call in tool_calls {
-                    let arguments = truncate(&call.arguments.to_string(), 200);
-                    lines.push(Line::from(format!("→ {}({arguments})", call.name)).yellow());
-                }
-            }
-            Message::Tool {
-                name,
-                content,
-                error,
-                ..
-            } => {
-                let flat = content.split_whitespace().collect::<Vec<_>>().join(" ");
-                let line = Line::from(format!("← {name}: {}", truncate(&flat, 300)));
-                lines.push(if *error { line.red() } else { line.dark_gray() });
-            }
-        }
     }
 
     fn draw_tree(&mut self, frame: &mut Frame, area: Rect) {
@@ -335,12 +257,5 @@ impl App {
             last.content = trimmed.to_owned().into();
         }
         frame.render_widget(Line::from(spans), area);
-    }
-}
-
-fn truncate(text: &str, limit: usize) -> String {
-    match text.char_indices().nth(limit) {
-        Some((index, _)) => format!("{}…", &text[..index]),
-        None => text.to_owned(),
     }
 }
