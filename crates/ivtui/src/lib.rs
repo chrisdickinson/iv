@@ -18,9 +18,11 @@ use serde_json::json;
 use tokio::sync::{broadcast, mpsc};
 
 use crate::input::Input;
+use crate::transcript::{Item, Transcript};
 
 mod help;
 mod input;
+mod transcript;
 mod tty;
 mod view;
 
@@ -54,7 +56,7 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
         sessions,
         selected: 0,
         session: None,
-        transcript: Vec::new(),
+        transcript: Transcript::default(),
         input: Input::default(),
         focus: Focus::Input,
         running: None,
@@ -102,12 +104,6 @@ struct Areas {
     input: Rect,
 }
 
-#[derive(Clone, Debug)]
-enum Item {
-    Message { agent: String, message: Message },
-    Note { text: String, error: bool },
-}
-
 struct App {
     harness: HarnessHandle,
     store: Arc<dyn ConversationStore>,
@@ -117,7 +113,7 @@ struct App {
     /// Zero selects a new, unsaved session; `n` selects `sessions[n - 1]`.
     selected: usize,
     session: Option<SessionId>,
-    transcript: Vec<Item>,
+    transcript: Transcript,
     input: Input,
     focus: Focus,
     /// The Root Frame of the call in flight.
@@ -412,6 +408,7 @@ impl App {
         self.reload().await?;
         let history = self
             .transcript
+            .items()
             .iter()
             .filter_map(|item| match item {
                 Item::Message {
@@ -426,7 +423,7 @@ impl App {
     }
 
     async fn reload(&mut self) -> anyhow::Result<()> {
-        self.transcript = match self.session {
+        let items = match self.session {
             None => Vec::new(),
             Some(session) => self
                 .store
@@ -439,6 +436,7 @@ impl App {
                 })
                 .collect(),
         };
+        self.transcript.replace(items);
         Ok(())
     }
 
