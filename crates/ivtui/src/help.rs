@@ -1,6 +1,5 @@
-//! Key bindings as the user sees them: the status bar's hints and the help
-//! overlay both come from [`BINDINGS`]. `App::on_key` and `Input::handle`
-//! implement them; keep the table in step with those.
+//! Key bindings as the user sees them, in the help overlay. `App::on_key`
+//! and `Input::handle` implement them; keep [`BINDINGS`] in step with those.
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -8,15 +7,13 @@ use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 
-use crate::Focus;
-
 /// Where a binding applies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Scope {
     Anywhere,
     /// The message input has focus.
     Message,
-    /// Also the message input, but editing keys are too many to hint.
+    /// Also the message input: editing keys, emacs-style.
     Editing,
     /// The sessions list has focus.
     Sessions,
@@ -26,70 +23,59 @@ pub(crate) struct Binding {
     pub(crate) keys: &'static str,
     pub(crate) action: &'static str,
     pub(crate) scope: Scope,
-    /// Whether the status bar hints it.
-    pub(crate) hint: bool,
 }
 
-const fn bind(keys: &'static str, action: &'static str, scope: Scope, hint: bool) -> Binding {
+const fn bind(keys: &'static str, action: &'static str, scope: Scope) -> Binding {
     Binding {
         keys,
         action,
         scope,
-        hint,
     }
 }
 
 use Scope::{Anywhere, Editing, Message, Sessions};
 
-/// Every binding, in the order they're hinted and listed.
+/// Every binding, in the order they're listed.
 pub(crate) const BINDINGS: &[Binding] = &[
-    bind("Enter", "send", Message, true),
-    bind("Alt+Enter", "new line", Message, true),
-    bind("↑/↓", "history", Message, true),
-    bind("Home/End", "scroll to top/bottom, if empty", Message, false),
-    bind("?", "this help, if empty", Message, false),
-    bind("↑/↓", "choose a session", Sessions, true),
-    bind("Enter/Esc", "back to the message", Sessions, true),
-    bind("Tab", "switch focus", Anywhere, true),
-    bind("^N", "new session", Anywhere, true),
-    bind("^O", "next agent", Anywhere, true),
-    bind("^R", "show reasoning", Anywhere, true),
-    bind("PgUp/PgDn", "scroll", Anywhere, true),
-    bind("F1", "help", Anywhere, true),
-    bind("^C", "cancel, clear, or quit", Anywhere, true),
-    bind("Esc", "cancel the call", Anywhere, false),
-    bind("^Z", "suspend", Anywhere, false),
-    bind("^L", "redraw", Anywhere, false),
-    bind("^D/^Q", "quit (^D if empty)", Anywhere, false),
-    bind("F2", "toggle mouse, to select text", Anywhere, false),
-    bind("Wheel", "scroll the pane under it", Anywhere, false),
-    bind("Click", "open session / focus input", Anywhere, false),
-    bind("←/→ ^B/^F", "move by char", Editing, false),
-    bind("Alt+←/→ Alt+B/F", "move by word", Editing, false),
-    bind("Home/End ^A/^E", "line start/end", Editing, false),
-    bind("↑/↓", "move between lines", Editing, false),
-    bind("Shift+Enter ^J", "new line, too", Editing, false),
-    bind("Bksp/Del ^H/^D", "delete char", Editing, false),
-    bind("Alt+Bksp", "delete word", Editing, false),
-    bind("Alt+D", "delete next word", Editing, false),
-    bind("^W", "delete to whitespace", Editing, false),
-    bind("^K/^U", "cut to line end/start", Editing, false),
-    bind("^Y", "paste what was cut", Editing, false),
+    bind("Enter", "send", Message),
+    bind("Alt+Enter", "new line", Message),
+    bind("↑/↓ ^P/^N", "history", Message),
+    bind("^R", "search history", Message),
+    bind("Home/End", "scroll to top/bottom, if empty", Message),
+    bind("?", "this help, if empty", Message),
+    bind("↑/↓", "choose a session", Sessions),
+    bind("Enter/Esc", "back to the message", Sessions),
+    bind("Tab", "switch focus", Anywhere),
+    bind("Alt+N", "new session", Anywhere),
+    bind("^O", "next agent", Anywhere),
+    bind("Alt+R", "show everything", Anywhere),
+    bind("PgUp/PgDn", "scroll", Anywhere),
+    bind("F1", "help", Anywhere),
+    bind("^C", "cancel, clear, or quit", Anywhere),
+    bind("Esc", "cancel the call", Anywhere),
+    bind("^Z", "suspend", Anywhere),
+    bind("^L", "redraw", Anywhere),
+    bind("^D/^Q", "quit (^D if empty)", Anywhere),
+    bind("F2", "toggle mouse, to select text", Anywhere),
+    bind("Wheel", "scroll the pane under it", Anywhere),
+    bind("Click", "open session / focus input", Anywhere),
+    bind("←/→ ^B/^F", "move by char", Editing),
+    bind("Alt+←/→ Alt+B/F", "move by word", Editing),
+    bind("Home/End ^A/^E", "line start/end", Editing),
+    bind("Alt+< Alt+>", "start/end of message", Editing),
+    bind("↑/↓ ^P/^N", "move between lines", Editing),
+    bind("Shift+Enter ^J", "new line, too", Editing),
+    bind("Bksp/Del ^H/^D", "delete char", Editing),
+    bind("Alt+Bksp", "delete word", Editing),
+    bind("Alt+D", "delete next word", Editing),
+    bind("^W", "delete to whitespace", Editing),
+    bind("^K/^U", "cut to line end/start", Editing),
+    bind("^Y", "paste what was cut", Editing),
+    bind("^T", "swap chars", Editing),
+    bind("Alt+U/L/C", "upper/lower/capitalize word", Editing),
+    bind("^_ ^/", "undo", Editing),
+    bind("^R ^G", "search again / give up", Editing),
 ];
-
-/// The status bar's hints for `focus`, most specific first.
-pub(crate) fn hints(focus: Focus) -> impl Iterator<Item = &'static Binding> {
-    let local = match focus {
-        Focus::Input => Message,
-        Focus::Sessions => Sessions,
-    };
-    let hinted = |scope| {
-        BINDINGS
-            .iter()
-            .filter(move |binding| binding.hint && binding.scope == scope)
-    };
-    hinted(local).chain(hinted(Anywhere))
-}
 
 /// Draws every binding in a box over the middle of the screen, in two
 /// columns when they fit, scrolled by `scroll` (clamped) when they don't.
