@@ -123,9 +123,7 @@ impl App {
         let inner = area;
         // Reserve a row for the "more below" indicator when scrolled back.
         let scroll_indicator = self.scroll > 0;
-        let height = usize::from(inner.height)
-            .saturating_sub(usize::from(scroll_indicator))
-            .max(1);
+        let height = usize::from(inner.height).saturating_sub(usize::from(scroll_indicator)).max(1);
         self.page = height;
 
         let total = self.transcript.measure(inner.width, self.reasoning);
@@ -138,24 +136,12 @@ impl App {
         let bottom = total.saturating_sub(height);
         // Clamp, so scrolling forward responds immediately after overshooting.
         let scroll = scroll.min(bottom);
-        let content = Rect::new(
-            inner.x,
-            inner.y,
-            inner.width,
-            u16::try_from(height).unwrap_or(u16::MAX),
-        );
+        let content = Rect::new(inner.x, inner.y, inner.width, u16::try_from(height).unwrap_or(u16::MAX));
         frame.render_widget(self.transcript.window(bottom - scroll, height), content);
         if scroll > 0 {
-            let indicator = Rect::new(
-                inner.x,
-                inner.y + u16::try_from(height).unwrap_or(u16::MAX),
-                inner.width,
-                1,
-            );
+            let indicator = Rect::new(inner.x, inner.y + u16::try_from(height).unwrap_or(u16::MAX), inner.width, 1);
             frame.render_widget(
-                Line::from(format!(" ↓ {scroll} more "))
-                    .right_aligned()
-                    .yellow(),
+                Line::from(format!(" ↓ {scroll} more ")).right_aligned().yellow(),
                 indicator,
             );
         }
@@ -209,21 +195,8 @@ impl App {
     fn draw_input(&mut self, frame: &mut Frame, area: Rect, wrapped: &Wrapped) {
         self.areas.input = area;
         // A single horizontal rule sets the input off from the panes above.
-        let (rule, content) = (
-            Rect::new(area.x, area.y, area.width, 1),
-            Rect::new(
-                area.x,
-                area.y + 1,
-                area.width,
-                area.height.saturating_sub(1),
-            ),
-        );
-        frame.render_widget(
-            Line::from(
-                Span::raw("─".repeat(usize::from(rule.width))).style(self.border(Focus::Input)),
-            ),
-            rule,
-        );
+        let (rule, content) = (Rect::new(area.x, area.y, area.width, 1), Rect::new(area.x, area.y + 1, area.width, area.height.saturating_sub(1)));
+        frame.render_widget(Line::from(Span::raw("─".repeat(usize::from(rule.width))).style(self.border(Focus::Input))), rule);
         if self.input.is_empty() {
             let placeholder = Line::from("Enter sends · Alt+Enter adds a line · F1 for keys");
             frame.render_widget(Paragraph::new(placeholder.dark_gray()), content);
