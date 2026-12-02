@@ -84,3 +84,62 @@ interface command {
         param args "array" items="string" description=#"The program and its arguments, one per item, e.g. ["cargo", "check", "--workspace"]."#
     }
 }
+
+// The Neovim the harness runs in, over its RPC socket. Windows are named by
+// their ids, which stay the same while they're open, and tabs by number.
+interface nvim {
+    config {
+        param root "string" optional=#true description="The directory relative paths resolve against."
+        param socket "string" optional=#true description="Neovim's RPC address; `$NVIM`, which Neovim sets in its terminals, by default."
+    }
+    instructions """
+        You're running in a Neovim terminal, beside the user's editor. Use \
+            `{{tool.windows}}` to see what's open before changing it, and show the user \
+            code by opening it rather than pasting it. Leave the window marked `harness` \
+            (where you're running) alone.
+        """
+    tool windows {
+        description "Lists Neovim's tabs and their windows: each window's id, file, cursor line, and whether it's focused or has unsaved changes."
+    }
+    tool open {
+        description "Opens a file in Neovim, optionally at a line. By default it opens in a split to the right of the focused window, without moving focus."
+        param path "string" description="A path relative to the workspace root."
+        param line "integer" optional=#true description="The line to show, counting from 1."
+        param split "string" optional=#true description="Where to open it: `right` (the default), `below`, or `tab` (a new tab, which becomes current)."
+        param window "integer" optional=#true description="An existing window to show the file in, instead of a split."
+        param focus "boolean" optional=#true description="Whether to move focus to the file's window; false by default."
+    }
+    tool focus {
+        description "Moves Neovim's focus to a window, or to a tab."
+        param window "integer" optional=#true description="The window's id."
+        param tab "integer" optional=#true description="The tab's number, counting from 1."
+    }
+    tool move_tab {
+        description "Moves a tab to another position in Neovim's tab line."
+        param tab "integer" description="The tab's number, counting from 1."
+        param to "integer" description="Its new number."
+    }
+    tool close {
+        description "Closes a Neovim window. A window with the only view of unsaved changes stays open."
+        param window "integer" description="The window's id."
+    }
+    tool read {
+        description "Reads lines from a Neovim buffer as the editor has it, unsaved edits included, with the cursor line and the last visual selection."
+        param path "string" optional=#true description="A path relative to the workspace root; the focused window's buffer by default."
+        param window "integer" optional=#true description="A window whose buffer to read, instead of `path`."
+        param offset "integer" optional=#true description="The first line to read, counting from 1."
+        param limit "integer" optional=#true description="How many lines to read; at most 2000."
+    }
+    tool annotate {
+        description "Adds a note to lines of a file in Neovim, shown as a diagnostic beside the code, until cleared."
+        param path "string" description="A path relative to the workspace root."
+        param line "integer" description="The line to annotate, counting from 1."
+        param end_line "integer" optional=#true description="The last line the note covers, if more than one."
+        param message "string" description="The note."
+        param severity "string" optional=#true description="`error`, `warn`, `info` (the default), or `hint`."
+    }
+    tool clear_annotations {
+        description "Removes notes added with `{{tool.annotate}}`, from one file or from all of them."
+        param path "string" optional=#true description="A path relative to the workspace root; every file by default."
+    }
+}

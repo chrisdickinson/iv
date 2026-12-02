@@ -1,5 +1,5 @@
-//! The message editor: readline-style editing of multi-line text, with
-//! history.
+//! The message editor: emacs/readline-style editing of multi-line text,
+//! with history, incremental history search, and undo.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use unicode_width::UnicodeWidthChar;
@@ -22,6 +22,27 @@ pub(crate) struct Input {
     /// The column Up/Down aim for, kept through a run of them so passing a
     /// short line doesn't lose it.
     goal: Option<usize>,
+    /// The incremental history search under way, after Ctrl+R.
+    search: Option<Search>,
+    /// Text and cursor before each edit, newest last, for Ctrl+_.
+    undo: Vec<(String, usize)>,
+    /// Whether the last edit was typing, so undo takes back a run of typed
+    /// chars at once.
+    typing: bool,
+}
+
+/// How many edits undo remembers.
+const UNDO_LIMIT: usize = 200;
+
+#[derive(Debug)]
+struct Search {
+    query: String,
+    /// The history entry matched, if any.
+    found: Option<usize>,
+    /// Whether the query matches nothing at or before `found`.
+    failed: bool,
+    /// The text and cursor before the search, restored if it's abandoned.
+    saved: (String, usize),
 }
 
 /// The input wrapped to a width.
@@ -41,7 +62,9 @@ impl Input {
         self.text.is_empty()
     }
 
+    /// Clears the input; undo brings it back.
     pub(crate) fn clear(&mut self) {
+        self.remember();
         self.text.clear();
         self.cursor = 0;
         self.browsing = None;
@@ -53,6 +76,25 @@ impl Input {
             self.history.push(sent);
         }
         self.clear();
+        self.undo.clear();
+    }
+
+    /// Inserts pasted text at the cursor, as one edit.
+    pub(crate) fn paste(&mut self, text: &str) {
+        self.remember();
+        self.insert_str(text);
+    }
+
+    /// While searching history, the prompt to show in place of hints.
+    pub(crate) fn search_prompt(&self) -> Option<String> {
+        self.search.as_ref().map(|search| {
+            let failed = if search.failed { "failed " } else { "" };
+            format!("{failed}reverse-i-search: {}", search.query)
+        })
+    }
+
+    pub(crate) fn searching(&self) -> bool {
+        self.search.is_some()
     }
 
     /// Replaces the history, e.g. with a session's earlier messages.
@@ -71,6 +113,36 @@ impl Input {
 
     /// Applies an editing key, returning whether it was one.
     pub(crate) fn handle(&mut self, key: KeyEvent) -> bool {
+        if self.search.is_some()
+            && let Some(handled) = self.search_key(key)
+        {
+            return handled;
+        }
+        let before = (self.text.clone(), self.cursor);
+        let modified = key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let typed = matches!(key.code, KeyCode::Char(_)) && !modified;
+        let undoing = matches!(key.code, KeyCode::Char('_' | '/' | '7'))
+            && key.modifiers.contains(KeyModifiers::CONTROL);
+        if !self.edit(key) {
+            return false;
+        }
+        if undoing {
+            self.typing = false;
+        } else if self.text != before.0 {
+            if !(typed && self.typing) {
+                self.undo.push(before);
+                if self.undo.len() > UNDO_LIMIT {
+                    self.undo.remove(0);
+                }
+            }
+            self.typing = typed;
+        }
+        true
+    }
+
+    fn edit(&mut self, key: KeyEvent) -> bool {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
@@ -81,7 +153,12 @@ impl Input {
         let at = self.cursor;
         match key.code {
             KeyCode::Up if !ctrl && !alt => self.up(browsing, goal),
+            KeyCode::Char('p') if ctrl => self.up(browsing, goal),
             KeyCode::Down if !ctrl && !alt => self.down(browsing, goal),
+            KeyCode::Char('n') if ctrl => self.down(browsing, goal),
+            // Ctrl+_ and Ctrl+/ arrive as Ctrl+7 from most terminals.
+            KeyCode::Char('_' | '/' | '7') if ctrl => self.undo(),
+            KeyCode::Char('r') if ctrl => self.start_search(),
             KeyCode::Char(ch) if !ctrl && !alt => self.insert_str(ch.encode_utf8(&mut [0; 4])),
             KeyCode::Enter if alt || shift => self.insert_str("\n"),
             KeyCode::Char('j') if ctrl => self.insert_str("\n"),
@@ -89,6 +166,8 @@ impl Input {
             KeyCode::Char('b') if alt => self.cursor = self.word_start(),
             KeyCode::Right if ctrl || alt => self.cursor = self.word_end(),
             KeyCode::Char('f') if alt => self.cursor = self.word_end(),
+            KeyCode::Char('<') if alt => self.cursor = 0,
+            KeyCode::Char('>') if alt => self.cursor = self.text.len(),
             KeyCode::Left => self.cursor = self.prev(at),
             KeyCode::Char('b') if ctrl => self.cursor = self.prev(at),
             KeyCode::Right => self.cursor = self.next(at),
@@ -116,6 +195,15 @@ impl Input {
                 self.cut(if start == at { self.prev(at) } else { start }, at);
             }
             KeyCode::Char('y') if ctrl => self.insert_str(&self.kill.clone()),
+            KeyCode::Char('t') if ctrl => self.transpose(),
+            KeyCode::Char('u') if alt => self.recase(|word| word.to_uppercase()),
+            KeyCode::Char('l') if alt => self.recase(|word| word.to_lowercase()),
+            KeyCode::Char('c') if alt => self.recase(|word| {
+                let mut chars = word.chars();
+                chars.next().map_or_else(String::new, |first| {
+                    first.to_uppercase().chain(chars.flat_map(char::to_lowercase)).collect()
+                })
+            }),
             _ => {
                 self.browsing = browsing;
                 self.goal = goal;
@@ -123,6 +211,121 @@ impl Input {
             }
         }
         true
+    }
+
+    // MARK: Search
+
+    fn start_search(&mut self) {
+        self.search = Some(Search {
+            query: String::new(),
+            found: None,
+            failed: false,
+            saved: (self.text.clone(), self.cursor),
+        });
+    }
+
+    /// Handles a key while searching: `Some(handled)` if the search took it,
+    /// or `None` if the key ended the search and should then be applied as
+    /// usual.
+    fn search_key(&mut self, key: KeyEvent) -> Option<bool> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let search = self.search.as_mut()?;
+        match key.code {
+            KeyCode::Char(ch) if !ctrl && !alt => {
+                search.query.push(ch);
+                let from = search.found.map_or(self.history.len(), |found| found + 1);
+                self.find(from);
+            }
+            KeyCode::Backspace => {
+                search.query.pop();
+                self.find(self.history.len());
+            }
+            KeyCode::Char('r') if ctrl => {
+                let from = search.found.unwrap_or(self.history.len());
+                self.find(from);
+            }
+            KeyCode::Char('g' | 'c') if ctrl => {
+                let (text, cursor) = self.search.take()?.saved;
+                self.text = text;
+                self.cursor = cursor;
+            }
+            KeyCode::Esc => {
+                let (text, cursor) = self.search.take()?.saved;
+                self.text = text;
+                self.cursor = cursor;
+            }
+            KeyCode::Enter => self.search = None,
+            _ => {
+                self.search = None;
+                return None;
+            }
+        }
+        Some(true)
+    }
+
+    /// Shows the newest history entry before `from` containing the query.
+    fn find(&mut self, from: usize) {
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        let query = search.query.as_str();
+        if query.is_empty() {
+            search.found = None;
+            search.failed = false;
+            (self.text, self.cursor) = search.saved.clone();
+            return;
+        }
+        let hit = self.history[..from.min(self.history.len())]
+            .iter()
+            .rposition(|entry| entry.contains(query));
+        search.failed = hit.is_none();
+        let Some(hit) = hit else {
+            return;
+        };
+        search.found = Some(hit);
+        self.text = self.history[hit].clone();
+        self.cursor = self.text.find(query).unwrap_or(self.text.len());
+    }
+
+    // MARK: Undo and transforms
+
+    fn remember(&mut self) {
+        if self.undo.last().is_none_or(|(text, _)| *text != self.text) {
+            self.undo.push((self.text.clone(), self.cursor));
+        }
+        self.typing = false;
+    }
+
+    fn undo(&mut self) {
+        if let Some((text, cursor)) = self.undo.pop() {
+            self.text = text;
+            self.cursor = cursor;
+        }
+    }
+
+    /// Swaps the chars either side of the cursor, or the two before it at a
+    /// line's end, and moves past them.
+    fn transpose(&mut self) {
+        let at = self.cursor;
+        let end = if at == self.line_end() { at } else { self.next(at) };
+        let mid = self.prev(end);
+        let start = self.prev(mid);
+        if start == mid || start < self.line_start() {
+            return;
+        }
+        let swapped = format!("{}{}", &self.text[mid..end], &self.text[start..mid]);
+        self.text.replace_range(start..end, &swapped);
+        self.cursor = end;
+    }
+
+    /// Rewrites the text from the cursor to the end of the next word.
+    fn recase(&mut self, change: impl Fn(&str) -> String) {
+        let (start, end) = (self.cursor, self.word_end());
+        let word_start = self.forward_while(start, |ch| !is_word(ch));
+        let changed = change(&self.text[word_start..end]);
+        self.text.replace_range(word_start..end, &changed);
+        self.cursor = word_start + changed.len();
     }
 
     /// Wraps the text into rows of at most `width` columns, breaking anywhere.
@@ -540,6 +743,77 @@ mod tests {
         );
         // An empty kill leaves the buffer alone.
         check("foo|", &[ctrl('w'), ctrl('k'), ctrl('y')], "foo|", "foo");
+    }
+
+    #[test]
+    fn emacs_extras() {
+        check("ab|c", &[ctrl('t')], "acb|", "");
+        check("abc|", &[ctrl('t')], "acb|", "");
+        check("|abc", &[ctrl('t')], "|abc", "");
+        check("a\n|bc", &[ctrl('t')], "a\n|bc", "");
+        check("one |two", &[alt(KeyCode::Char('u'))], "one TWO|", "");
+        check("|  ONE two", &[alt(KeyCode::Char('l'))], "  one| two", "");
+        check("x |hELLO", &[alt(KeyCode::Char('c'))], "x Hello|", "");
+        check("a\nb|c", &[alt(KeyCode::Char('<'))], "|a\nbc", "");
+        check("a|\nbc", &[alt(KeyCode::Char('>'))], "a\nbc|", "");
+        check("ab|c\nd", &[ctrl('n')], "abc\nd|", "");
+        check("abc\nd|", &[ctrl('p')], "a|bc\nd", "");
+    }
+
+    #[test]
+    fn undo_takes_back_runs_of_typing_then_each_edit() {
+        let mut input = input("|");
+        for ch in "foo bar".chars() {
+            input.handle(plain(KeyCode::Char(ch)));
+        }
+        input.handle(ctrl('w'));
+        assert_eq!(shown(&input), "foo |");
+        input.handle(ctrl('_'));
+        assert_eq!(shown(&input), "foo bar|");
+        // Ctrl+/ arrives as Ctrl+7 from most terminals.
+        input.handle(ctrl('7'));
+        assert_eq!(shown(&input), "|");
+        assert!(input.handle(ctrl('_')), "undo with nothing to undo is still a key");
+        input.paste("pasted");
+        input.clear();
+        input.handle(ctrl('_'));
+        assert_eq!(shown(&input), "pasted|");
+        input.handle(ctrl('_'));
+        assert_eq!(shown(&input), "|");
+    }
+
+    #[test]
+    fn reverse_search_finds_older_matches_and_restores_on_cancel() {
+        let mut input = input("dra|ft");
+        input.set_history(vec!["cargo test".into(), "git log".into(), "cargo check".into()]);
+        let typed = |input: &mut Input, text: &str| {
+            for ch in text.chars() {
+                assert!(input.handle(plain(KeyCode::Char(ch))));
+            }
+        };
+        input.handle(ctrl('r'));
+        typed(&mut input, "cargo");
+        assert_eq!(shown(&input), "|cargo check");
+        input.handle(ctrl('r'));
+        assert_eq!(shown(&input), "|cargo test");
+        // Nothing older: the match stays, marked failed.
+        input.handle(ctrl('r'));
+        assert_eq!(shown(&input), "|cargo test");
+        assert_eq!(input.search_prompt().unwrap(), "failed reverse-i-search: cargo");
+        input.handle(ctrl('g'));
+        assert_eq!(shown(&input), "dra|ft");
+        assert!(!input.searching());
+
+        // Another key accepts the match and then applies as usual.
+        input.handle(ctrl('r'));
+        typed(&mut input, "log");
+        assert!(input.handle(plain(KeyCode::Enter)));
+        assert!(!input.searching());
+        assert_eq!(input.text(), "git log");
+        input.handle(ctrl('r'));
+        typed(&mut input, "test");
+        assert!(input.handle(ctrl('e')));
+        assert_eq!(shown(&input), "cargo test|");
     }
 
     #[test]
