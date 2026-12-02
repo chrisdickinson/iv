@@ -61,6 +61,9 @@ pub struct Usage {
 pub enum ProviderError {
     #[error("request to provider failed: {0}")]
     Transport(#[from] reqwest::Error),
+    /// A failure in a provider's SDK that isn't a transport error.
+    #[error("request to provider failed: {0}")]
+    Sdk(String),
     #[error("provider returned {status}: {body}")]
     Status { status: u16, body: String },
     #[error("unexpected response from provider: {0}")]

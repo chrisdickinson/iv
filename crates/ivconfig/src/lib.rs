@@ -20,7 +20,10 @@ use ivagent::{
     LinkFailure, ProfileSpec, ProviderBinding, ProviderPath, Registry, Runtime, Services, Slot,
     Template, Text, WorldEntry,
 };
-use ivllm::{Anthropic, AnthropicConfig, OpenAiCompatible, OpenAiConfig, Provider, SendReasoning};
+use ivllm::{
+    Anthropic, AnthropicConfig, Bedrock, BedrockConfig, OpenAiCompatible, OpenAiConfig, Provider,
+    SendReasoning,
+};
 
 mod parse;
 
@@ -105,6 +108,21 @@ pub enum ProviderKind {
         effort: Option<String>,
         /// Whether declined requests are retried on a fallback model.
         fallbacks: bool,
+    },
+    /// Amazon Bedrock's Converse API. Credentials come from the standard AWS
+    /// chain (environment, profile, SSO, instance metadata).
+    Bedrock {
+        /// A model ID or inference profile.
+        model: String,
+        region: Option<String>,
+        /// The AWS profile to load.
+        profile: Option<String>,
+        max_tokens: Option<u32>,
+        effort: Option<String>,
+        /// Model-specific request fields, e.g. `thinking`.
+        additional_model_request_fields: Option<serde_json::Value>,
+        /// Whether requests mark cache points.
+        cache: bool,
     },
 }
 
@@ -471,6 +489,26 @@ fn build_provider(name: &str, kind: &ProviderKind) -> Result<Arc<dyn Provider>, 
                 max_tokens: *max_tokens,
                 effort: effort.clone(),
                 fallbacks: *fallbacks,
+            },
+        ))),
+        ProviderKind::Bedrock {
+            model,
+            region,
+            profile,
+            max_tokens,
+            effort,
+            additional_model_request_fields,
+            cache,
+        } => Ok(Arc::new(Bedrock::new(
+            name,
+            BedrockConfig {
+                model: model.clone(),
+                region: region.clone(),
+                profile: profile.clone(),
+                max_tokens: *max_tokens,
+                effort: effort.clone(),
+                additional_model_request_fields: additional_model_request_fields.clone(),
+                cache: *cache,
             },
         ))),
     }
@@ -1547,6 +1585,94 @@ agent x {
         assert_eq!(*max_tokens, 16_000);
         assert_eq!(*effort, None);
         assert!(*fallbacks);
+    }
+
+    #[test]
+    fn test_bedrock_provider() {
+        let runner = RunnerConfig::parse(
+            "provider main {\n    kind \"bedrock\"\n    model \"m\"\n}\n",
+            Path::new("runner.kdl"),
+        )
+        .unwrap();
+        let ProviderKind::Bedrock {
+            model,
+            region,
+            profile,
+            max_tokens,
+            effort,
+            additional_model_request_fields,
+            cache,
+        } = &runner.providers["main"].kind
+        else {
+            panic!("{:?}", runner.providers["main"].kind);
+        };
+        assert_eq!(model, "m");
+        assert_eq!(*region, None);
+        assert_eq!(*profile, None);
+        assert_eq!(*max_tokens, None);
+        assert_eq!(*effort, None);
+        assert_eq!(*additional_model_request_fields, None);
+        assert!(!*cache);
+
+        let runner = RunnerConfig::parse(
+            r##"
+provider main {
+    kind "bedrock"
+    model "m"
+    region "us-west-2"
+    profile "dev"
+    max_tokens 8000
+    cache #true
+    additional_model_request_fields #"{"thinking": {"type": "adaptive"}}"#
+}
+"##,
+            Path::new("runner.kdl"),
+        )
+        .unwrap();
+        let ProviderKind::Bedrock {
+            region,
+            profile,
+            max_tokens,
+            additional_model_request_fields,
+            cache,
+            ..
+        } = &runner.providers["main"].kind
+        else {
+            panic!("{:?}", runner.providers["main"].kind);
+        };
+        assert_eq!(region.as_deref(), Some("us-west-2"));
+        assert_eq!(profile.as_deref(), Some("dev"));
+        assert_eq!(*max_tokens, Some(8000));
+        assert_eq!(
+            *additional_model_request_fields,
+            Some(json!({"thinking": {"type": "adaptive"}}))
+        );
+        assert!(*cache);
+    }
+
+    #[test]
+    fn test_bedrock_provider_rejects_foreign_keys_and_bad_fields() {
+        let error = RunnerConfig::parse(
+            "provider main {\n    kind \"bedrock\"\n    model \"m\"\n    api_key_env \"K\"\n}\n",
+            Path::new("runner.kdl"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "parsing `runner.kdl`: line 4: provider `main`: kind `bedrock` doesn't take \
+             `api_key_env`"
+        );
+        let error = RunnerConfig::parse(
+            "provider main {\n    kind \"bedrock\"\n    model \"m\"\n    \
+             additional_model_request_fields \"[1]\"\n}\n",
+            Path::new("runner.kdl"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "parsing `runner.kdl`: line 4: provider `main`: `additional_model_request_fields` \
+             must be a JSON object"
+        );
     }
 
     #[test]
