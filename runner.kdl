@@ -39,6 +39,26 @@ provider main {
 //     effort "medium"
 // }
 
+// Amazon Bedrock's Converse API. Credentials come from the standard AWS chain
+// (AWS_* environment variables, `profile` or AWS_PROFILE, SSO, instance
+// metadata), never from this file. `model` is a model ID or inference profile
+// ID/ARN. `region`, `profile`, `max_tokens`, `effort` and
+// `additional_model_request_fields` (a JSON object of model-specific fields)
+// are optional. `cache #true` marks cache points after the system prompt and
+// the last message, for models that support them.
+//
+// provider main {
+//     kind "bedrock"
+//     capabilities "tools" "structured_output"
+//     region "us-west-2"
+//     model "us.anthropic.claude-opus-5-5-v1:0"
+//     // or an inference profile ARN:
+//     // model "arn:aws:bedrock:us-west-2:123456789012:application-inference-profile/abc123"
+//     path "anthropic:claude:opus-5-5"
+//     cache #true
+//     additional_model_request_fields #"{"thinking": {"type": "adaptive"}}"#
+// }
+
 // An MCP server can implement an interface in place of the built-in one,
 // spawned (`command "npx" "-y" "…"`, with optional `env KEY="…"`) or remote
 // (`mcp "https://…"`, with optional `auth "bearer" env="TOKEN_VAR"`). Its

@@ -300,7 +300,7 @@ fn project(messages: &[Message]) -> (String, Vec<Value>) {
                 flush(&mut projected, &mut user);
                 let blocks = match native {
                     Some(Native::Anthropic { content }) => content.clone(),
-                    None => rebuild(content, tool_calls),
+                    _ => rebuild(content, tool_calls),
                 };
                 if !blocks.is_empty() {
                     projected.push(json!({"role": "assistant", "content": blocks}));

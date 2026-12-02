@@ -99,6 +99,9 @@ pub enum Native {
     /// conversation before them, so a reply rebuilt from `content` and
     /// `tool_calls` would invalidate them.
     Anthropic { content: Vec<Value> },
+    /// Converse content blocks, in Converse's JSON shape. Reasoning is signed
+    /// like Anthropic's thinking.
+    Bedrock { content: Vec<Value> },
 }
 
 /// A tool as presented to the provider.
