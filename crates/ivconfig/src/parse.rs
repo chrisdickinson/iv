@@ -315,6 +315,16 @@ impl Source<'_> {
             .ok_or_else(|| self.error(child, format!("`{key}` must be a non-negative integer")))
     }
 
+    fn child_bool(&self, node: &KdlNode, key: &str) -> Result<Option<bool>, ConfigError> {
+        let Some(child) = self.child(node, key)? else {
+            return Ok(None);
+        };
+        self.value(child)?
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| self.error(child, format!("`{key}` must be #true or #false")))
+    }
+
     fn child_f32(&self, node: &KdlNode, key: &str) -> Result<Option<f32>, ConfigError> {
         let Some(child) = self.child(node, key)? else {
             return Ok(None);
@@ -439,6 +449,18 @@ const KIND_KEYS: &[(&str, &[&str])] = &[
             "max_tokens",
             "effort",
             "fallbacks",
+        ],
+    ),
+    (
+        "bedrock",
+        &[
+            "model",
+            "region",
+            "profile",
+            "max_tokens",
+            "effort",
+            "additional_model_request_fields",
+            "cache",
         ],
     ),
 ];
@@ -571,6 +593,41 @@ impl Source<'_> {
                         ));
                     }
                 },
+            },
+            "bedrock" => ProviderKind::Bedrock {
+                model: self.required_string(node, "model")?,
+                region: self.child_string(node, "region")?,
+                profile: self.child_string(node, "profile")?,
+                max_tokens: self.child_int(node, "max_tokens")?,
+                effort: self.child_string(node, "effort")?,
+                additional_model_request_fields: match self
+                    .child(node, "additional_model_request_fields")?
+                {
+                    None => None,
+                    Some(child) => {
+                        let fields: serde_json::Value = serde_json::from_str(&self.string(child)?)
+                            .map_err(|error| {
+                                self.error(
+                                    child,
+                                    format!(
+                                        "provider `{name}`: `additional_model_request_fields` \
+                                         must be a JSON object: {error}"
+                                    ),
+                                )
+                            })?;
+                        if !fields.is_object() {
+                            return Err(self.error(
+                                child,
+                                format!(
+                                    "provider `{name}`: `additional_model_request_fields` must be \
+                                     a JSON object"
+                                ),
+                            ));
+                        }
+                        Some(fields)
+                    }
+                },
+                cache: self.child_bool(node, "cache")?.unwrap_or(false),
             },
             _ => unreachable!("kinds are checked against `KIND_KEYS`"),
         };
