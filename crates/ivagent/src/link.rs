@@ -102,13 +102,14 @@ impl fmt::Debug for Registry {
 }
 
 impl Registry {
-    /// Returns a registry of the built-ins: the `fs`, `command`, and `time`
-    /// profile factories, and the [`RENDER`] and [`FACILITATOR`] intrinsics.
+    /// Returns a registry of the built-ins: the `fs`, `command`, `nvim`, and
+    /// `time` profile factories, and the [`RENDER`] and [`FACILITATOR`] intrinsics.
     pub fn builtin() -> Self {
         let mut registry = Self::default();
         registry
             .register("fs", tools::fs::provide)
             .register("command", tools::command::provide)
+            .register("nvim", tools::nvim::provide)
             .register("time", tools::time::provide)
             .register_intrinsic(RENDER, agent::render)
             .register_intrinsic(FACILITATOR, agent::facilitator);

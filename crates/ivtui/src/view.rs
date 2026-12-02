@@ -24,16 +24,15 @@ impl App {
         let wrapped = self.input.wrap(usize::from(frame.area().width));
         let rows = wrapped.rows.len().min(INPUT_ROWS);
         let content_rows = rows.max(1);
-        let [main, input, status] = Layout::vertical([
+        let [main, input] = Layout::vertical([
             Constraint::Min(5),
             Constraint::Length(u16::try_from(content_rows + 1).unwrap_or(u16::MAX)),
-            Constraint::Length(1),
         ])
         .areas(frame.area());
         if main.width < NARROW {
-            // Stack the tree beneath the transcript; the sessions list takes
-            // the transcript's place while it has focus.
-            let height = u16::try_from(self.tree.records.len().max(1)).unwrap_or(u16::MAX);
+            // Stack the tree beneath the transcript, while there is one; the
+            // sessions list takes the transcript's place while it has focus.
+            let height = u16::try_from(self.tree.records.len()).unwrap_or(u16::MAX);
             let [top, tree] = Layout::vertical([
                 Constraint::Fill(1),
                 Constraint::Length(height.min(main.height / 3)),
@@ -60,14 +59,13 @@ impl App {
             self.draw_tree(frame, tree);
         }
         self.draw_input(frame, input, &wrapped);
-        self.draw_status(frame, status);
         if let Some(scroll) = &mut self.help {
             help::draw(frame, scroll);
         }
     }
 
     fn border(&self, focus: Focus) -> Style {
-        if self.focus == focus {
+        if self.focused && self.focus == focus {
             Style::new().fg(Color::Cyan)
         } else {
             Style::new().dark_gray()
@@ -96,13 +94,14 @@ impl App {
         }
         self.sessions_offset = self.sessions_offset.min(rows.saturating_sub(height));
 
-        let new = Line::from("+ new session").italic();
+        let new = Line::from("+ new session").dark_gray();
         let lines = std::iter::once(new)
             .chain(self.sessions.iter().map(|session| {
-                Line::from(vec![
-                    Span::raw(session.title.replace(['\n', '\r'], " ")),
-                    Span::raw(format!(" · {}", session.agent)).dark_gray(),
-                ])
+                let mut spans = vec![Span::raw(session.title.replace(['\n', '\r'], " "))];
+                if session.agent != self.default_agent {
+                    spans.push(Span::raw(format!(" · {}", session.agent)).dark_gray());
+                }
+                Line::from(spans)
             }))
             .enumerate()
             .skip(self.sessions_offset)
@@ -126,7 +125,7 @@ impl App {
         let height = usize::from(inner.height).saturating_sub(usize::from(scroll_indicator)).max(1);
         self.page = height;
 
-        let total = self.transcript.measure(inner.width, self.reasoning);
+        let total = self.transcript.measure(inner.width, self.detail);
         // Scrolled back, keep the view still as lines arrive below it.
         let (width, seen) = self.seen;
         let mut scroll = self.scroll;
@@ -183,9 +182,6 @@ impl App {
                 stack.extend(kids.iter().rev().map(|kid| (*kid, depth + 1)));
             }
         }
-        if lines.is_empty() {
-            lines.push(Line::from("idle").dark_gray());
-        }
         let height = usize::from(area.height);
         self.tree_scroll = self.tree_scroll.min(lines.len().saturating_sub(height));
         let scroll = u16::try_from(self.tree_scroll).unwrap_or(u16::MAX);
@@ -194,12 +190,15 @@ impl App {
 
     fn draw_input(&mut self, frame: &mut Frame, area: Rect, wrapped: &Wrapped) {
         self.areas.input = area;
-        // A single horizontal rule sets the input off from the panes above.
-        let (rule, content) = (Rect::new(area.x, area.y, area.width, 1), Rect::new(area.x, area.y + 1, area.width, area.height.saturating_sub(1)));
-        frame.render_widget(Line::from(Span::raw("─".repeat(usize::from(rule.width))).style(self.border(Focus::Input))), rule);
-        if self.input.is_empty() {
-            let placeholder = Line::from("Enter sends · Alt+Enter adds a line · F1 for keys");
-            frame.render_widget(Paragraph::new(placeholder.dark_gray()), content);
+        let (rule, content) = (
+            Rect::new(area.x, area.y, area.width, 1),
+            Rect::new(area.x, area.y + 1, area.width, area.height.saturating_sub(1)),
+        );
+        self.draw_rule(frame, rule);
+        let cursor = if self.input.is_empty() {
+            let hint = Line::from("F1 for keys").dark_gray();
+            frame.render_widget(Paragraph::new(hint), content);
+            Position::new(content.x, content.y)
         } else {
             // Scroll just far enough to show the cursor's row.
             let (column, row) = wrapped.cursor;
@@ -211,47 +210,45 @@ impl App {
                 .map(|row| Line::from(row.as_str()))
                 .collect();
             frame.render_widget(Paragraph::new(lines), content);
-            if self.focus == Focus::Input {
-                let x = u16::try_from(column).unwrap_or(u16::MAX);
-                let y = u16::try_from(row - top).unwrap_or(u16::MAX);
-                frame.set_cursor_position(Position::new(content.x + x, content.y + y));
-            }
-            return;
-        }
-        if self.focus == Focus::Input {
-            frame.set_cursor_position(Position::new(content.x, content.y));
+            let x = u16::try_from(column).unwrap_or(u16::MAX);
+            let y = u16::try_from(row - top).unwrap_or(u16::MAX);
+            Position::new(content.x + x, content.y + y)
+        };
+        if self.focused && self.focus == Focus::Input {
+            frame.set_cursor_position(cursor);
         }
     }
 
-    /// Draws the call state, then as many key hints as fit.
-    fn draw_status(&self, frame: &mut Frame, area: Rect) {
-        let mut spans = vec![match self.running {
-            Some(_) => Span::raw(format!(
-                " {} running · Esc cancels ",
-                SPINNER[self.tick % SPINNER.len()]
-            ))
-            .yellow(),
-            None => Span::raw(" ready ").green(),
-        }];
+    /// The rule above the input carries the status: who the message goes
+    /// to, then, on the right, the search, the call in flight, and the mouse,
+    /// each only while it applies.
+    fn draw_rule(&self, frame: &mut Frame, area: Rect) {
+        let rule = self.border(Focus::Input);
+        let mut right = Vec::new();
+        if let Some(prompt) = self.input.search_prompt() {
+            right.push(Span::raw(format!(" {prompt} ")).cyan());
+        }
+        if self.running.is_some() {
+            let spinner = SPINNER[self.tick % SPINNER.len()];
+            right.push(Span::raw(format!(" {spinner} running · Esc cancels ")).yellow());
+        }
         if !self.mouse {
-            spans.push(Span::raw("mouse off (F2) ").magenta());
+            right.push(Span::raw(" mouse off · F2 ").magenta());
         }
-        let mut width: usize = spans.iter().map(Span::width).sum();
-        for binding in help::hints(self.focus) {
-            let hint = format!("{} {} · ", binding.keys, binding.action);
-            let hint_width = Span::raw(hint.as_str()).width();
-            if width + hint_width > usize::from(area.width) + 2 {
-                break;
-            }
-            width += hint_width;
-            spans.push(Span::raw(hint).dark_gray());
+        if self.detail {
+            right.push(Span::raw(" everything · Alt+R ").dark_gray());
         }
-        // Drop the trailing separator.
-        if let Some(last) = spans.last_mut()
-            && let Some(trimmed) = last.content.strip_suffix(" · ")
-        {
-            last.content = trimmed.to_owned().into();
-        }
+        let left = vec![
+            Span::styled("─ ", rule),
+            Span::raw(self.agent.as_str()).bold(),
+            Span::raw(" "),
+        ];
+        let used: usize = left.iter().chain(&right).map(Span::width).sum();
+        let fill = usize::from(area.width).saturating_sub(used + 1);
+        let mut spans = left;
+        spans.push(Span::styled("─".repeat(fill), rule));
+        spans.extend(right);
+        spans.push(Span::styled("─", rule));
         frame.render_widget(Line::from(spans), area);
     }
 }
