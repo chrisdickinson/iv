@@ -1,7 +1,14 @@
-// runner.kdl: where the harness runs. Relative paths in iv.kdl's profile
-// config resolve against this file's directory, or against `root` if given.
+// runner.kdl: where the harness runs. Relative paths in profile config
+// resolve against this file's directory, or against `root` if given.
 
 database_url "postgres://iv:iv@localhost:54329/iv"
+
+// Configures iv.kdl's profiles by name, with keys from their interface's
+// `config` (its `binding` is the image's). Unconfigured profiles get their
+// defaults: `fs` and `command` profiles default `root` to the runner's root.
+profile deps {
+    root "~/.cargo/registry/src"
+}
 
 // Fills iv.kdl's `main` slot. The image records what the slot requires;
 // linking checks it against `capabilities`.

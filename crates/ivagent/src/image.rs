@@ -24,7 +24,7 @@ use crate::link::{LinkContext, ProviderBinding, Registry};
 use crate::text::ProviderPath;
 
 /// The image format this build writes and reads.
-pub const FORMAT: u32 = 1;
+pub const FORMAT: u32 = 2;
 
 // MARK: Provider slots
 
@@ -123,14 +123,15 @@ pub struct Image {
     pub agents: IndexMap<String, ImageAgent>,
 }
 
-/// A profile in an image: its interface, by name, and what it selects.
+/// A profile in an image: its interface, by name, what it selects, and its
+/// binding. Its configuration is the runner's, supplied at link.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ImageProfile {
     pub interface: String,
     #[serde(default)]
     pub selection: Selection,
     #[serde(default, skip_serializing_if = "Value::is_null")]
-    pub config: Value,
+    pub binding: Value,
 }
 
 /// An agent in an image: its patch, plus the imports the patch uses, so
@@ -168,7 +169,7 @@ impl From<&ProfileSpec> for ImageProfile {
         Self {
             interface: spec.interface.name.clone(),
             selection: spec.selection.clone(),
-            config: spec.config.clone(),
+            binding: spec.binding.clone(),
         }
     }
 }
@@ -236,6 +237,9 @@ pub struct Deployment<'a> {
     pub services: &'a Services,
     /// Providers by the slot each fills.
     pub providers: &'a IndexMap<String, ProviderBinding>,
+    /// Configuration by the profile it's for. A profile without an entry is
+    /// configured with an empty object.
+    pub config: &'a IndexMap<String, Value>,
     /// The directory relative paths in profile config resolve against.
     pub root: &'a Path,
 }
@@ -286,6 +290,8 @@ pub enum LinkProblem {
     },
     #[error("profile `{profile}`: interface `{interface}` isn't in the image")]
     MissingInterface { profile: String, interface: String },
+    #[error("the runner configures profile `{profile}`, which the image doesn't have")]
+    UnknownProfile { profile: String },
     #[error(transparent)]
     Profile(ProfileError),
     #[error("agent `{agent}`: {source}")]
@@ -304,9 +310,10 @@ fn path_suffix(path: &ProviderPath) -> String {
 
 impl Image {
     /// Links the image: binds each slot to the deployment's provider and
-    /// checks its capabilities, links each profile to the factory for its
-    /// interface, then links each agent after the agents it calls. Every
-    /// problem is collected; an agent whose imports failed is skipped.
+    /// checks its capabilities, configures each profile and links it to the
+    /// factory for its interface, then links each agent after the agents it
+    /// calls. Every problem is collected; an agent whose imports failed is
+    /// skipped.
     pub fn link(&self, deployment: Deployment<'_>) -> Result<Runtime, LinkFailure> {
         let image = self.hash();
         let mut problems = Vec::new();
@@ -335,6 +342,13 @@ impl Image {
             .iter()
             .map(|(name, interface)| (name.as_str(), Arc::new(interface.clone())))
             .collect();
+        for profile in deployment.config.keys() {
+            if !self.profiles.contains_key(profile) {
+                problems.push(LinkProblem::UnknownProfile {
+                    profile: profile.clone(),
+                });
+            }
+        }
         let mut profiles = IndexMap::new();
         for (name, profile) in &self.profiles {
             let Some(interface) = interfaces.get(profile.interface.as_str()) else {
@@ -348,7 +362,12 @@ impl Image {
                 name: name.clone(),
                 interface: interface.clone(),
                 selection: profile.selection.clone(),
-                config: profile.config.clone(),
+                binding: profile.binding.clone(),
+                config: deployment
+                    .config
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_else(|| json!({})),
             };
             match deployment.registry.link_profile(&spec, deployment.root) {
                 Ok(linked) => {

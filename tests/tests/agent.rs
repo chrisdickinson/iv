@@ -659,18 +659,12 @@ async fn test_repeated_call_with_same_result_is_flagged() {
         proxy: Arc::new(AllowAll),
     };
     let config = Config::parse(
-        &format!(
-            r#"
-profile files {{
+        r#"
+profile files {
     interface "fs"
     except "write_file" "edit_file" "delete_file"
-    config {{
-        root "{}"
-    }}
-}}
+}
 "#,
-            env!("CARGO_MANIFEST_DIR")
-        ),
         Path::new("iv.kdl"),
     )
     .unwrap();
@@ -682,7 +676,10 @@ profile files {{
         world: World {
             profiles: vec![
                 Registry::builtin()
-                    .link_profile(&config.profiles["files"], Path::new("."))
+                    .link_profile(
+                        &config.profiles["files"],
+                        Path::new(env!("CARGO_MANIFEST_DIR")),
+                    )
                     .unwrap()
                     .instantiate(None, &ProviderPath::default())
                     .unwrap(),
