@@ -326,9 +326,8 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => {
                 if input.contains(at) {
                     self.focus = Focus::Input;
-                } else if sessions.contains(at) && at.y > sessions.y && at.y + 1 < sessions.bottom()
-                {
-                    let row = self.sessions_offset + usize::from(at.y - sessions.y - 1);
+                } else if sessions.contains(at) {
+                    let row = self.sessions_offset + usize::from(at.y - sessions.y);
                     if row <= self.sessions.len() {
                         self.select(row).await?;
                         self.focus = Focus::Input;

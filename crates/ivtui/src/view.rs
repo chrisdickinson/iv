@@ -7,7 +7,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Paragraph};
+use ratatui::widgets::{Block, Borders, Paragraph};
 
 use crate::input::Wrapped;
 use crate::{App, Areas, Focus, help};
@@ -21,20 +21,19 @@ const INPUT_ROWS: usize = 8;
 impl App {
     pub(crate) fn draw(&mut self, frame: &mut Frame) {
         self.areas = Areas::default();
-        let wrapped = self
-            .input
-            .wrap(usize::from(frame.area().width.saturating_sub(2)));
+        let wrapped = self.input.wrap(usize::from(frame.area().width));
         let rows = wrapped.rows.len().min(INPUT_ROWS);
+        let content_rows = rows.max(1);
         let [main, input, status] = Layout::vertical([
             Constraint::Min(5),
-            Constraint::Length(u16::try_from(rows).unwrap_or(1) + 2),
+            Constraint::Length(u16::try_from(content_rows + 1).unwrap_or(u16::MAX)),
             Constraint::Length(1),
         ])
         .areas(frame.area());
         if main.width < NARROW {
             // Stack the tree beneath the transcript; the sessions list takes
             // the transcript's place while it has focus.
-            let height = u16::try_from(self.tree.records.len().max(1) + 2).unwrap_or(u16::MAX);
+            let height = u16::try_from(self.tree.records.len().max(1)).unwrap_or(u16::MAX);
             let [top, tree] = Layout::vertical([
                 Constraint::Fill(1),
                 Constraint::Length(height.min(main.height / 3)),
@@ -46,14 +45,18 @@ impl App {
             }
             self.draw_tree(frame, tree);
         } else {
-            let [sessions, transcript, tree] = Layout::horizontal([
+            let [sessions, divider1, transcript, divider2, tree] = Layout::horizontal([
                 Constraint::Length(28),
+                Constraint::Length(1),
                 Constraint::Fill(1),
+                Constraint::Length(1),
                 Constraint::Length(38),
             ])
             .areas(main);
             self.draw_sessions(frame, sessions);
+            self.draw_divider(frame, divider1, Focus::Sessions);
             self.draw_transcript(frame, transcript);
+            self.draw_divider(frame, divider2, Focus::Input);
             self.draw_tree(frame, tree);
         }
         self.draw_input(frame, input, &wrapped);
@@ -71,14 +74,20 @@ impl App {
         }
     }
 
+    /// Draws a single vertical divider line between two panes. It lights up
+    /// when the pane on its left has focus.
+    fn draw_divider(&self, frame: &mut Frame, area: Rect, focus: Focus) {
+        let block = Block::default()
+            .borders(Borders::LEFT)
+            .border_style(self.border(focus));
+        frame.render_widget(block, area);
+    }
+
     /// Draws the sessions list. Its viewport is `sessions_offset`, which the
     /// wheel moves apart from the selection.
     fn draw_sessions(&mut self, frame: &mut Frame, area: Rect) {
         self.areas.sessions = area;
-        let block = Block::bordered()
-            .title(" sessions ")
-            .border_style(self.border(Focus::Sessions));
-        let height = usize::from(block.inner(area).height).max(1);
+        let height = usize::from(area.height).max(1);
         let rows = self.sessions.len() + 1;
         if std::mem::take(&mut self.reveal) {
             self.sessions_offset = self
@@ -106,20 +115,16 @@ impl App {
                 }
             })
             .collect::<Vec<_>>();
-        frame.render_widget(Paragraph::new(lines).block(block), area);
+        frame.render_widget(Paragraph::new(lines), area);
     }
 
     fn draw_transcript(&mut self, frame: &mut Frame, area: Rect) {
         self.areas.transcript = area;
-        let title = match self.session {
-            Some(_) => format!(" {} ", self.agent),
-            None => format!(" {} · new session ", self.agent),
-        };
-        let block = Block::bordered()
-            .title(title)
-            .border_style(Style::new().dark_gray());
-        let inner = block.inner(area);
-        self.page = usize::from(inner.height.saturating_sub(2)).max(1);
+        let inner = area;
+        // Reserve a row for the "more below" indicator when scrolled back.
+        let scroll_indicator = self.scroll > 0;
+        let height = usize::from(inner.height).saturating_sub(usize::from(scroll_indicator)).max(1);
+        self.page = height;
 
         let total = self.transcript.measure(inner.width, self.reasoning);
         // Scrolled back, keep the view still as lines arrive below it.
@@ -128,23 +133,18 @@ impl App {
         if scroll > 0 && width == inner.width {
             scroll = scroll.saturating_add(total.saturating_sub(seen));
         }
-        let bottom = total.saturating_sub(usize::from(inner.height));
+        let bottom = total.saturating_sub(height);
         // Clamp, so scrolling forward responds immediately after overshooting.
         let scroll = scroll.min(bottom);
-        let block = if scroll > 0 {
-            block.title_bottom(
-                Line::from(format!(" ↓ {scroll} more "))
-                    .right_aligned()
-                    .yellow(),
-            )
-        } else {
-            block
-        };
-        frame.render_widget(block, area);
-        let window = self
-            .transcript
-            .window(bottom - scroll, usize::from(inner.height));
-        frame.render_widget(window, inner);
+        let content = Rect::new(inner.x, inner.y, inner.width, u16::try_from(height).unwrap_or(u16::MAX));
+        frame.render_widget(self.transcript.window(bottom - scroll, height), content);
+        if scroll > 0 {
+            let indicator = Rect::new(inner.x, inner.y + u16::try_from(height).unwrap_or(u16::MAX), inner.width, 1);
+            frame.render_widget(
+                Line::from(format!(" ↓ {scroll} more ")).right_aligned().yellow(),
+                indicator,
+            );
+        }
         self.seen = (inner.width, total);
         self.scroll = scroll;
     }
@@ -186,44 +186,40 @@ impl App {
         if lines.is_empty() {
             lines.push(Line::from("idle").dark_gray());
         }
-        let block = Block::bordered()
-            .title(" activation tree ")
-            .border_style(Style::new().dark_gray());
-        let height = usize::from(block.inner(area).height);
+        let height = usize::from(area.height);
         self.tree_scroll = self.tree_scroll.min(lines.len().saturating_sub(height));
         let scroll = u16::try_from(self.tree_scroll).unwrap_or(u16::MAX);
-        frame.render_widget(Paragraph::new(lines).block(block).scroll((scroll, 0)), area);
+        frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)), area);
     }
 
     fn draw_input(&mut self, frame: &mut Frame, area: Rect, wrapped: &Wrapped) {
         self.areas.input = area;
-        let block = Block::bordered()
-            .title(format!(" message → {} ", self.agent))
-            .border_style(self.border(Focus::Input));
-        let inner = block.inner(area);
+        // A single horizontal rule sets the input off from the panes above.
+        let (rule, content) = (Rect::new(area.x, area.y, area.width, 1), Rect::new(area.x, area.y + 1, area.width, area.height.saturating_sub(1)));
+        frame.render_widget(Line::from(Span::raw("─".repeat(usize::from(rule.width))).style(self.border(Focus::Input))), rule);
         if self.input.is_empty() {
             let placeholder = Line::from("Enter sends · Alt+Enter adds a line · F1 for keys");
-            frame.render_widget(Paragraph::new(placeholder.dark_gray()).block(block), area);
+            frame.render_widget(Paragraph::new(placeholder.dark_gray()), content);
         } else {
             // Scroll just far enough to show the cursor's row.
             let (column, row) = wrapped.cursor;
-            let height = usize::from(inner.height).max(1);
+            let height = usize::from(content.height).max(1);
             let top = (row + 1).saturating_sub(height);
             let lines: Vec<Line> = wrapped.rows[top..]
                 .iter()
                 .take(height)
                 .map(|row| Line::from(row.as_str()))
                 .collect();
-            frame.render_widget(Paragraph::new(lines).block(block), area);
+            frame.render_widget(Paragraph::new(lines), content);
             if self.focus == Focus::Input {
                 let x = u16::try_from(column).unwrap_or(u16::MAX);
                 let y = u16::try_from(row - top).unwrap_or(u16::MAX);
-                frame.set_cursor_position(Position::new(inner.x + x, inner.y + y));
+                frame.set_cursor_position(Position::new(content.x + x, content.y + y));
             }
             return;
         }
         if self.focus == Focus::Input {
-            frame.set_cursor_position(Position::new(inner.x, inner.y));
+            frame.set_cursor_position(Position::new(content.x, content.y));
         }
     }
 
