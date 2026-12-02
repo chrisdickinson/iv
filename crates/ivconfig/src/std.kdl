@@ -1,13 +1,17 @@
 // The prelude: interfaces of the built-in tools, compiled into every
 // configuration. Their implementations live in `ivagent::tools`.
 //
-// Text may substitute `{{tool.<name>}}`, a selected tool's name after
-// renaming, and `{{config.<key>}}`, a value from the profile's config. A
-// tool's own `instructions` are included only when a profile selects it.
+// A profile gives its `binding` in iv.kdl, and it's baked into the image; the
+// runner supplies its `config` in runner.kdl when it links the image. Text
+// may substitute `{{tool.<name>}}`, a selected tool's name after renaming,
+// and `{{binding.<key>}}`, a value from the profile's binding, but not its
+// config, so an image's text doesn't depend on where it runs. A tool's own
+// `instructions` are included only when a profile selects it.
 // Any text may also have children keyed by provider path, e.g.
 // `description "…" { anthropic "…" }`; the argument is the fallback.
 
 interface time {
+    binding
     config
     tool now {
         description "Returns the current local date and time in RFC 3339 format."
@@ -15,8 +19,9 @@ interface time {
 }
 
 interface fs {
+    binding
     config {
-        param root "string" description="The directory the tools are confined to."
+        param root "string" optional=#true description="The directory the tools are confined to; the runner's root by default."
     }
     instructions """
         `{{tool.list_dir}}`, `{{tool.read_file}}`, and `{{tool.search}}` read a \
@@ -66,14 +71,16 @@ interface fs {
 }
 
 interface command {
-    config {
-        param root "string" description="The directory commands run in."
+    binding {
         param allow "array" items="string" description="The prefixes a command must start with, e.g. `cargo check`."
         param timeout_secs "integer" optional=#true description="How long a command may run; 300 by default."
     }
-    instructions "`{{tool.run}}` runs a command in the workspace root. Commands must start with one of: {{config.allow | code | join}}."
+    config {
+        param root "string" optional=#true description="The directory commands run in; the runner's root by default."
+    }
+    instructions "`{{tool.run}}` runs a command in the workspace root. Commands must start with one of: {{binding.allow | code | join}}."
     tool run {
-        description "Runs a command without a shell and returns its exit status and output. Allowed prefixes: {{config.allow | code | join}}."
+        description "Runs a command without a shell and returns its exit status and output. Allowed prefixes: {{binding.allow | code | join}}."
         param args "array" items="string" description=#"The program and its arguments, one per item, e.g. ["cargo", "check", "--workspace"]."#
     }
 }
