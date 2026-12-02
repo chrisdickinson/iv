@@ -49,6 +49,12 @@ profile cargo {
     }
 }
 
+// The Neovim around the harness, when it runs in a `:terminal`; its tools
+// fail with an explanation elsewhere.
+profile nvim {
+    interface "nvim"
+}
+
 // MARK: Agents
 
 agent assistant {
@@ -76,6 +82,7 @@ agent assistant {
         profile "workspace"
         profile "deps" as="deps_*"
         profile "cargo"
+        profile "nvim" as="nvim_*"
         // A subagent: each call is its own root frame in the activation tree.
         agent "researcher"
     }

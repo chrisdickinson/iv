@@ -52,6 +52,7 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
         harness,
         store,
         agents,
+        default_agent: agent.clone(),
         agent,
         sessions,
         selected: 0,
@@ -68,9 +69,10 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
         sessions_offset: 0,
         reveal: true,
         areas: Areas::default(),
-        reasoning: false,
+        detail: false,
         help: None,
         mouse: true,
+        focused: true,
         tick: 0,
     };
     let mut terminal = tty::init(app.mouse)?;
@@ -108,6 +110,8 @@ struct App {
     harness: HarnessHandle,
     store: Arc<dyn ConversationStore>,
     agents: IndexMap<String, Arc<Patch>>,
+    /// The agent new sessions start with; the sessions list names others.
+    default_agent: String,
     agent: String,
     sessions: Vec<Session>,
     /// Zero selects a new, unsaved session; `n` selects `sessions[n - 1]`.
@@ -133,12 +137,16 @@ struct App {
     /// Whether the next draw scrolls the sessions list to the selection.
     reveal: bool,
     areas: Areas,
-    /// Whether reasoning is shown in full.
-    reasoning: bool,
+    /// Whether the transcript shows everything: the system prompt, and
+    /// reasoning, tool calls, and results in full.
+    detail: bool,
     /// While the key help covers the screen, how far it's scrolled.
     help: Option<usize>,
     /// Whether the TUI takes mouse events; off, the terminal selects text.
     mouse: bool,
+    /// Whether the terminal has focus, e.g. among Neovim's windows; out of
+    /// it, the cursor hides.
+    focused: bool,
     tick: usize,
 }
 
@@ -212,8 +220,10 @@ impl App {
             },
             Event::Paste(text) if self.help.is_none() => {
                 self.focus = Focus::Input;
-                self.input.insert_str(&text);
+                self.input.paste(&text);
             }
+            Event::FocusGained => self.focused = true,
+            Event::FocusLost => self.focused = false,
             _ => {}
         }
         Ok(Flow::Continue)
@@ -231,16 +241,21 @@ impl App {
             }
             return Ok(Flow::Continue);
         }
+        // History search takes keys first: Esc and Ctrl+C end it.
+        if self.focus == Focus::Input && self.input.searching() && self.input.handle(key) {
+            return Ok(Flow::Continue);
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
             KeyCode::Char('c') if ctrl => return Ok(self.interrupt()),
             KeyCode::Char('q') if ctrl => return Ok(Flow::Quit),
             KeyCode::Char('d') if ctrl && self.input.is_empty() => return Ok(Flow::Quit),
             KeyCode::Char('z') if ctrl => return Ok(Flow::Suspend),
             KeyCode::Char('l') if ctrl => return Ok(Flow::Redraw),
-            KeyCode::Char('n') if ctrl => self.select(0).await?,
+            KeyCode::Char('n') if alt => self.select(0).await?,
             KeyCode::Char('o') if ctrl => self.cycle_agent(),
-            KeyCode::Char('r') if ctrl => self.reasoning = !self.reasoning,
+            KeyCode::Char('r') if alt => self.detail = !self.detail,
             KeyCode::F(1) => self.help = Some(0),
             KeyCode::F(2) => {
                 self.mouse = !self.mouse;
@@ -442,7 +457,7 @@ impl App {
     fn cycle_agent(&mut self) {
         if self.session.is_some() {
             self.note(
-                "a session keeps its agent; ^N starts a new one".to_owned(),
+                "a session keeps its agent; Alt+N starts a new one".to_owned(),
                 true,
             );
             return;

@@ -2,8 +2,9 @@
 
 use ivllm::Message;
 use ratatui::style::{Style, Stylize};
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 #[derive(Clone, Debug)]
 pub(crate) enum Item {
@@ -17,7 +18,7 @@ pub(crate) enum Item {
 #[derive(Debug, Default)]
 pub(crate) struct Transcript {
     items: Vec<Item>,
-    /// The width and reasoning setting `ends` was measured at.
+    /// The width and detail setting `ends` was measured at.
     measured: (u16, bool),
     /// The wrapped row each measured item ends at, counting from the top.
     /// Items past its length haven't been measured yet.
@@ -38,16 +39,16 @@ impl Transcript {
         self.ends.clear();
     }
 
-    /// Measures the items not yet measured at `width` and `reasoning`, and
+    /// Measures the items not yet measured at `width` and `detail`, and
     /// returns the transcript's height in wrapped rows.
-    pub(crate) fn measure(&mut self, width: u16, reasoning: bool) -> usize {
-        if self.measured != (width, reasoning) {
-            self.measured = (width, reasoning);
+    pub(crate) fn measure(&mut self, width: u16, detail: bool) -> usize {
+        if self.measured != (width, detail) {
+            self.measured = (width, detail);
             self.ends.clear();
         }
         let mut end = self.ends.last().copied().unwrap_or(0);
-        for item in &self.items[self.ends.len()..] {
-            end += wrapped(item.lines(reasoning)).line_count(width);
+        for index in self.ends.len()..self.items.len() {
+            end += wrapped(self.lines(index)).line_count(width);
             self.ends.push(end);
         }
         end
@@ -56,16 +57,25 @@ impl Transcript {
     /// Returns the `height` rows starting `top` rows down, as the last
     /// `measure` wrapped them.
     pub(crate) fn window(&self, top: usize, height: usize) -> Paragraph<'_> {
-        let (_, reasoning) = self.measured;
         let first = self.ends.partition_point(|&end| end <= top);
         let last = (self.ends.partition_point(|&end| end < top + height) + 1)
             .clamp(first, self.ends.len());
         let start = first.checked_sub(1).map_or(0, |item| self.ends[item]);
-        let lines = self.items[first..last]
-            .iter()
-            .flat_map(|item| item.lines(reasoning))
+        let lines = (first..last)
+            .flat_map(|index| self.lines(index))
             .collect::<Vec<_>>();
         wrapped(lines).scroll((u16::try_from(top - start).unwrap_or(u16::MAX), 0))
+    }
+
+    /// Item `index`'s lines at the measured width and detail. How an item
+    /// is set off depends on the shown item before it.
+    fn lines(&self, index: usize) -> Vec<Line<'_>> {
+        let (width, detail) = self.measured;
+        let before = self.items[..index]
+            .iter()
+            .rev()
+            .find(|item| item.shown(detail));
+        self.items[index].lines(before, usize::from(width), detail)
     }
 }
 
@@ -74,10 +84,54 @@ fn wrapped<'a>(lines: Vec<Line<'a>>) -> Paragraph<'a> {
 }
 
 impl Item {
-    /// Returns the item's lines, unwrapped, with the blank line that follows
-    /// it. `reasoning` shows reasoning in full.
-    fn lines(&self, reasoning: bool) -> Vec<Line<'_>> {
+    /// Whether the item draws anything: the system prompt, the same in every
+    /// session, shows only in detail.
+    fn shown(&self, detail: bool) -> bool {
+        detail
+            || !matches!(
+                self,
+                Item::Message {
+                    message: Message::System { .. },
+                    ..
+                }
+            )
+    }
+
+    /// The agent an assistant's turn belongs to, so its tool results and
+    /// later replies run on without a break.
+    fn turn(&self) -> Option<&str> {
+        match self {
+            Item::Message {
+                agent,
+                message: Message::Assistant { .. } | Message::Tool { .. },
+            } => Some(agent),
+            _ => None,
+        }
+    }
+
+    /// Returns the item's lines, unwrapped. A blank line sets off each turn;
+    /// within one, `detail` shows reasoning, tool calls, and their results in
+    /// full, and otherwise each takes at most a row of `width`.
+    fn lines(&self, before: Option<&Item>, width: usize, detail: bool) -> Vec<Line<'_>> {
         let mut lines = Vec::new();
+        if !self.shown(detail) {
+            return lines;
+        }
+        let continues = self.turn().is_some_and(|agent| {
+            before
+                .and_then(Item::turn)
+                .is_some_and(|before| before == agent)
+        });
+        if before.is_some() && !continues {
+            lines.push(Line::default());
+        }
+        let row = |text: &str| -> String {
+            if detail {
+                text.to_owned()
+            } else {
+                fit(text, width)
+            }
+        };
         match self {
             Item::Note { text, error } => {
                 let style = if *error {
@@ -87,84 +141,89 @@ impl Item {
                 };
                 lines.push(Line::styled(format!("· {text}"), style));
             }
-            Item::Message { agent, message } => {
-                message_lines(agent, message, reasoning, &mut lines);
-            }
+            Item::Message { agent, message } => match message {
+                Message::System { content } => {
+                    lines.extend(content.lines().map(|line| Line::from(line).dark_gray()));
+                }
+                Message::User { content } => {
+                    let mut rows = content.lines();
+                    lines.push(Line::from(vec![
+                        Span::raw("› ").cyan().bold(),
+                        Span::raw(rows.next().unwrap_or_default()),
+                    ]));
+                    lines.extend(rows.map(|row| Line::from(format!("  {row}"))));
+                }
+                Message::Assistant {
+                    content,
+                    reasoning,
+                    tool_calls,
+                    ..
+                } => {
+                    // Another agent's turn, e.g. in a session that changed
+                    // agents, is named.
+                    if before.and_then(Item::turn).is_some_and(|other| other != agent) {
+                        lines.push(Line::from(agent.as_str()).green().bold());
+                    }
+                    if let Some(reasoning) = reasoning {
+                        let thought = |line: String| Line::from(line).dark_gray().italic();
+                        if detail {
+                            lines.extend(reasoning.lines().map(|line| thought(line.to_owned())));
+                        } else {
+                            lines.push(thought(row(&flatten(reasoning))));
+                        }
+                    }
+                    lines.extend(content.lines().map(Line::from));
+                    for call in tool_calls {
+                        let text = format!("→ {} {}", call.name, call.arguments);
+                        lines.push(Line::from(row(&text)).yellow());
+                    }
+                }
+                Message::Tool {
+                    name,
+                    content,
+                    error,
+                    ..
+                } => {
+                    let style = if *error {
+                        Style::new().red()
+                    } else {
+                        Style::new().dark_gray()
+                    };
+                    if detail {
+                        lines.push(Line::styled(format!("← {name}"), style));
+                        lines.extend(content.lines().map(|line| Line::styled(line, style)));
+                    } else {
+                        let text = format!("← {name} {}", flatten(content));
+                        lines.push(Line::styled(row(&text), style));
+                    }
+                }
+            },
         }
-        lines.push(Line::default());
         lines
     }
 }
 
-fn message_lines<'a>(
-    agent: &'a str,
-    message: &'a Message,
-    full_reasoning: bool,
-    lines: &mut Vec<Line<'a>>,
-) {
-    match message {
-        Message::System { content } => {
-            let first = content.lines().next().unwrap_or_default();
-            lines.push(
-                Line::from(format!(
-                    "system: {} ({} chars)",
-                    truncate(first, 60),
-                    content.len()
-                ))
-                .dark_gray(),
-            );
-        }
-        Message::User { content } => {
-            lines.push(Line::from("you").cyan().bold());
-            lines.extend(content.lines().map(Line::from));
-        }
-        Message::Assistant {
-            content,
-            reasoning,
-            tool_calls,
-            ..
-        } => {
-            lines.push(Line::from(agent).green().bold());
-            if let Some(reasoning) = reasoning {
-                if full_reasoning {
-                    lines.extend(
-                        reasoning
-                            .lines()
-                            .map(|line| Line::from(line).dark_gray().italic()),
-                    );
-                } else {
-                    let preview = reasoning.split_whitespace().collect::<Vec<_>>().join(" ");
-                    lines.push(
-                        Line::from(format!("thinking: {}", truncate(&preview, 100)))
-                            .dark_gray()
-                            .italic(),
-                    );
-                }
-            }
-            lines.extend(content.lines().map(Line::from));
-            for call in tool_calls {
-                let arguments = truncate(&call.arguments.to_string(), 200);
-                lines.push(Line::from(format!("→ {}({arguments})", call.name)).yellow());
-            }
-        }
-        Message::Tool {
-            name,
-            content,
-            error,
-            ..
-        } => {
-            let flat = content.split_whitespace().collect::<Vec<_>>().join(" ");
-            let line = Line::from(format!("← {name}: {}", truncate(&flat, 300)));
-            lines.push(if *error { line.red() } else { line.dark_gray() });
-        }
-    }
+/// Collapses runs of whitespace, newlines included, to single spaces.
+fn flatten(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn truncate(text: &str, limit: usize) -> String {
-    match text.char_indices().nth(limit) {
-        Some((index, _)) => format!("{}…", &text[..index]),
-        None => text.to_owned(),
+/// Cuts `text` to fit `width` terminal cells, ending in `…` if cut.
+fn fit(text: &str, width: usize) -> String {
+    if text.width() <= width {
+        return text.to_owned();
     }
+    let mut used = 1;
+    let mut out = String::new();
+    for ch in text.chars() {
+        used += ch.width().unwrap_or(0);
+        if used > width {
+            break;
+        }
+        out.push(ch);
+    }
+    out.push('…');
+    out
 }
 
 #[cfg(test)]
@@ -192,6 +251,22 @@ mod tests {
                 reasoning: Some(format!("{prose}\nmore thought")),
                 tool_calls: Vec::new(),
                 native: None,
+            }),
+            message(Message::Assistant {
+                content: String::new(),
+                reasoning: None,
+                tool_calls: vec![ivllm::ToolCall {
+                    id: "1".to_owned(),
+                    name: "read_file".to_owned(),
+                    arguments: serde_json::json!({"path": prose}),
+                }],
+                native: None,
+            }),
+            message(Message::Tool {
+                call_id: "1".to_owned(),
+                name: "read_file".to_owned(),
+                content: format!("{prose}\n{prose}"),
+                error: false,
             }),
             Item::Note {
                 text: prose.clone(),
@@ -222,10 +297,8 @@ mod tests {
                     let total = transcript.measure(width, reasoning);
                     let whole = || {
                         wrapped(
-                            transcript
-                                .items()
-                                .iter()
-                                .flat_map(|item| item.lines(reasoning))
+                            (0..transcript.items().len())
+                                .flat_map(|index| transcript.lines(index))
                                 .collect(),
                         )
                     };

@@ -2,6 +2,7 @@
 
 pub mod command;
 pub mod fs;
+pub mod nvim;
 pub mod patch;
 pub mod time;
 
