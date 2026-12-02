@@ -203,6 +203,16 @@ its calls with an error the model can read.
 
 ---
 
+## Binding
+
+The build-time half of a **Tool Profile**'s parameters: values the harness
+gives in `iv.kdl` (`binding { }`), checked against the **Interface**'s binding
+schema when the **Image** is built, and baked into it. Model-facing text may
+substitute them (`{{binding.<key>}}`), so an image presents the same text
+wherever it runs. Compare **Configuration**.
+
+---
+
 ## Cached Action
 
 A type of action behavior. Returns a stored output for an input it has seen
@@ -214,6 +224,18 @@ before, without executing.
 
 A type of action behavior. Emits on its single output edge, or not at all (a
 gate). Compare to **Router Action**.
+
+---
+
+## Configuration
+
+The link-time half of a **Tool Profile**'s parameters: values a **Runner**
+supplies in `runner.kdl` (`profile <name> { }`), checked against the
+**Interface**'s config schema when it **Link**s the **Image**. They describe
+where the harness runs, such as the directory an `fs` profile is confined to.
+Text can't substitute them. An interface declares each key as either
+**Binding** or configuration, never both, and its implementation receives
+the two as one object.
 
 ---
 
@@ -326,8 +348,8 @@ start targets the hook's successor. Every hook activation is therefore a call.
 ## Image
 
 A harness as data, built from `iv.kdl`: provider slots with their
-requirements, the interfaces its profiles use, its profiles, and its agents'
-patches. Everything external is an **Import**. An image is JSON with a format
+requirements, the interfaces its profiles use, its profiles with their
+**Binding**s, and its agents' patches. Everything external is an **Import**. An image is JSON with a format
 version and the SHA-256 of its content, which names it; a **Runner** checks
 both before linking it.
 
@@ -343,8 +365,8 @@ by name. Agents an agent calls resolve within the image.
 
 ## Interface
 
-A named set of tool definitions plus instructions for their use, with an
-optional schema for the config its profiles supply. It is the spec side of a
+A named set of tool definitions plus instructions for their use, with
+optional schemas for its profiles' **Binding** and **Configuration**. It is the spec side of a
 **Tool Profile**: an implementation, registered under the interface's name,
 must accept every argument each tool's definition allows. The model sees the
 interface's text, never the implementation's.
@@ -367,8 +389,9 @@ against: providers, linked **Tool Profiles**, and other agents' patches.
 ## Link
 
 Resolving an **Image**'s imports when a **Runner** starts: binding each slot
-to a provider and checking its capabilities, building each profile with the
-implementation registered for its interface and checking that it satisfies
+to a provider and checking its capabilities, building each profile, with the
+runner's **Configuration** for it, using the implementation registered for
+its interface and checking that it satisfies
 the interface, then constructing each agent's intrinsics, callees first. Link
 collects every failure; any failure means the image can't run on that runner.
 
@@ -487,9 +510,9 @@ Unlike a **Conditional Action**, a Router always emits.
 ## Runner
 
 The process that links an **Image** and runs root frames. It owns everything
-tied to a deployment (`runner.kdl`): the provider filling each slot, the
-database, credentials, and the directory relative profile paths resolve
-against.
+tied to a deployment (`runner.kdl`): the provider filling each slot, each
+profile's **Configuration**, the database, credentials, and the directory
+relative profile paths resolve against.
 
 ---
 
@@ -644,8 +667,8 @@ attached to the Facilitator, or the tool implementation may have failed.
 ## Tool Profile
 
 A set of tools provided as a bundle, usually sharing a single **Substrate**. A
-profile names an **Interface**, selects some or all of its tools, and supplies
-static config. Its implementation builds only the selected tools. An agent may
+profile names an **Interface**, selects some or all of its tools, and gives
+its **Binding**; the **Runner** supplies its **Configuration**. Its implementation builds only the selected tools. An agent may
 rename a profile's tools where its world uses the profile.
 
 ---

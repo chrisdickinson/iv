@@ -1,6 +1,6 @@
 // iv.kdl: what the harness is. `ivcli build` turns it into an image. Where
-// it runs (the providers, the database, and the directory relative paths in
-// profile config resolve against) lives in runner.kdl.
+// it runs (the providers, the database, each profile's config, and the
+// directory relative paths resolve against) lives in runner.kdl.
 
 default_agent "assistant"
 
@@ -10,7 +10,9 @@ provider main
 
 // MARK: Tool profiles
 // Each names an interface: `fs`, `command`, and `time` come from the prelude
-// (crates/ivconfig/src/std.kdl).
+// (crates/ivconfig/src/std.kdl). A profile's `binding` is baked into the
+// image, and model-facing text may use it; its config (e.g. `root`, which
+// defaults to the runner's root) is the runner's.
 
 profile time {
     interface "time"
@@ -18,9 +20,6 @@ profile time {
 
 profile workspace {
     interface "fs"
-    config {
-        root "."
-    }
 }
 
 // The same directory, read-only. The fs implementation isn't asked for the
@@ -28,25 +27,18 @@ profile workspace {
 profile reader {
     interface "fs"
     except "write_file" "edit_file" "delete_file"
-    config {
-        root "."
-    }
 }
 
 // Dependency sources, read-only, so agents can check a crate's actual API.
-// Renamed with `as=` where it's used.
+// Renamed with `as=` where it's used. Where they live is the runner's say.
 profile deps {
     interface "fs"
     only "list_dir" "read_file" "search"
-    config {
-        root "~/.cargo/registry/src"
-    }
 }
 
 profile cargo {
     interface "command"
-    config {
-        root "."
+    binding {
         allow "cargo check"
         allow "cargo build"
         allow "cargo test"

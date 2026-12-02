@@ -4,3 +4,10 @@ pub mod command;
 pub mod fs;
 pub mod patch;
 pub mod time;
+
+use std::path::PathBuf;
+
+/// The default `root`: `.`, which resolves to the runner's root.
+fn here() -> PathBuf {
+    PathBuf::from(".")
+}

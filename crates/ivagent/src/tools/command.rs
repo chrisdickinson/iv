@@ -19,11 +19,12 @@ use crate::world::ToolImpl;
 /// and the summary.
 const OUTPUT_LIMIT: usize = 24 * 1024;
 
-/// The `command` interface's config.
+/// The `command` interface's binding and configuration.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Settings {
-    /// The directory commands run in.
+    /// The directory commands run in; the runner's root by default.
+    #[serde(default = "crate::tools::here")]
     root: PathBuf,
     /// The prefixes a command must start with, e.g. `"cargo check"`.
     allow: Vec<String>,

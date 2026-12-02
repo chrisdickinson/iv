@@ -7,6 +7,12 @@
 //! where the harness runs: the provider filling each slot, MCP servers
 //! implementing interfaces (`implement`), the database, and the root relative
 //! profile paths resolve against.
+//!
+//! A profile's parameters split the same way. Its *binding* (`binding { }`
+//! in `iv.kdl`) is build-time parameterization, baked into the image and
+//! visible to model-facing text. Its *configuration* (`profile <name> { }`
+//! in `runner.kdl`) is supplied when the runner links the image. Each
+//! interface declares which of its keys are which.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -24,6 +30,7 @@ use ivllm::{
     Anthropic, AnthropicConfig, Bedrock, BedrockConfig, OpenAiCompatible, OpenAiConfig, Provider,
     SendReasoning,
 };
+use serde_json::Value;
 
 mod parse;
 
@@ -70,6 +77,8 @@ pub struct RunnerConfig {
     /// MCP servers by the interface each implements, in place of any
     /// built-in implementation.
     pub implementations: IndexMap<String, Transport>,
+    /// Configuration by profile; see [`RunnerConfig::profile_config`].
+    pub(crate) profiles: parse::RunnerProfiles,
 }
 
 #[derive(Clone, Debug)]
@@ -249,6 +258,12 @@ impl RunnerConfig {
             );
         }
         registry
+    }
+
+    /// Returns the configuration for each profile the runner configures,
+    /// shaped by the config schema `image` gives the profile's interface.
+    pub fn profile_config(&self, image: &Image) -> Result<IndexMap<String, Value>, ConfigError> {
+        self.profiles.config(image)
     }
 
     /// Builds each provider, reading API keys from the environment.
@@ -436,11 +451,13 @@ pub fn assemble(
 ) -> Result<Runtime, ConfigError> {
     let image = build(config)?;
     let providers = runner.providers()?;
+    let profile_config = runner.profile_config(&image)?;
     let registry = runner.registry(registry);
     Ok(image.link(Deployment {
         registry: &registry,
         services,
         providers: &providers,
+        config: &profile_config,
         root: &runner.root,
     })?)
 }
@@ -547,9 +564,11 @@ mod tests {
             r#"
 provider local
 interface shell {
-    config {
-        param root "string"
+    binding {
         param allow "array" items="string"
+    }
+    config {
+        param root "string" optional=#true
     }
     tool run {
         param args "string"
@@ -557,8 +576,7 @@ interface shell {
 }
 profile shell {
     interface "shell"
-    config {
-        root "."
+    binding {
         allow "ls"
     }
 }
@@ -666,9 +684,6 @@ provider local {
 profile reader {
     interface "fs"
     except "write_file" "edit_file" "delete_file"
-    config {
-        root "."
-    }
 }
 "#,
             Path::new("iv.kdl"),
@@ -698,9 +713,6 @@ profile reader {
 profile deps {
     interface "fs"
     only "list_dir" "read_file" "search"
-    config {
-        root "~/.cargo/registry/src"
-    }
 }
 "#,
             Path::new("iv.kdl"),
@@ -734,9 +746,6 @@ profile deps {
             r#"
 profile workspace {
     interface "fs"
-    config {
-        root "."
-    }
 }
 "#,
             Path::new("iv.kdl"),
@@ -766,8 +775,7 @@ profile workspace {
             r#"
 profile cargo {
     interface "command"
-    config {
-        root "."
+    binding {
         allow "cargo check"
         allow "cargo test"
     }
@@ -777,8 +785,8 @@ profile cargo {
         )
         .unwrap();
         assert_eq!(
-            config.profiles["cargo"].config,
-            json!({"root": ".", "allow": ["cargo check", "cargo test"]})
+            config.profiles["cargo"].binding,
+            json!({"allow": ["cargo check", "cargo test"]})
         );
         let linked = Registry::builtin()
             .link_profile(&config.profiles["cargo"], Path::new("."))
@@ -852,9 +860,6 @@ agent a {
 profile reader {
     interface "fs"
     only "read_file" "cat"
-    config {
-        root "."
-    }
 }
 "#,
             Path::new("iv.kdl"),
@@ -868,14 +873,11 @@ profile reader {
     }
 
     #[test]
-    fn test_config_must_conform_to_interface_schema() {
+    fn test_binding_must_conform_to_interface_schema() {
         let error = Config::parse(
             r#"
 profile cargo {
     interface "command"
-    config {
-        root "."
-    }
 }
 "#,
             Path::new("iv.kdl"),
@@ -883,7 +885,7 @@ profile cargo {
         .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "parsing `iv.kdl`: line 2: profile `cargo` has invalid config for interface \
+            "parsing `iv.kdl`: line 2: profile `cargo` has an invalid binding for interface \
              `command` at `$`: missing required property `allow`"
         );
     }
@@ -895,9 +897,6 @@ profile cargo {
 profile one {
     interface "fs"
     only "read_file"
-    config {
-        root "."
-    }
 }
 "#,
             Path::new("iv.kdl"),
@@ -954,7 +953,7 @@ interface clock {
     }
 
     #[test]
-    fn test_schemaless_config_infers_arrays_and_objects() {
+    fn test_schemaless_binding_infers_arrays_and_objects() {
         let config = Config::parse(
             r#"
 interface issues {
@@ -962,7 +961,7 @@ interface issues {
 }
 profile tracker {
     interface "issues"
-    config {
+    binding {
         endpoint "https://example.com"
         label "bug"
         label "p1"
@@ -977,7 +976,7 @@ profile tracker {
         )
         .unwrap();
         assert_eq!(
-            config.profiles["tracker"].config,
+            config.profiles["tracker"].binding,
             json!({
                 "endpoint": "https://example.com",
                 "label": ["bug", "p1"],
@@ -1290,7 +1289,7 @@ provider local {
         assert_eq!(read, image);
         assert_eq!(read.hash(), image.hash());
         let file: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(file["format"], 1);
+        assert_eq!(file["format"], 2);
         assert_eq!(file["hash"], image.hash().to_string());
     }
 
@@ -1308,10 +1307,10 @@ provider local {
     #[test]
     fn test_image_of_another_format_is_rejected() {
         let error =
-            Image::from_json(r#"{"format": 2, "hash": "?", "image": {"next": true}}"#).unwrap_err();
+            Image::from_json(r#"{"format": 1, "hash": "?", "image": {"old": true}}"#).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "the image is format 2; this runner reads format 1"
+            "the image is format 1; this runner reads format 2"
         );
     }
 
@@ -1829,5 +1828,213 @@ implement issues {
         };
         let runtime = assemble(&config, &runner, &services, &Registry::builtin()).unwrap();
         assert!(runtime.agents.contains_key("a"));
+    }
+
+    // MARK: Binding and configuration
+
+    fn services() -> Services {
+        Services {
+            store: Arc::new(MemoryStore::default()),
+            events: tokio::sync::broadcast::channel(1).0,
+            proxy: Arc::new(AllowAll),
+        }
+    }
+
+    fn parse_error(text: &str) -> String {
+        Config::parse(text, Path::new("iv.kdl"))
+            .unwrap_err()
+            .to_string()
+    }
+
+    const HARNESS: &str = r#"
+provider main
+interface hosts {
+    binding {
+        param label "string"
+    }
+    config {
+        param hosts "array" items="string"
+    }
+    tool ping
+}
+profile net {
+    interface "hosts"
+    binding {
+        label "net"
+    }
+}
+profile cargo {
+    interface "command"
+    binding {
+        allow "cargo check"
+    }
+}
+agent a {
+    provider "main"
+    world {
+        profile "cargo"
+    }
+}
+"#;
+
+    fn runner(profiles: &str) -> RunnerConfig {
+        RunnerConfig::parse(
+            &format!(
+                r#"
+provider main {{
+    kind "openai"
+    capabilities "tools" "structured_output"
+    base_url "http://localhost:1234/v1"
+    model "m"
+}}
+{profiles}"#
+            ),
+            Path::new("runner.kdl"),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn test_config_in_iv_kdl_points_to_runner_kdl() {
+        assert_eq!(
+            parse_error("profile cargo {\n    interface \"command\"\n    config {\n    }\n}\n"),
+            "parsing `iv.kdl`: line 3: profile `cargo`: config is the runner's: give it in \
+             runner.kdl as `profile \"cargo\" { … }`, and bind `allow`, `timeout_secs` here in \
+             `binding { }`"
+        );
+        assert_eq!(
+            parse_error(
+                "profile cargo {\n    interface \"command\"\n    binding {\n        root \".\"\n    \
+                 }\n}\n"
+            ),
+            "parsing `iv.kdl`: line 4: profile `cargo`: `root` is config, which the runner \
+             supplies: give it in runner.kdl as `profile \"cargo\" { root … }`"
+        );
+    }
+
+    #[test]
+    fn test_bare_profile_keys_say_where_they_belong() {
+        assert_eq!(
+            parse_error("profile cargo {\n    interface \"command\"\n    allow \"ls\"\n}\n"),
+            "parsing `iv.kdl`: line 3: profile `cargo`: move `allow` into the profile's \
+             `binding { }` block"
+        );
+        assert_eq!(
+            parse_error("profile w {\n    interface \"fs\"\n    root \".\"\n}\n"),
+            "parsing `iv.kdl`: line 3: profile `w`: `root` is config, which the runner \
+             supplies: give it in runner.kdl as `profile \"w\" { root … }`"
+        );
+    }
+
+    #[test]
+    fn test_text_cannot_substitute_config() {
+        assert_eq!(
+            parse_error(
+                "interface net {\n    config {\n        param host \"string\"\n    }\n    \
+                 instructions \"Reach {{config.host}}.\"\n    tool ping\n}\n"
+            ),
+            "parsing `iv.kdl`: line 1: interface `net`: `{{config.host}}`: config is the \
+             runner's, so text can't depend on it; declare the key in `binding` instead"
+        );
+    }
+
+    #[test]
+    fn test_a_key_is_binding_or_config_not_both() {
+        assert_eq!(
+            parse_error(
+                "interface net {\n    binding {\n        param host \"string\"\n    }\n    \
+                 config {\n        param host \"string\"\n    }\n}\n"
+            ),
+            "parsing `iv.kdl`: line 1: interface `net`: `host` is in both `binding` and \
+             `config`; pick one"
+        );
+    }
+
+    #[test]
+    fn test_runner_config_is_shaped_by_the_images_schema() {
+        let image = build(&Config::parse(HARNESS, Path::new("iv.kdl")).unwrap()).unwrap();
+        let config = runner("profile net {\n    hosts \"example.com\"\n}\n")
+            .profile_config(&image)
+            .unwrap();
+        assert_eq!(config["net"], json!({"hosts": ["example.com"]}));
+        assert_eq!(image.profiles["net"].binding, json!({"label": "net"}));
+    }
+
+    #[test]
+    fn test_runner_cannot_configure_a_binding() {
+        let image = build(&Config::parse(HARNESS, Path::new("iv.kdl")).unwrap()).unwrap();
+        let error = runner("profile cargo {\n    allow \"rm\"\n}\n")
+            .profile_config(&image)
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "parsing `runner.kdl`: line 9: profile `cargo`: `allow` is bound by the image (in \
+             iv.kdl's `binding { }`), so the runner can't configure it"
+        );
+    }
+
+    #[test]
+    fn test_link_checks_runner_config() {
+        let config = Config::parse(HARNESS, Path::new("iv.kdl")).unwrap();
+        let mut registry = Registry::builtin();
+        registry.register(
+            "hosts",
+            |_: &ivagent::interface::Request<'_>| Ok(Vec::new()),
+        );
+        let error = assemble(
+            &config,
+            &runner("profile cargo {\n    root 5\n}\nprofile nope {\n    root \".\"\n}\n"),
+            &services(),
+            &registry,
+        )
+        .unwrap_err();
+        let ConfigError::Link(failure) = error else {
+            panic!("{error:?}");
+        };
+        let problems: Vec<String> = failure.problems.iter().map(ToString::to_string).collect();
+        assert_eq!(problems.len(), 3, "{problems:#?}");
+        assert_eq!(
+            problems[0],
+            "the runner configures profile `nope`, which the image doesn't have"
+        );
+        assert!(
+            problems[1].starts_with(
+                "profile `net` has invalid runner config for interface `hosts` at `$`: missing \
+                 required property `hosts`"
+            ),
+            "{problems:#?}"
+        );
+        assert!(
+            problems[2].starts_with(
+                "profile `cargo` has invalid runner config for interface `command` at `$.root`"
+            ),
+            "{problems:#?}"
+        );
+    }
+
+    #[test]
+    fn test_implementation_receives_binding_and_config_as_one() {
+        let config = Config::parse(HARNESS, Path::new("iv.kdl")).unwrap();
+        let image = build(&config).unwrap();
+        let profile_config = runner("profile cargo {\n    root \"/work\"\n}\n")
+            .profile_config(&image)
+            .unwrap();
+        let mut spec = config.profiles["cargo"].clone();
+        spec.config = profile_config["cargo"].clone();
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let mut registry = Registry::builtin();
+        let capture = seen.clone();
+        registry.register(
+            "command",
+            move |request: &ivagent::interface::Request<'_>| {
+                *capture.lock().unwrap() = Some(request.config.clone());
+                tools::command::provide(request)
+            },
+        );
+        registry.link_profile(&spec, Path::new(".")).unwrap();
+        assert_eq!(
+            seen.lock().unwrap().take(),
+            Some(json!({"allow": ["cargo check"], "root": "/work"}))
+        );
     }
 }

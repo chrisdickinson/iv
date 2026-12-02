@@ -24,12 +24,22 @@ use crate::world::{Tool, ToolImpl, ToolProfile};
 
 // MARK: Specs
 
-/// A named set of tool definitions plus instructions, with an optional
-/// config schema.
+/// A named set of tool definitions plus instructions, with optional schemas
+/// for its profiles' binding and configuration.
+///
+/// A profile's parameters come in two kinds. Its *binding* is fixed when the
+/// image is built: `iv.kdl` gives it, the image holds it, and model-facing
+/// text may substitute it. Its *configuration* is supplied by the runner when
+/// it links the image: `runner.kdl` gives it, and text can't see it, so the
+/// same image presents the same text wherever it runs. The two schemas share
+/// no keys, so an implementation receives them as one object.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Interface {
     pub name: String,
-    /// The schema of the config each profile of this interface supplies.
+    /// The schema of the binding each profile of this interface gives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<Schema>,
+    /// The schema of the configuration a runner supplies for each profile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<Schema>,
     /// Instructions for the interface as a whole.
@@ -38,8 +48,8 @@ pub struct Interface {
     pub tools: Vec<ToolSpec>,
 }
 
-/// One tool of an interface. Its text is rendered over the profile's config
-/// and its tools' names: `{{config.<key>}}` and `{{tool.<name>}}`, the
+/// One tool of an interface. Its text is rendered over the profile's binding
+/// and its tools' names: `{{binding.<key>}}` and `{{tool.<name>}}`, the
 /// latter after renaming.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolSpec {
@@ -61,12 +71,16 @@ pub enum Selection {
     Except(Vec<String>),
 }
 
-/// An interface, a selection of its tools, and static config.
+/// An interface, a selection of its tools, its binding, and the runner's
+/// configuration for it.
 #[derive(Clone, Debug)]
 pub struct ProfileSpec {
     pub name: String,
     pub interface: Arc<Interface>,
     pub selection: Selection,
+    /// Given by the harness and baked into the image.
+    pub binding: Value,
+    /// Supplied by the runner at link time; an empty object until then.
     pub config: Value,
 }
 
@@ -79,8 +93,9 @@ impl Interface {
 impl ProfileSpec {
     /// Returns the interface's tools the profile selects, in the interface's
     /// order. Fails if the selection names a tool the interface lacks, if the
-    /// config doesn't conform to the interface's config schema, or if the
-    /// profile's text can't be rendered.
+    /// binding doesn't conform to the interface's binding schema, or if the
+    /// profile's text can't be rendered. The configuration isn't checked:
+    /// it's the runner's, so [`ProfileSpec::check_config`] checks it at link.
     pub fn check(&self) -> Result<Vec<&ToolSpec>, ProfileError> {
         let names = match &self.selection {
             Selection::All => &[][..],
@@ -96,10 +111,10 @@ impl ProfileSpec {
                 tool: unknown.clone(),
             });
         }
-        if let Some(schema) = &self.interface.config {
+        if let Some(schema) = &self.interface.binding {
             schema
-                .validate(&self.config)
-                .map_err(|source| ProfileError::Config {
+                .validate(&self.binding)
+                .map_err(|source| ProfileError::Binding {
                     profile: self.name.clone(),
                     interface: self.interface.name.clone(),
                     source,
@@ -125,6 +140,33 @@ impl ProfileSpec {
             }
         }
         Ok(selected)
+    }
+
+    /// Checks the runner's configuration against the interface's config
+    /// schema.
+    pub fn check_config(&self) -> Result<(), ProfileError> {
+        let Some(schema) = &self.interface.config else {
+            return Ok(());
+        };
+        schema
+            .validate(&self.config)
+            .map_err(|source| ProfileError::Config {
+                profile: self.name.clone(),
+                interface: self.interface.name.clone(),
+                source,
+            })
+    }
+
+    /// Returns the binding and configuration as one object, as the
+    /// implementation receives them. Their schemas share no keys.
+    pub fn settings(&self) -> Value {
+        let mut settings = serde_json::Map::new();
+        for value in [&self.binding, &self.config] {
+            if let Value::Object(object) = value {
+                settings.extend(object.clone());
+            }
+        }
+        Value::Object(settings)
     }
 }
 
@@ -191,6 +233,7 @@ impl<'de> Deserialize<'de> for Rename {
 pub struct Request<'a> {
     /// The selected tools, by their names in the interface.
     pub tools: &'a [&'a str],
+    /// The profile's binding and the runner's configuration, as one object.
     pub config: &'a Value,
     /// The directory relative paths in config resolve against.
     pub base: &'a Path,
@@ -259,12 +302,14 @@ impl Linked {
         base: &Path,
     ) -> Result<Self, ProfileError> {
         let selected = profile.check()?;
+        profile.check_config()?;
         let interface = &profile.interface;
         let names: Vec<&str> = selected.iter().map(|tool| tool.name.as_str()).collect();
+        let settings = profile.settings();
         let provided = factory
             .provide(&Request {
                 tools: &names,
-                config: &profile.config,
+                config: &settings,
                 base,
             })
             .map_err(|source| ProfileError::Factory {
@@ -304,6 +349,7 @@ impl Linked {
     /// interface when attached rather than now.
     pub fn remote(remote: Arc<dyn Remote>, profile: &ProfileSpec) -> Result<Self, ProfileError> {
         let selected = profile.check()?;
+        profile.check_config()?;
         let attachment = Arc::new(Attachment::new(
             profile.name.clone(),
             profile.interface.name.clone(),
@@ -605,7 +651,7 @@ fn texts<'i>(
     texts
 }
 
-/// Renders a profile's templates over its config and its tools' names.
+/// Renders a profile's templates over its binding and its tools' names.
 struct Renderer<'p> {
     profile: &'p ProfileSpec,
     rename: Option<&'p Rename>,
@@ -623,7 +669,7 @@ impl<'p> Renderer<'p> {
             .iter()
             .map(|tool| (tool.name.clone(), Value::String(renderer.name(&tool.name))))
             .collect();
-        renderer.input = json!({"tool": names, "config": profile.config});
+        renderer.input = json!({"tool": names, "binding": profile.binding});
         renderer
     }
 
@@ -654,7 +700,13 @@ pub enum ProfileError {
         interface: String,
         tool: String,
     },
-    #[error("profile `{profile}` has invalid config for interface `{interface}` {source}")]
+    #[error("profile `{profile}` has an invalid binding for interface `{interface}` {source}")]
+    Binding {
+        profile: String,
+        interface: String,
+        source: SchemaError,
+    },
+    #[error("profile `{profile}` has invalid runner config for interface `{interface}` {source}")]
     Config {
         profile: String,
         interface: String,
