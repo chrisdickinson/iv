@@ -146,11 +146,13 @@ async fn main() -> anyhow::Result<()> {
         proxy: Arc::new(AllowAll),
     };
     let providers = runner.providers()?;
+    let profile_config = runner.profile_config(&image)?;
     let registry = runner.registry(&Registry::builtin());
     let runtime = image.link(Deployment {
         registry: &registry,
         services: &services,
         providers: &providers,
+        config: &profile_config,
         root: &runner.root,
     })?;
     tracing::info!(image = %runtime.image, "linked");

@@ -23,11 +23,13 @@ const MATCH_LIMIT: usize = 200;
 /// The longest matching line `search` returns, in characters.
 const LINE_LIMIT: usize = 240;
 
-/// The `fs` interface's config.
+/// The `fs` interface's binding and configuration.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Settings {
-    /// The directory the tools are confined to.
+    /// The directory the tools are confined to; the runner's root by
+    /// default.
+    #[serde(default = "crate::tools::here")]
     root: PathBuf,
 }
 

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use indexmap::{IndexMap, IndexSet};
 use ivagent::mcp::{Auth, Transport};
 use ivagent::{
-    Capability, ExitSpec, Interface, Parameters, ProfileSpec, ProviderPath, Reason, Rename,
+    Capability, ExitSpec, Image, Interface, Parameters, ProfileSpec, ProviderPath, Reason, Rename,
     Requirement, Selection, Slot, Template, Text, ToolSpec, WorldEntry,
 };
 use ivcore::Schema;
@@ -120,9 +120,22 @@ pub(crate) fn runner(text: &str, path: &Path) -> Result<RunnerConfig, ConfigErro
     let mut root = None;
     let mut providers = IndexMap::new();
     let mut implementations = IndexMap::new();
+    let mut profiles = IndexMap::new();
     for node in doc.nodes() {
         match node.name().value() {
             "database_url" => database_url = Some(source.string(node)?),
+            "profile" => {
+                let name = source.name(node)?;
+                if node.entries().len() > 1 {
+                    return Err(source.error(
+                        node,
+                        format!(
+                            "profile `{name}` takes only its name; its config goes in children"
+                        ),
+                    ));
+                }
+                source.insert(&mut profiles, node, "profile", name, node.clone())?;
+            }
             "root" => root = Some(PathBuf::from(source.string(node)?)),
             "provider" => {
                 let name = source.name(node)?;
@@ -140,7 +153,7 @@ pub(crate) fn runner(text: &str, path: &Path) -> Result<RunnerConfig, ConfigErro
                     transport,
                 )?;
             }
-            name @ ("default_agent" | "interface" | "profile" | "agent") => {
+            name @ ("default_agent" | "interface" | "agent") => {
                 return Err(source.error(
                     node,
                     format!("`{name}` describes the harness: it belongs in iv.kdl"),
@@ -156,7 +169,51 @@ pub(crate) fn runner(text: &str, path: &Path) -> Result<RunnerConfig, ConfigErro
         root: root.unwrap_or_default(),
         providers,
         implementations,
+        profiles: RunnerProfiles {
+            path: path.to_owned(),
+            text: text.into(),
+            nodes: profiles,
+        },
     })
+}
+
+/// The runner's `profile` nodes, kept unparsed until the image they
+/// configure gives their schemas.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RunnerProfiles {
+    path: PathBuf,
+    text: Arc<str>,
+    nodes: IndexMap<String, KdlNode>,
+}
+
+impl RunnerProfiles {
+    /// Returns each profile's config, shaped by the schema `image` gives its
+    /// interface. A profile the image lacks is shaped without one, so
+    /// linking reports it.
+    pub(crate) fn config(&self, image: &Image) -> Result<IndexMap<String, Value>, ConfigError> {
+        let source = Source {
+            path: &self.path,
+            text: &self.text,
+        };
+        let mut configs = IndexMap::with_capacity(self.nodes.len());
+        for (name, node) in &self.nodes {
+            let interface = image
+                .profiles
+                .get(name)
+                .and_then(|profile| image.interfaces.get(&profile.interface));
+            let (config, binding) = interface.map_or((None, None), |interface| {
+                (interface.config.as_ref(), interface.binding.as_ref())
+            });
+            source.misplaced(node, binding, |key| {
+                format!(
+                    "profile `{name}`: `{key}` is bound by the image (in iv.kdl's `binding {{ }}`), \
+                     so the runner can't configure it"
+                )
+            })?;
+            configs.insert(name.clone(), source.config_object(node, config)?);
+        }
+        Ok(configs)
+    }
 }
 
 /// A KDL document being parsed, kept to locate errors.
@@ -774,27 +831,33 @@ impl Source<'_> {
         }
         let name = self.name(node)?;
         let owner = format!("interface `{name}`");
+        let mut binding = None;
         let mut config = None;
         let mut tools: Vec<ToolSpec> = Vec::new();
         for child in node.iter_children() {
             match child.name().value() {
-                "config" => {
-                    if config.is_some() {
-                        return Err(self.error(child, format!("{owner} has two `config` blocks")));
+                block @ ("binding" | "config") => {
+                    let slot = if block == "binding" {
+                        &mut binding
+                    } else {
+                        &mut config
+                    };
+                    if slot.is_some() {
+                        return Err(self.error(child, format!("{owner} has two `{block}` blocks")));
                     }
-                    let owner = format!("{owner} config");
+                    let owner = format!("{owner} {block}");
                     self.only_params(child, &owner)?;
                     let parameters = self.params(child, &owner)?;
                     if !parameters.descriptions.is_empty() {
                         return Err(self.error(
                             child,
                             format!(
-                                "{owner}: config descriptions aren't model-facing, so they take \
+                                "{owner}: {block} descriptions aren't model-facing, so they take \
                                  no variants"
                             ),
                         ));
                     }
-                    config = Some(parameters.schema);
+                    *slot = Some(parameters.schema);
                 }
                 "instructions" => {}
                 "tool" => {
@@ -812,8 +875,22 @@ impl Source<'_> {
                 }
             }
         }
+        if let (Some(Kind::Object(bound)), Some(Kind::Object(configured))) = (
+            binding.as_ref().map(|schema: &Schema| &schema.kind),
+            config.as_ref().map(|schema: &Schema| &schema.kind),
+        ) && let Some(key) = bound
+            .properties
+            .keys()
+            .find(|key| configured.properties.contains_key(*key))
+        {
+            return Err(self.error(
+                node,
+                format!("{owner}: `{key}` is in both `binding` and `config`; pick one"),
+            ));
+        }
         let interface = Interface {
             name,
+            binding,
             config,
             instructions: self.child_template(node, "instructions", &owner)?,
             tools,
@@ -845,8 +922,9 @@ impl Source<'_> {
         })
     }
 
-    /// Checks that the interface's text substitutes only its own tools and,
-    /// when it declares a config schema, only keys of that schema.
+    /// Checks that the interface's text substitutes only its own tools and
+    /// its binding, and, when it declares a binding schema, only keys of
+    /// that schema. Config is the runner's, so text can't substitute it.
     fn check_substitutions(
         &self,
         node: &KdlNode,
@@ -862,7 +940,7 @@ impl Source<'_> {
                     .flat_map(|tool| std::iter::once(&tool.description).chain(&tool.instructions)),
             )
             .flat_map(Text::values);
-        let keys = match interface.config.as_ref().map(|schema| &schema.kind) {
+        let keys = match interface.binding.as_ref().map(|schema| &schema.kind) {
             Some(Kind::Object(object)) => Some(&object.properties),
             _ => None,
         };
@@ -873,11 +951,15 @@ impl Source<'_> {
                     .tool(tool)
                     .is_none()
                     .then(|| format!("`{{{{{shown}}}}}` names a tool the interface lacks")),
-                [scope, key, ..] if scope == "config" => keys
+                [scope, key, ..] if scope == "binding" => keys
                     .is_some_and(|keys| !keys.contains_key(key))
-                    .then(|| format!("`{{{{{shown}}}}}` names a key its config lacks")),
+                    .then(|| format!("`{{{{{shown}}}}}` names a key its binding lacks")),
+                [scope, ..] if scope == "config" => Some(format!(
+                    "`{{{{{shown}}}}}`: config is the runner's, so text can't depend on it; \
+                     declare the key in `binding` instead"
+                )),
                 _ => Some(format!(
-                    "`{{{{{shown}}}}}` must be `{{{{tool.<name>}}}}` or `{{{{config.<key>}}}}`"
+                    "`{{{{{shown}}}}}` must be `{{{{tool.<name>}}}}` or `{{{{binding.<key>}}}}`"
                 )),
             };
             if let Some(problem) = problem {
@@ -898,18 +980,52 @@ impl Source<'_> {
         interfaces: &IndexMap<String, Arc<Interface>>,
     ) -> Result<ProfileSpec, ConfigError> {
         let owner = format!("profile `{name}`");
+        // The interface, if it's known, says where a misplaced key belongs.
+        let named = self
+            .child_string(node, "interface")?
+            .and_then(|interface| interfaces.get(&interface));
+        let keys = |schema: fn(&Interface) -> Option<&Schema>| -> Vec<String> {
+            match named
+                .and_then(|interface| schema(interface))
+                .map(|schema| &schema.kind)
+            {
+                Some(Kind::Object(object)) => object.properties.keys().cloned().collect(),
+                _ => Vec::new(),
+            }
+        };
+        let bound = keys(|interface| interface.binding.as_ref());
+        let configured = keys(|interface| interface.config.as_ref());
         for child in node.iter_children() {
             let retired = match child.name().value() {
-                "interface" | "only" | "except" | "config" => continue,
+                "interface" | "only" | "except" | "binding" => continue,
+                "config" => format!(
+                    "config is the runner's: give it in runner.kdl as `profile \"{name}\" {{ … }}`{}",
+                    if bound.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            ", and bind {} here in `binding {{ }}`",
+                            bound
+                                .iter()
+                                .map(|key| format!("`{key}`"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    }
+                ),
                 "kind" => "`kind` is now `interface`, e.g. `interface \"fs\"`".to_owned(),
                 "write" => "`write` is retired; select tools with `only` or `except`".to_owned(),
                 "prefix" => format!(
                     "`prefix` is retired; rename tools where an agent uses the profile, e.g. \
                      `world {{ profile \"{name}\" as=\"deps_*\" }}`"
                 ),
-                key @ ("root" | "allow" | "timeout_secs") => {
-                    format!("move `{key}` into the profile's `config {{ }}` block")
+                key if bound.iter().any(|bound| bound == key) => {
+                    format!("move `{key}` into the profile's `binding {{ }}` block")
                 }
+                key if configured.iter().any(|configured| configured == key) => format!(
+                    "`{key}` is config, which the runner supplies: give it in runner.kdl as \
+                     `profile \"{name}\" {{ {key} … }}`"
+                ),
                 "agent" | "description" => "agent profiles are retired; list the agent in a \
                                             world instead, e.g. `world { agent \"researcher\" }`"
                     .to_owned(),
@@ -932,26 +1048,55 @@ impl Source<'_> {
                 return Err(self.error(except, format!("{owner} has both `only` and `except`")));
             }
         };
-        let config = match self.child(node, "config")? {
+        let binding = match self.child(node, "binding")? {
             None => Value::Object(Map::new()),
-            Some(config) => {
-                if !config.entries().is_empty() {
-                    return Err(self.error(config, format!("{owner}: `config` takes no arguments")));
+            Some(binding) => {
+                if !binding.entries().is_empty() {
+                    return Err(
+                        self.error(binding, format!("{owner}: `binding` takes no arguments"))
+                    );
                 }
-                self.config_object(config, interface.config.as_ref())?
+                self.misplaced(binding, interface.config.as_ref(), |key| {
+                    format!(
+                        "{owner}: `{key}` is config, which the runner supplies: give it in \
+                         runner.kdl as `profile \"{name}\" {{ {key} … }}`"
+                    )
+                })?;
+                self.config_object(binding, interface.binding.as_ref())?
             }
         };
         let profile = ProfileSpec {
             name: name.to_owned(),
             interface: interface.clone(),
             selection,
-            config,
+            binding,
+            config: Value::Object(Map::new()),
         };
         profile.check().map_err(|error| self.error(node, error))?;
         Ok(profile)
     }
 
-    /// Converts a config block's children to a JSON object. With a schema,
+    /// Rejects a child of `node` that `other`, the schema of the other kind
+    /// of profile parameter, declares, with `message`.
+    fn misplaced(
+        &self,
+        node: &KdlNode,
+        other: Option<&Schema>,
+        message: impl Fn(&str) -> String,
+    ) -> Result<(), ConfigError> {
+        let Some(Kind::Object(other)) = other.map(|schema| &schema.kind) else {
+            return Ok(());
+        };
+        match node
+            .iter_children()
+            .find(|child| other.properties.contains_key(child.name().value()))
+        {
+            Some(child) => Err(self.error(child, message(child.name().value()))),
+            None => Ok(()),
+        }
+    }
+
+    /// Converts a binding or config block's children to a JSON object. With a schema,
     /// each key's schema decides its shape: an array collects every argument
     /// of every node with that name, so a single `allow` node still makes an
     /// array, and an object takes its node's children. Without one, a key
