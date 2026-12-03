@@ -9,6 +9,14 @@ use ivllm::{FinishReason, Message, Provider, ProviderError, Request, Response, T
 
 pub mod mcp;
 
+/// Returns an empty directory named for `name`, unique to this process.
+#[track_caller]
+pub fn scratch(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("iv-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
 /// What a [`ScriptedProvider`] received in one request.
 #[derive(Clone, Debug)]
 pub struct Seen {

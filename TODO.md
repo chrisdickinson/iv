@@ -68,7 +68,10 @@ the answer follows the arrow.
   - [ ] How do tool implementations / MCP Servers / Substrates receive credentials?
   - [ ] Scoping: per harness, patch, agent, world binding, or root frame? (v1: attach uses one scope per runner, `Scope::Runner`)
     - [ ] Record the attach scope on root frames once there's more than one
-  - [ ] OAuth for MCP servers: discovery, client registration, the interactive flow, refresh (v1: `auth "bearer"` only)
+  - [x] OAuth for MCP servers: discovery, client registration, the interactive flow, refresh → `auth "oauth"`: RFC 9728/8414 discovery (falling back to the server's origin as issuer), dynamic registration or a configured `client_id`, PKCE through a loopback redirect, refresh and step-up; grants saved per resource under `$IV_STATE_DIR/oauth`; `iv login` authorizes ahead of a run
+    - [ ] Client ID metadata documents iv hosts itself (a configured `https` `client_id` works today)
+    - [ ] Grants are per runner; they should follow the attach scope once there's more than one
+    - [ ] A TUI prompt for authorization (today a lazy attach opens the browser and logs the URL)
   - [ ] Keep secrets out of persisted Activation Records, conversations, and traces
   - [ ] Can a subagent inherit or narrow its caller's credentials?
   - [ ] Rotation and revocation for durable, long-running trees
