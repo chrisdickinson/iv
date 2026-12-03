@@ -220,6 +220,23 @@ before, without executing.
 
 ---
 
+## Call Action
+
+An **Intrinsic** that invokes one tool of a **World**'s **Tool Profile**
+directly, with no model in the loop. It names the world, the profile, and the
+tool by its **Interface** name, before any renaming; the profile must select
+it. Its input schema is the tool's parameters, so the edges into it are
+checked when the patch is built.
+
+It is a **Router Action** with two outputs: `success`, carrying the tool's
+result, and `error`, carrying `{error}` when the invocation fails. A failed
+invocation is therefore not a failure of the call, and a patch may handle it.
+No **Proxy** reviews the call: it was written into the patch, not chosen by a
+model. A remote profile attaches first, and an attach failure fails the call,
+as it would for a **Facilitator**.
+
+---
+
 ## Conditional Action
 
 A type of action behavior. Emits on its single output edge, or not at all (a
@@ -381,12 +398,12 @@ description is the agent's `description`. Its implementation calls the agent.
 
 An action implemented directly in code rather than by an internal patch. It
 declares its input schema, outputs, and behavior, and runs as a task when
-activated. The Facilitator is an intrinsic.
+activated. The Facilitator and the **Call Action** are intrinsics.
 
-A patch that is data names its intrinsics, e.g. `iv:render` and
-`iv:facilitator`, with their arguments as JSON. Linking looks each name up in
-a registry and constructs the intrinsic from its arguments and what it links
-against: providers and linked **Worlds**.
+A patch that is data names its intrinsics, e.g. `iv:render`,
+`iv:facilitator`, and `iv:call`, with their arguments as JSON. Linking looks
+each name up in a registry and constructs the intrinsic from its arguments
+and what it links against: providers and linked **Worlds**.
 
 ---
 
