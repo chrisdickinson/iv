@@ -483,11 +483,23 @@ held, and edges. Linking a spec builds the patch; a patch whose intrinsics
 were all linked by name serializes back to its spec. A patch with an
 intrinsic built in code isn't data.
 
+The harness writes patches in `iv.kdl` (`patch <name> { }`), beside its
+agents, and the **Image** holds them as specs. Each node lists its
+**Outputs** as children, each naming the nodes it goes to (`success "ask"`;
+several names start a thread for each). Node kinds: `hook` and `terminal`,
+with `param` schemas; `call`, a **Call Action**; `render`, an **Intrinsic**
+(`iv:object`) that renders a template per `field` into an object of strings;
+`agent <id> "<agent>"`, the agent's internal patch, whose outputs are its
+exits; and the joins `wait` and `select`. Edges are type-checked when the
+image is linked.
+
 ---
 
 ## Prompt
 
-Text sent to an agent to start (or continue) a conversation loop.
+Text sent to an agent to start (or continue) a conversation loop. It is a
+template: `{{path}}` substitutes a value of the agent's input, and `{{.}}`
+the whole input.
 
 ---
 

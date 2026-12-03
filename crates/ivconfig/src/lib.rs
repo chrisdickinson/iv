@@ -28,10 +28,11 @@ use ivagent::interface::ProfileError;
 use ivagent::mcp::oauth::Browser;
 use ivagent::mcp::{McpServer, Transport};
 use ivagent::{
-    AgentSpec, Capability, Deployment, ExitSpec, Image, ImageAgent, ImageProfile, Interface,
-    LinkFailure, ProfileSpec, ProviderBinding, ProviderPath, Registry, Runtime, Services, Slot,
-    Template, Text, WorldConfig,
+    AgentSpec, CALL, CallArgs, Capability, Deployment, ExitSpec, Image, ImageAgent, ImageProfile,
+    Interface, LinkFailure, OBJECT, ObjectArgs, ProfileSpec, ProviderBinding, ProviderPath,
+    Registry, Runtime, START, Services, Slot, Template, Text, WorldConfig,
 };
+use ivcore::{Edge, IntrinsicRef, NodeSpec, PatchSpec, Schema};
 use ivllm::{
     Anthropic, AnthropicConfig, Bedrock, BedrockConfig, OpenAiCompatible, OpenAiConfig, Provider,
     SendReasoning,
@@ -51,6 +52,78 @@ pub struct Config {
     /// Top-level worlds, then agents' inline ones.
     pub worlds: IndexMap<String, World>,
     pub agents: IndexMap<String, AgentConfig>,
+    pub patches: IndexMap<String, PatchConfig>,
+}
+
+/// A patch as written: its nodes, by id, and the edges their outputs name.
+#[derive(Clone, Debug, Default)]
+pub struct PatchConfig {
+    pub nodes: IndexMap<String, PatchNode>,
+    pub edges: Vec<Edge>,
+}
+
+/// A node of a patch.
+#[derive(Clone, Debug)]
+pub enum PatchNode {
+    /// An entry point, taking the schema.
+    Hook(Schema),
+    /// An exit, carrying the schema.
+    Terminal(Schema),
+    /// Calls a tool of a world's profile.
+    Call(CallArgs),
+    /// Renders templates into an object of strings.
+    Render(ObjectArgs),
+    /// Runs an agent, by name; its outputs are its exits.
+    Agent(String),
+    Wait,
+    Select,
+}
+
+impl PatchConfig {
+    /// Returns the patch as data, embedding each agent's internal patch from
+    /// `agents`.
+    pub fn spec(&self, name: &str, agents: &IndexMap<String, AgentSpec>) -> PatchSpec {
+        let intrinsic = |name: &str, args: serde_json::Value| {
+            NodeSpec::Intrinsic(IntrinsicRef {
+                name: name.to_owned(),
+                args,
+            })
+        };
+        let nodes = self
+            .nodes
+            .iter()
+            .map(|(id, node)| {
+                let spec = match node {
+                    PatchNode::Hook(schema) => NodeSpec::Hook {
+                        schema: schema.clone(),
+                    },
+                    PatchNode::Terminal(schema) => NodeSpec::Terminal {
+                        schema: schema.clone(),
+                    },
+                    PatchNode::Call(args) => intrinsic(
+                        CALL,
+                        serde_json::to_value(args).expect("call arguments serialize"),
+                    ),
+                    PatchNode::Render(args) => intrinsic(
+                        OBJECT,
+                        serde_json::to_value(args).expect("render arguments serialize"),
+                    ),
+                    PatchNode::Agent(agent) => NodeSpec::Patch {
+                        patch: agents[agent].patch(),
+                        hook: START.into(),
+                    },
+                    PatchNode::Wait => NodeSpec::Wait,
+                    PatchNode::Select => NodeSpec::Select,
+                };
+                (id.as_str().into(), spec)
+            })
+            .collect();
+        PatchSpec {
+            name: name.into(),
+            nodes,
+            edges: self.edges.clone(),
+        }
+    }
 }
 
 /// A world: its profiles, by name.
@@ -366,6 +439,11 @@ pub fn build(config: &Config) -> Result<Image, ConfigError> {
         agents: specs
             .iter()
             .map(|(name, spec)| (name.clone(), ImageAgent::from(spec)))
+            .collect(),
+        patches: config
+            .patches
+            .iter()
+            .map(|(name, patch)| (name.clone(), patch.spec(name, &specs)))
             .collect(),
     })
 }
@@ -1000,6 +1078,129 @@ interface clock {
             "parsing `iv.kdl`: line 4: interface `clock` tool `now` returns: only an object may \
              be `open=`"
         );
+    }
+
+    // MARK: Patches
+
+    const PATCH_HARNESS: &str = r#"
+provider main
+world code {
+    profile time
+}
+agent helper {
+    provider "main"
+    system "Help."
+    prompt "{{question}}"
+}
+"#;
+
+    fn patch_error(patch: &str) -> String {
+        parse_error(&format!("{PATCH_HARNESS}{patch}"))
+    }
+
+    #[test]
+    fn test_patch_nodes_route_their_outputs() {
+        let config = Config::parse(
+            &format!(
+                r#"{PATCH_HARNESS}
+patch p {{
+    hook start {{
+        out "clock" "ask"
+    }}
+    call clock world="code" profile="time" tool="now" {{
+        success "first"
+        error "first"
+    }}
+    render ask {{
+        field question "{{{{.}}}}"
+        out "helper"
+    }}
+    agent helper "helper" {{
+        reply "first"
+    }}
+    select first {{
+        out "done"
+    }}
+    terminal done
+}}
+"#
+            ),
+            Path::new("iv.kdl"),
+        )
+        .unwrap();
+        let spec = build(&config).unwrap().patches["p"].clone();
+        let edges: Vec<String> = spec.edges.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            edges,
+            [
+                "start.out -> clock",
+                "start.out -> ask",
+                "clock.success -> first",
+                "clock.error -> first",
+                "ask.out -> helper",
+                "helper.reply -> first",
+                "first.out -> done",
+            ]
+        );
+        assert!(matches!(
+            spec.nodes["helper"],
+            ivcore::NodeSpec::Patch { .. }
+        ));
+    }
+
+    #[test]
+    fn test_patch_errors_name_the_node() {
+        let cases = [
+            (
+                r#"patch p { hook start { out "x" } }"#,
+                "line 11: patch `p` hook `start` output `out` goes to unknown node `x`",
+            ),
+            (
+                r#"patch p { hook start { done "end" }; terminal end }"#,
+                "line 11: patch `p` hook `start` has no output `done`; its outputs are `out`",
+            ),
+            (
+                r#"patch p { hook a { out "b" }; hook b }"#,
+                "line 11: patch `p` hook `a` output `out` goes to hook `b`; hooks have no \
+                 incoming edges",
+            ),
+            (
+                r#"patch p { hook a; call c world="code" profile="time" tool="later" }"#,
+                "line 11: patch `p` call `c`: profile `time` doesn't select a tool `later`",
+            ),
+            (
+                r#"patch p { hook a; call c world="nope" profile="time" tool="now" }"#,
+                "line 11: patch `p` call `c` names unknown world `nope`",
+            ),
+            (
+                r#"patch p { hook a; agent b "nobody" }"#,
+                "line 11: patch `p` agent `b` runs unknown agent `nobody`",
+            ),
+            (
+                r#"patch p { hook a; agent b "helper" { verdict "a" } }"#,
+                "line 11: patch `p` agent `b` has no output `verdict`; its outputs are `reply`",
+            ),
+            (
+                r#"patch p { terminal t }"#,
+                "line 11: patch `p` has no hooks",
+            ),
+            (
+                r#"patch helper { hook a }"#,
+                "line 11: patch `helper` shares its name with an agent",
+            ),
+            (
+                r#"patch p { hook a; loop b }"#,
+                "line 11: patch `p` has unknown node kind `loop` (expected hook, terminal, \
+                 call, render, agent, wait or select)",
+            ),
+        ];
+        for (patch, expected) in cases {
+            assert_eq!(
+                patch_error(patch),
+                format!("parsing `iv.kdl`: {expected}"),
+                "{patch}"
+            );
+        }
     }
 
     #[test]
