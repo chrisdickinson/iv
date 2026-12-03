@@ -9,16 +9,20 @@ use indexmap::{IndexMap, IndexSet};
 use ivagent::mcp::oauth::{Browser, OAuth, SystemBrowser};
 use ivagent::mcp::{Auth, McpServer, Transport};
 use ivagent::{
-    AGENT_INTERFACE, Capability, ExitSpec, Image, Interface, Parameters, ProfileSpec, ProviderPath,
-    Reason, Remote, Rename, Requirement, Selection, Slot, Template, Text, ToolSpec, WorldConfig,
+    AGENT_INTERFACE, CallArgs, Capability, ERROR, ExitSpec, Image, Interface, ObjectArgs,
+    Parameters, ProfileSpec, ProviderPath, REPLY, Reason, Remote, Rename, Requirement, SUCCESS,
+    Selection, Slot, Template, Text, ToolSpec, WorldConfig,
 };
-use ivcore::Schema;
 use ivcore::schema::{Kind, Object};
+use ivcore::{Edge, OUT, Schema};
 use ivllm::{AnthropicConfig, SendReasoning};
 use kdl::{KdlDocument, KdlNode, KdlValue};
 use serde_json::{Map, Number, Value};
 
-use crate::{AgentConfig, Config, ConfigError, ProviderConfig, ProviderKind, RunnerConfig, World};
+use crate::{
+    AgentConfig, Config, ConfigError, PatchConfig, PatchNode, ProviderConfig, ProviderKind,
+    RunnerConfig, World,
+};
 
 /// The interfaces of the built-in tools.
 const PRELUDE: &str = include_str!("std.kdl");
@@ -95,9 +99,12 @@ pub(crate) fn config(text: &str, path: &Path) -> Result<Config, ConfigError> {
     let mut worlds = IndexMap::new();
     let mut inline = Vec::new();
     let mut agents = IndexMap::new();
+    let mut patch_nodes = Vec::new();
     for node in doc.nodes() {
         match node.name().value() {
             "interface" => {}
+            // Parsed last: their nodes name worlds and agents.
+            "patch" => patch_nodes.push(node),
             "database_url" => {
                 return Err(source.error(
                     node,
@@ -149,12 +156,25 @@ pub(crate) fn config(text: &str, path: &Path) -> Result<Config, ConfigError> {
     for (name, node, world) in inline {
         source.insert(&mut worlds, node, "world", name, world)?;
     }
+    let mut patches = IndexMap::new();
+    for node in patch_nodes {
+        let name = source.name(node)?;
+        if agents.contains_key(&name) {
+            return Err(source.error(
+                node,
+                format!("patch `{name}` shares its name with an agent"),
+            ));
+        }
+        let patch = source.patch(node, &name, &worlds, &agents)?;
+        source.insert(&mut patches, node, "patch", name, patch)?;
+    }
     Ok(Config {
         default_agent,
         slots,
         interfaces,
         worlds,
         agents,
+        patches,
     })
 }
 
@@ -1046,7 +1066,7 @@ impl Source<'_> {
         let owner = format!("{interface} tool `{name}`");
         for child in node.iter_children() {
             match child.name().value() {
-                "description" | "instructions" | "param" => {}
+                "description" | "instructions" | "param" | "returns" => {}
                 other => {
                     return Err(
                         self.error(child, format!("{owner} has unknown child node `{other}`"))
@@ -1054,7 +1074,12 @@ impl Source<'_> {
                 }
             }
         }
+        let returns = match self.child(node, "returns")? {
+            Some(child) => self.returns(child, &owner)?,
+            None => Schema::any(),
+        };
         Ok(ToolSpec {
+            returns,
             description: self
                 .child_template(node, "description", &owner)?
                 .unwrap_or_default(),
@@ -1062,6 +1087,56 @@ impl Source<'_> {
             parameters: self.params(node, &owner)?,
             name,
         })
+    }
+
+    /// Parses `returns <type>`, which takes `items=` and `param` children as
+    /// a param does, or `returns "any"`. An object is closed unless
+    /// `open=#true`. It isn't model-facing, so its descriptions take no
+    /// variants.
+    fn returns(&self, node: &KdlNode, tool: &str) -> Result<Schema, ConfigError> {
+        let owner = format!("{tool} returns");
+        let (args, props) = self.entries(node, &["items", "open"])?;
+        let [type_name] = args.as_slice() else {
+            return Err(self.error(node, format!("{owner} must have a type")));
+        };
+        let open = match props.get("open") {
+            None => false,
+            Some(value) => value
+                .as_bool()
+                .ok_or_else(|| self.error(node, format!("{owner}: `open=` must be a boolean")))?,
+        };
+        let type_name = type_name
+            .as_string()
+            .ok_or_else(|| self.error(node, format!("{owner}: the type must be a string")))?;
+        let items =
+            match props.get("items") {
+                None => None,
+                Some(value) => Some(value.as_string().ok_or_else(|| {
+                    self.error(node, format!("{owner}: `items=` must be a string"))
+                })?),
+            };
+        if open && type_name != "object" {
+            return Err(self.error(node, format!("{owner}: only an object may be `open=`")));
+        }
+        if type_name == "any" {
+            if let Some(child) = node.iter_children().next() {
+                return Err(self.error(child, format!("{owner}: `any` takes no children")));
+            }
+            return Ok(Schema::any());
+        }
+        self.only_params(node, &owner)?;
+        let parameters = self.param_type(node, type_name, items, &owner)?;
+        if !parameters.descriptions.is_empty() {
+            return Err(self.error(
+                node,
+                format!("{owner}: its descriptions aren't model-facing, so they take no variants"),
+            ));
+        }
+        let mut schema = parameters.schema;
+        if let Kind::Object(object) = &mut schema.kind {
+            object.closed = !open;
+        }
+        Ok(schema)
     }
 
     /// Checks that the interface's text substitutes only its own tools and
@@ -1689,6 +1764,270 @@ impl Source<'_> {
             parameters: self.params(node, &owner)?,
             name,
         })
+    }
+}
+
+// MARK: Patches
+
+impl Source<'_> {
+    /// Parses a `patch` block. Each node lists its outputs as children, each
+    /// naming the nodes it goes to: `success "ask"`, or `out "a" "b"` for a
+    /// thread to each.
+    fn patch(
+        &self,
+        node: &KdlNode,
+        name: &str,
+        worlds: &IndexMap<String, World>,
+        agents: &IndexMap<String, AgentConfig>,
+    ) -> Result<PatchConfig, ConfigError> {
+        let owner = format!("patch `{name}`");
+        if node.entries().len() > 1 {
+            return Err(self.error(
+                node,
+                format!("{owner} takes only its name; its nodes go in children"),
+            ));
+        }
+        let mut patch = PatchConfig::default();
+        // Each node's routes: (route, owner, node, output, targets), checked
+        // once every node is known.
+        let mut routes: Vec<(&KdlNode, String, String, &str, Vec<String>)> = Vec::new();
+        for child in node.iter_children() {
+            let kind = child.name().value();
+            let id = self.name(child)?;
+            let owner = format!("{owner} {kind} `{id}`");
+            // The outputs it has; an agent's are its exits.
+            let outputs: Vec<String> = match kind {
+                "hook" | "render" | "wait" | "select" => vec![OUT.to_owned()],
+                "call" => vec![SUCCESS.to_owned(), ERROR.to_owned()],
+                "terminal" | "agent" => Vec::new(),
+                other => {
+                    return Err(self.error(
+                        child,
+                        format!(
+                            "patch `{name}` has unknown node kind `{other}` (expected hook, \
+                             terminal, call, render, agent, wait or select)"
+                        ),
+                    ));
+                }
+            };
+            let (spec, outputs) = match kind {
+                "hook" | "terminal" => {
+                    self.entries_named(child, &[], &owner)?;
+                    let parameters = self.params(child, &owner)?;
+                    if !parameters.descriptions.is_empty() {
+                        return Err(self.error(
+                            child,
+                            format!(
+                                "{owner}: its descriptions aren't model-facing, so they take no \
+                                 variants"
+                            ),
+                        ));
+                    }
+                    if kind == "hook" {
+                        (PatchNode::Hook(parameters.schema), outputs)
+                    } else {
+                        (PatchNode::Terminal(parameters.schema), outputs)
+                    }
+                }
+                "call" => {
+                    let props = self.entries_named(child, &["world", "profile", "tool"], &owner)?;
+                    let prop = |key: &str| {
+                        props
+                            .get(key)
+                            .and_then(|value| value.as_string())
+                            .map(str::to_owned)
+                            .ok_or_else(|| {
+                                self.error(child, format!("{owner} needs `{key}=`, a string"))
+                            })
+                    };
+                    let args = CallArgs {
+                        world: prop("world")?,
+                        profile: prop("profile")?,
+                        tool: prop("tool")?,
+                    };
+                    let profile = worlds
+                        .get(&args.world)
+                        .ok_or_else(|| {
+                            self.error(
+                                child,
+                                format!("{owner} names unknown world `{}`", args.world),
+                            )
+                        })?
+                        .get(&args.profile)
+                        .ok_or_else(|| {
+                            self.error(
+                                child,
+                                format!(
+                                    "{owner}: world `{}` has no profile `{}`",
+                                    args.world, args.profile
+                                ),
+                            )
+                        })?;
+                    if !profile.check()?.iter().any(|tool| tool.name == args.tool) {
+                        return Err(self.error(
+                            child,
+                            format!(
+                                "{owner}: profile `{}` doesn't select a tool `{}`",
+                                args.profile, args.tool
+                            ),
+                        ));
+                    }
+                    (PatchNode::Call(args), outputs)
+                }
+                "render" => {
+                    self.entries_named(child, &[], &owner)?;
+                    let mut fields = IndexMap::new();
+                    for field in child
+                        .iter_children()
+                        .filter(|grandchild| grandchild.name().value() == "field")
+                    {
+                        let key = self.name(field)?;
+                        let template = match self.entries(field, &[])?.0.as_slice() {
+                            [_, template] => template.as_string(),
+                            _ => None,
+                        }
+                        .ok_or_else(|| {
+                            self.error(field, format!("{owner} field `{key}` needs a template"))
+                        })?;
+                        let template: Template = template.parse().map_err(|error| {
+                            self.error(field, format!("{owner} field `{key}`: {error}"))
+                        })?;
+                        self.insert(&mut fields, field, &format!("{owner} field"), key, template)?;
+                    }
+                    (PatchNode::Render(ObjectArgs { fields }), outputs)
+                }
+                "agent" => {
+                    let agent = match self.entries(child, &[])?.0.as_slice() {
+                        [_, agent] => agent.as_string().map(str::to_owned),
+                        _ => None,
+                    }
+                    .ok_or_else(|| {
+                        self.error(
+                            child,
+                            format!(
+                                "{owner} needs the agent it runs, e.g. `agent {id} \"researcher\"`"
+                            ),
+                        )
+                    })?;
+                    let config = agents.get(&agent).ok_or_else(|| {
+                        self.error(child, format!("{owner} runs unknown agent `{agent}`"))
+                    })?;
+                    let outputs = if config.exits.is_empty() {
+                        vec![REPLY.to_owned()]
+                    } else {
+                        config.exits.iter().map(|exit| exit.name.clone()).collect()
+                    };
+                    (PatchNode::Agent(agent), outputs)
+                }
+                _ => {
+                    self.entries_named(child, &[], &owner)?;
+                    let join = if kind == "wait" {
+                        PatchNode::Wait
+                    } else {
+                        PatchNode::Select
+                    };
+                    (join, outputs)
+                }
+            };
+            // Children that aren't routes.
+            let reserved: &[&str] = match kind {
+                "hook" | "terminal" => &["param"],
+                "render" => &["field"],
+                _ => &[],
+            };
+            for route in child
+                .iter_children()
+                .filter(|grandchild| !reserved.contains(&grandchild.name().value()))
+            {
+                let output = route.name().value();
+                if !outputs.iter().any(|known| known == output) {
+                    let expected = if outputs.is_empty() {
+                        "it has no outputs".to_owned()
+                    } else {
+                        format!(
+                            "its outputs are {}",
+                            outputs
+                                .iter()
+                                .map(|output| format!("`{output}`"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    };
+                    return Err(self.error(
+                        route,
+                        format!("{owner} has no output `{output}`; {expected}"),
+                    ));
+                }
+                let (targets, _) = self.entries(route, &[])?;
+                let targets = targets
+                    .iter()
+                    .map(|target| target.as_string().map(str::to_owned))
+                    .collect::<Option<Vec<_>>>()
+                    .filter(|targets| !targets.is_empty())
+                    .ok_or_else(|| {
+                        self.error(
+                            route,
+                            format!("{owner} output `{output}` must name the nodes it goes to"),
+                        )
+                    })?;
+                routes.push((route, owner.clone(), id.clone(), output, targets));
+            }
+            self.insert(
+                &mut patch.nodes,
+                child,
+                &format!("patch `{name}` node"),
+                id,
+                spec,
+            )?;
+        }
+        for (route, owner, from, output, targets) in routes {
+            for target in targets {
+                match patch.nodes.get(&target) {
+                    None => {
+                        return Err(self.error(
+                            route,
+                            format!("{owner} output `{output}` goes to unknown node `{target}`"),
+                        ));
+                    }
+                    Some(PatchNode::Hook(_)) => {
+                        return Err(self.error(
+                            route,
+                            format!(
+                                "{owner} output `{output}` goes to hook `{target}`; hooks have no \
+                                 incoming edges"
+                            ),
+                        ));
+                    }
+                    Some(_) => patch.edges.push(Edge {
+                        from: from.as_str().into(),
+                        output: output.into(),
+                        to: target.as_str().into(),
+                    }),
+                }
+            }
+        }
+        if !patch
+            .nodes
+            .values()
+            .any(|node| matches!(node, PatchNode::Hook(_)))
+        {
+            return Err(self.error(node, format!("{owner} has no hooks")));
+        }
+        Ok(patch)
+    }
+
+    /// Returns `node`'s properties, rejecting any argument but its name.
+    fn entries_named<'n>(
+        &self,
+        node: &'n KdlNode,
+        allowed: &[&str],
+        owner: &str,
+    ) -> Result<IndexMap<&'n str, &'n KdlValue>, ConfigError> {
+        let (args, props) = self.entries(node, allowed)?;
+        if args.len() > 1 {
+            return Err(self.error(node, format!("{owner} takes only its id as an argument")));
+        }
+        Ok(props)
     }
 }
 

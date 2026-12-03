@@ -59,7 +59,7 @@ async fn test_oauth_registers_authorizes_and_reuses_the_grant() {
     assert_eq!(tools[0].name, "echo");
     assert_eq!(
         connection.call("echo", json!({"n": 1})).await.unwrap(),
-        json!(r#"{"n":1}"#)
+        json!({"text": r#"{"n":1}"#})
     );
     {
         let log = log.lock().unwrap();

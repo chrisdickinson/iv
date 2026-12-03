@@ -110,3 +110,37 @@ agent researcher {
         param sources "array" items="string" description="Workspace paths the answer relies on."
     }
 }
+
+// MARK: Patches
+// A patch wires nodes together without a model deciding the order. Each node
+// lists its outputs as children, each naming the nodes it goes to. Run one
+// with `ivcli call <patch> '<input>'`. For example:
+//
+// patch outline {
+//     hook start {
+//         param path "string"
+//         out "read"
+//     }
+//     // Calls one tool of a world's profile; `success` carries what the
+//     // interface says it returns.
+//     call read world="code" profile="workspace" tool="read_file" {
+//         success "ask"
+//         error "failed"
+//     }
+//     // Renders an object of strings; `{{.}}` is the whole input.
+//     render ask {
+//         field question "Outline this file:\n\n{{.}}"
+//         out "research"
+//     }
+//     // Runs an agent; its outputs are its exits.
+//     agent research "researcher" {
+//         report "done"
+//     }
+//     terminal done {
+//         param answer "string"
+//         param sources "array" items="string"
+//     }
+//     terminal failed {
+//         param error "string"
+//     }
+// }

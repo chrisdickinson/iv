@@ -18,7 +18,7 @@ use ivcore::{ActionContext, Schema};
 use serde_json::Value;
 use tokio::sync::Mutex;
 
-use crate::interface::{Mismatch, ToolSpec, satisfies};
+use crate::interface::{Implemented, Mismatch, ToolSpec, satisfies};
 use crate::world::ToolImpl;
 
 /// A credential scope: who a remote's tools are attached for. Which scopes
@@ -83,6 +83,8 @@ pub struct Offer {
     pub name: String,
     /// The schema the tool accepts, or why it can't be read as one.
     pub parameters: Result<Schema, String>,
+    /// The schema of what the tool returns, or why it can't be read as one.
+    pub returns: Result<Schema, String>,
 }
 
 // MARK: Attachments
@@ -290,16 +292,25 @@ impl Attachment {
                 Some(Offer {
                     parameters: Err(error),
                     ..
+                })
+                | Some(Offer {
+                    returns: Err(error),
+                    ..
                 }) => mismatches.push(Mismatch::Unreadable {
                     tool: tool.name.clone(),
                     error: error.clone(),
                 }),
                 Some(Offer {
-                    parameters: Ok(schema),
-                    ..
+                    name,
+                    parameters: Ok(parameters),
+                    returns: Ok(returns),
                 }) => {
                     readable.push(tool);
-                    accepted.push((tool.name.as_str(), schema));
+                    accepted.push(Implemented {
+                        name,
+                        parameters,
+                        returns,
+                    });
                 }
                 None => readable.push(tool),
             }
