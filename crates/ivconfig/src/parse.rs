@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use indexmap::{IndexMap, IndexSet};
+use ivagent::mcp::oauth::{Browser, OAuth, SystemBrowser};
 use ivagent::mcp::{Auth, McpServer, Transport};
 use ivagent::{
     AGENT_INTERFACE, Capability, ExitSpec, Image, Interface, Parameters, ProfileSpec, ProviderPath,
@@ -218,6 +219,7 @@ pub(crate) fn runner(text: &str, path: &Path) -> Result<RunnerConfig, ConfigErro
         root: root.unwrap_or_default(),
         providers,
         implementations,
+        browser: Arc::new(SystemBrowser::default()),
         worlds: RunnerWorlds {
             path: path.to_owned(),
             text: text.into(),
@@ -252,6 +254,7 @@ impl RunnerWorlds {
         &self,
         image: &Image,
         root: &Path,
+        browser: &Arc<dyn Browser>,
     ) -> Result<IndexMap<String, WorldConfig>, ConfigError> {
         let source = Source {
             path: &self.path,
@@ -286,7 +289,8 @@ impl RunnerWorlds {
                 }
                 config.implementations.insert(
                     name.clone(),
-                    Arc::new(McpServer::new(transport)) as Arc<dyn Remote>,
+                    Arc::new(McpServer::new(transport).with_browser(browser.clone()))
+                        as Arc<dyn Remote>,
                 );
             }
             worlds.insert(world.clone(), config);
@@ -807,44 +811,7 @@ impl Source<'_> {
                     command = Some((program, words.collect::<Vec<_>>()));
                 }
                 "mcp" => url = Some(self.string(child)?),
-                "auth" => {
-                    let (args, props) = self.entries(child, &["env"])?;
-                    let env = props.get("env").and_then(|value| value.as_string());
-                    auth = Some(
-                        match (args.first().and_then(|value| value.as_string()), env) {
-                            (Some("none"), None) => Auth::None,
-                            (Some("bearer"), Some(env)) => Auth::Bearer {
-                                env: env.to_owned(),
-                            },
-                            (Some("bearer"), None) => {
-                                return Err(self.error(
-                                    child,
-                                    format!(
-                                        "{owner}: `auth \"bearer\"` needs `env=`, the variable \
-                                     holding the token"
-                                    ),
-                                ));
-                            }
-                            (Some("oauth"), _) => {
-                                return Err(self.error(
-                                    child,
-                                    format!(
-                                        "{owner}: OAuth isn't supported yet; use `auth \"bearer\" \
-                                     env=\"…\"`"
-                                    ),
-                                ));
-                            }
-                            _ => {
-                                return Err(self.error(
-                                    child,
-                                    format!(
-                                        "{owner}: `auth` takes \"none\" or \"bearer\" with `env=`"
-                                    ),
-                                ));
-                            }
-                        },
-                    );
-                }
+                "auth" => auth = Some(self.auth(child, &owner)?),
                 "env" => {
                     for entry in child.entries() {
                         let (Some(key), Some(value)) = (entry.name(), entry.value().as_string())
@@ -896,6 +863,102 @@ impl Source<'_> {
             _ => Err(self.error(
                 node,
                 format!("{owner} needs exactly one of `command` or `mcp`"),
+            )),
+        }
+    }
+}
+
+impl Source<'_> {
+    /// Parses an `implement`'s `auth`: "none", "bearer" with `env=`, or
+    /// "oauth" with optional `client_id=`, `client_secret_env=`, `scope=`,
+    /// and `redirect_port=`.
+    fn auth(&self, node: &KdlNode, owner: &str) -> Result<Auth, ConfigError> {
+        let (args, props) = self.entries(
+            node,
+            &[
+                "env",
+                "client_id",
+                "client_secret_env",
+                "scope",
+                "redirect_port",
+            ],
+        )?;
+        let string = |key: &str| -> Result<Option<String>, ConfigError> {
+            props
+                .get(key)
+                .map(|value| {
+                    value.as_string().map(str::to_owned).ok_or_else(|| {
+                        self.error(node, format!("{owner}: `auth`'s `{key}=` takes a string"))
+                    })
+                })
+                .transpose()
+        };
+        let only = |allowed: &[&str]| -> Result<(), ConfigError> {
+            match props.keys().find(|key| !allowed.contains(key)) {
+                Some(key) => Err(self.error(
+                    node,
+                    format!(
+                        "{owner}: `auth \"{}\"` doesn't take `{key}=`",
+                        args.first()
+                            .and_then(|value| value.as_string())
+                            .unwrap_or("")
+                    ),
+                )),
+                None => Ok(()),
+            }
+        };
+        match args.as_slice() {
+            [kind] if kind.as_string() == Some("none") => {
+                only(&[])?;
+                Ok(Auth::None)
+            }
+            [kind] if kind.as_string() == Some("bearer") => {
+                only(&["env"])?;
+                let env = string("env")?.ok_or_else(|| {
+                    self.error(
+                        node,
+                        format!(
+                            "{owner}: `auth \"bearer\"` needs `env=`, the variable holding the \
+                             token"
+                        ),
+                    )
+                })?;
+                Ok(Auth::Bearer { env })
+            }
+            [kind] if kind.as_string() == Some("oauth") => {
+                only(&["client_id", "client_secret_env", "scope", "redirect_port"])?;
+                let redirect_port = props
+                    .get("redirect_port")
+                    .map(|value| {
+                        value
+                            .as_integer()
+                            .and_then(|port| u16::try_from(port).ok())
+                            .ok_or_else(|| {
+                                self.error(
+                                    node,
+                                    format!("{owner}: `redirect_port=` takes a port number"),
+                                )
+                            })
+                    })
+                    .transpose()?;
+                let oauth = OAuth {
+                    client_id: string("client_id")?,
+                    client_secret_env: string("client_secret_env")?,
+                    scope: string("scope")?,
+                    redirect_port,
+                    store: None,
+                };
+                if oauth.client_secret_env.is_some() && oauth.client_id.is_none() {
+                    return Err(self.error(
+                        node,
+                        format!("{owner}: `client_secret_env=` needs a `client_id=`"),
+                    ));
+                }
+                Ok(Auth::OAuth(oauth))
+            }
+            _ => Err(self.error(
+                node,
+                format!("{owner}: `auth` takes \"none\", \"bearer\" with `env=`, or \"oauth\""),
             )),
         }
     }

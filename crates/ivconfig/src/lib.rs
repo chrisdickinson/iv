@@ -25,6 +25,7 @@ use std::sync::Arc;
 
 use indexmap::{IndexMap, IndexSet};
 use ivagent::interface::ProfileError;
+use ivagent::mcp::oauth::Browser;
 use ivagent::mcp::{McpServer, Transport};
 use ivagent::{
     AgentSpec, Capability, Deployment, ExitSpec, Image, ImageAgent, ImageProfile, Interface,
@@ -84,6 +85,8 @@ pub struct RunnerConfig {
     /// MCP servers by the interface each implements, in place of any
     /// built-in implementation.
     pub implementations: IndexMap<String, Transport>,
+    /// Shows MCP servers' OAuth authorization URLs.
+    pub browser: Arc<dyn Browser>,
     /// Configuration by world and profile; see
     /// [`RunnerConfig::world_config`].
     pub(crate) worlds: parse::RunnerWorlds,
@@ -239,7 +242,7 @@ impl RunnerConfig {
         for (interface, transport) in &self.implementations {
             registry.register_remote(
                 interface.clone(),
-                Arc::new(McpServer::new(transport.clone())),
+                Arc::new(McpServer::new(transport.clone()).with_browser(self.browser.clone())),
             );
         }
         registry
@@ -252,7 +255,7 @@ impl RunnerConfig {
         &self,
         image: &Image,
     ) -> Result<IndexMap<String, WorldConfig>, ConfigError> {
-        self.worlds.config(image, &self.root)
+        self.worlds.config(image, &self.root, &self.browser)
     }
 
     /// Builds each provider, reading API keys from the environment.
@@ -499,6 +502,7 @@ mod tests {
     };
     use serde_json::{Value, json};
 
+    use ivagent::mcp::oauth::OAuth;
     use ivagent::mcp::{Auth, Transport};
     use ivcore::PatchSpec;
 
@@ -1758,16 +1762,49 @@ implement everything {
     }
 
     #[test]
-    fn test_oauth_is_not_supported_yet() {
+    fn test_runner_authorizes_mcp_servers_with_oauth() {
+        let runner = RunnerConfig::parse(
+            r#"
+implement issues {
+    mcp "https://mcp.example.com"
+    auth "oauth"
+}
+implement wiki {
+    mcp "https://wiki.example.com/mcp"
+    auth "oauth" client_id="iv-wiki" client_secret_env="WIKI_SECRET" scope="read" redirect_port=8976
+}
+"#,
+            Path::new("runner.kdl"),
+        )
+        .unwrap();
+        let auth = |name: &str| match &runner.implementations[name] {
+            Transport::Http { auth, .. } => auth.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(auth("issues"), Auth::OAuth(OAuth::default()));
+        assert_eq!(
+            auth("wiki"),
+            Auth::OAuth(OAuth {
+                client_id: Some("iv-wiki".to_owned()),
+                client_secret_env: Some("WIKI_SECRET".to_owned()),
+                scope: Some("read".to_owned()),
+                redirect_port: Some(8976),
+                store: None,
+            })
+        );
+    }
+
+    #[test]
+    fn test_oauth_rejects_bearer_properties() {
         let error = RunnerConfig::parse(
-            "implement issues {\n    mcp \"https://mcp.example.com\"\n    auth \"oauth\"\n}\n",
+            "implement issues {\n    mcp \"https://mcp.example.com\"\n    auth \"oauth\" env=\"X\"\n}\n",
             Path::new("runner.kdl"),
         )
         .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "parsing `runner.kdl`: line 3: implementation of `issues`: OAuth isn't supported yet; \
-             use `auth \"bearer\" env=\"…\"`"
+            "parsing `runner.kdl`: line 3: implementation of `issues`: `auth \"oauth\"` doesn't \
+             take `env=`"
         );
     }
 
