@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use indexmap::IndexMap;
 use ivcore::{
     ActionContext, BuildError, Emission, Intrinsic, IntrinsicRef, NodeSpec, OUT, Patch, PatchSpec,
-    Signature,
+    Schema, Signature,
 };
 use ivllm::{Provider, ToolDefinition};
 use serde::{Deserialize, Serialize};
@@ -281,8 +281,15 @@ pub fn interface(name: &str, prompt: &Text<Template>, description: Option<&Text>
             description,
             instructions: None,
             parameters: parameters.into(),
+            returns: returns(),
         }],
     }
+}
+
+/// What calling an agent returns: the exit it concluded with, as
+/// `terminal`, and that exit's arguments, as `output`.
+pub fn returns() -> Schema {
+    Schema::object([("terminal", Schema::string()), ("output", Schema::any())])
 }
 
 fn edge(from: &str, output: &str, to: &str) -> ivcore::Edge {

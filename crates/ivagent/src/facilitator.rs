@@ -554,9 +554,19 @@ struct ToolResult {
 }
 
 impl ToolResult {
+    /// A result that's only text, a string or `{text}` (as from a remote
+    /// tool without an output schema), reaches the model as that text.
     fn ok(value: Value) -> Self {
         let content = match value {
             Value::String(text) => text,
+            Value::Object(mut map)
+                if map.len() == 1 && map.get("text").is_some_and(Value::is_string) =>
+            {
+                match map.remove("text") {
+                    Some(Value::String(text)) => text,
+                    _ => unreachable!("checked above"),
+                }
+            }
             other => other.to_string(),
         };
         Self {

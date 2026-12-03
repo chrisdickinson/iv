@@ -944,6 +944,65 @@ interface clock {
     }
 
     #[test]
+    fn test_tools_declare_what_they_return() {
+        let config = Config::parse(
+            r#"
+interface clock {
+    tool now {
+        returns "object" {
+            param now "string"
+            param zone "string" optional=#true
+        }
+    }
+    tool tick {
+        returns "object" open=#true
+    }
+    tool raw {
+        returns "any"
+    }
+    tool unsaid
+}
+"#,
+            Path::new("iv.kdl"),
+        )
+        .unwrap();
+        let returns = |tool: &str| {
+            serde_json::Value::from(
+                config.interfaces["clock"]
+                    .tool(tool)
+                    .unwrap()
+                    .returns
+                    .clone(),
+            )
+        };
+        assert_eq!(
+            returns("now"),
+            json!({
+                "type": "object",
+                "properties": {"now": {"type": "string"}, "zone": {"type": "string"}},
+                "required": ["now"],
+                "additionalProperties": false,
+            })
+        );
+        assert_eq!(returns("tick"), json!({"type": "object", "properties": {}}));
+        assert_eq!(returns("raw"), json!({}));
+        assert_eq!(returns("unsaid"), json!({}));
+        assert_eq!(
+            parse_error(
+                r#"
+interface clock {
+    tool now {
+        returns "string" open=#true
+    }
+}
+"#
+            ),
+            "parsing `iv.kdl`: line 4: interface `clock` tool `now` returns: only an object may \
+             be `open=`"
+        );
+    }
+
+    #[test]
     fn test_redefining_a_prelude_interface_is_an_error() {
         let error = Config::parse("interface fs {\n}\n", Path::new("iv.kdl")).unwrap_err();
         assert_eq!(
@@ -1304,7 +1363,7 @@ provider local {
         assert_eq!(read, image);
         assert_eq!(read.hash(), image.hash());
         let file: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(file["format"], 3);
+        assert_eq!(file["format"], 4);
         assert_eq!(file["hash"], image.hash().to_string());
     }
 
@@ -1325,7 +1384,7 @@ provider local {
             Image::from_json(r#"{"format": 1, "hash": "?", "image": {"old": true}}"#).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "the image is format 1; this runner reads format 3"
+            "the image is format 1; this runner reads format 4"
         );
     }
 

@@ -59,6 +59,14 @@ pub struct ToolSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<Text<Template>>,
     pub parameters: Parameters,
+    /// What the tool returns. An implementation's results must be accepted
+    /// by it; with none declared, it's any value.
+    #[serde(default = "Schema::any", skip_serializing_if = "is_any")]
+    pub returns: Schema,
+}
+
+fn is_any(schema: &Schema) -> bool {
+    *schema == Schema::any()
 }
 
 /// Which of an interface's tools a profile uses.
@@ -270,6 +278,8 @@ impl Request<'_> {
 pub struct Provided {
     pub name: String,
     pub parameters: Schema,
+    /// What the implementation returns.
+    pub returns: Schema,
     pub implementation: Arc<dyn ToolImpl>,
 }
 
@@ -278,6 +288,7 @@ impl fmt::Debug for Provided {
         f.debug_struct("Provided")
             .field("name", &self.name)
             .field("parameters", &self.parameters)
+            .field("returns", &self.returns)
             .finish_non_exhaustive()
     }
 }
@@ -323,9 +334,13 @@ impl Linked {
                 interface: interface.name.clone(),
                 source,
             })?;
-        let accepted: Vec<(&str, &Schema)> = provided
+        let accepted: Vec<Implemented<'_>> = provided
             .iter()
-            .map(|tool| (tool.name.as_str(), &tool.parameters))
+            .map(|tool| Implemented {
+                name: &tool.name,
+                parameters: &tool.parameters,
+                returns: &tool.returns,
+            })
             .collect();
         satisfies(&selected, &accepted).map_err(|mismatches| ProfileError::Unsatisfied {
             profile: profile.name.clone(),
@@ -399,6 +414,12 @@ pub enum Mismatch {
         spec: Schema,
         accepted: Schema,
     },
+    /// An implementation that may return what the spec doesn't allow.
+    Returns {
+        tool: String,
+        spec: Schema,
+        returns: Schema,
+    },
     /// An implementation whose schema can't be read, so what it accepts
     /// can't be checked.
     Unreadable { tool: String, error: String },
@@ -411,6 +432,7 @@ impl Mismatch {
             Mismatch::Missing { tool }
             | Mismatch::Parameter { tool, .. }
             | Mismatch::Parameters { tool, .. }
+            | Mismatch::Returns { tool, .. }
             | Mismatch::Unreadable { tool, .. } => tool,
         }
     }
@@ -468,6 +490,16 @@ impl fmt::Display for Mismatch {
                 spec.brief(),
                 accepted.brief()
             ),
+            Mismatch::Returns {
+                tool,
+                spec,
+                returns,
+            } => write!(
+                f,
+                "tool `{tool}`: the spec returns {}; the implementation may return {}",
+                spec.brief(),
+                returns.brief()
+            ),
             Mismatch::Unreadable { tool, error } => write!(
                 f,
                 "tool `{tool}`: the implementation's schema can't be checked: {error}"
@@ -476,18 +508,37 @@ impl fmt::Display for Mismatch {
     }
 }
 
-/// Checks that `provided`, tools by name with the schemas they accept,
-/// implements every tool in `spec`, each accepting every argument its spec
-/// allows. Returns every mismatch found.
-pub fn satisfies(spec: &[&ToolSpec], provided: &[(&str, &Schema)]) -> Result<(), Vec<Mismatch>> {
+/// A tool an implementation provides: what it accepts and what it returns.
+#[derive(Clone, Copy, Debug)]
+pub struct Implemented<'a> {
+    pub name: &'a str,
+    pub parameters: &'a Schema,
+    pub returns: &'a Schema,
+}
+
+/// Checks that `provided` implements every tool in `spec`, each accepting
+/// every argument its spec allows and returning only what its spec returns.
+/// Returns every mismatch found.
+pub fn satisfies(spec: &[&ToolSpec], provided: &[Implemented<'_>]) -> Result<(), Vec<Mismatch>> {
     let mut mismatches = Vec::new();
     for tool in spec {
-        match provided.iter().find(|(name, _)| *name == tool.name) {
+        match provided.iter().find(|offer| offer.name == tool.name) {
             None => mismatches.push(Mismatch::Missing {
                 tool: tool.name.clone(),
             }),
-            Some((_, accepted)) => {
-                mismatches.extend(diagnose(&tool.name, &tool.parameters.schema, accepted));
+            Some(offer) => {
+                mismatches.extend(diagnose(
+                    &tool.name,
+                    &tool.parameters.schema,
+                    offer.parameters,
+                ));
+                if !tool.returns.accepts(offer.returns) {
+                    mismatches.push(Mismatch::Returns {
+                        tool: tool.name.clone(),
+                        spec: tool.returns.clone(),
+                        returns: offer.returns.clone(),
+                    });
+                }
             }
         }
     }
@@ -812,14 +863,15 @@ mod tests {
             }))
             .unwrap()
             .into(),
+            returns: Schema::any(),
         };
         let provided = Provided {
             name: "get_issue".to_owned(),
             parameters: Schema::object([("number", Schema::string()), ("repo", Schema::string())]),
+            returns: Schema::any(),
             implementation: Arc::new(Noop),
         };
-        let mismatches =
-            satisfies(&[&spec], &[(&provided.name, &provided.parameters)]).unwrap_err();
+        let mismatches = satisfies(&[&spec], &[implemented(&provided)]).unwrap_err();
         let shown: Vec<String> = mismatches.iter().map(ToString::to_string).collect();
         assert_eq!(
             shown,
@@ -841,6 +893,7 @@ mod tests {
             description: Text::default(),
             instructions: None,
             parameters: Schema::object([]).into(),
+            returns: Schema::any(),
         };
         assert_eq!(
             satisfies(&[&spec], &[]),
@@ -848,6 +901,41 @@ mod tests {
                 tool: "now".to_owned()
             }])
         );
+    }
+
+    #[test]
+    fn test_satisfies_checks_what_tools_return() {
+        let spec = ToolSpec {
+            name: "now".to_owned(),
+            description: Text::default(),
+            instructions: None,
+            parameters: Schema::object([]).into(),
+            returns: Schema::object([("now", Schema::string())]),
+        };
+        let mut provided = Provided {
+            name: "now".to_owned(),
+            parameters: Schema::object([]),
+            returns: Schema::object([("now", Schema::string())]),
+            implementation: Arc::new(Noop),
+        };
+        assert_eq!(satisfies(&[&spec], &[implemented(&provided)]), Ok(()));
+        provided.returns = Schema::try_from(json!({"type": "object"})).unwrap();
+        let mismatches = satisfies(&[&spec], &[implemented(&provided)]).unwrap_err();
+        let shown: Vec<String> = mismatches.iter().map(ToString::to_string).collect();
+        assert_eq!(shown.len(), 1);
+        assert!(
+            shown[0].starts_with("tool `now`: the spec returns"),
+            "{}",
+            shown[0]
+        );
+    }
+
+    fn implemented(provided: &Provided) -> Implemented<'_> {
+        Implemented {
+            name: &provided.name,
+            parameters: &provided.parameters,
+            returns: &provided.returns,
+        }
     }
 
     struct Noop;

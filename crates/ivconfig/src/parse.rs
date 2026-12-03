@@ -1046,7 +1046,7 @@ impl Source<'_> {
         let owner = format!("{interface} tool `{name}`");
         for child in node.iter_children() {
             match child.name().value() {
-                "description" | "instructions" | "param" => {}
+                "description" | "instructions" | "param" | "returns" => {}
                 other => {
                     return Err(
                         self.error(child, format!("{owner} has unknown child node `{other}`"))
@@ -1054,7 +1054,12 @@ impl Source<'_> {
                 }
             }
         }
+        let returns = match self.child(node, "returns")? {
+            Some(child) => self.returns(child, &owner)?,
+            None => Schema::any(),
+        };
         Ok(ToolSpec {
+            returns,
             description: self
                 .child_template(node, "description", &owner)?
                 .unwrap_or_default(),
@@ -1062,6 +1067,56 @@ impl Source<'_> {
             parameters: self.params(node, &owner)?,
             name,
         })
+    }
+
+    /// Parses `returns <type>`, which takes `items=` and `param` children as
+    /// a param does, or `returns "any"`. An object is closed unless
+    /// `open=#true`. It isn't model-facing, so its descriptions take no
+    /// variants.
+    fn returns(&self, node: &KdlNode, tool: &str) -> Result<Schema, ConfigError> {
+        let owner = format!("{tool} returns");
+        let (args, props) = self.entries(node, &["items", "open"])?;
+        let [type_name] = args.as_slice() else {
+            return Err(self.error(node, format!("{owner} must have a type")));
+        };
+        let open = match props.get("open") {
+            None => false,
+            Some(value) => value
+                .as_bool()
+                .ok_or_else(|| self.error(node, format!("{owner}: `open=` must be a boolean")))?,
+        };
+        let type_name = type_name
+            .as_string()
+            .ok_or_else(|| self.error(node, format!("{owner}: the type must be a string")))?;
+        let items =
+            match props.get("items") {
+                None => None,
+                Some(value) => Some(value.as_string().ok_or_else(|| {
+                    self.error(node, format!("{owner}: `items=` must be a string"))
+                })?),
+            };
+        if open && type_name != "object" {
+            return Err(self.error(node, format!("{owner}: only an object may be `open=`")));
+        }
+        if type_name == "any" {
+            if let Some(child) = node.iter_children().next() {
+                return Err(self.error(child, format!("{owner}: `any` takes no children")));
+            }
+            return Ok(Schema::any());
+        }
+        self.only_params(node, &owner)?;
+        let parameters = self.param_type(node, type_name, items, &owner)?;
+        if !parameters.descriptions.is_empty() {
+            return Err(self.error(
+                node,
+                format!("{owner}: its descriptions aren't model-facing, so they take no variants"),
+            ));
+        }
+        let mut schema = parameters.schema;
+        if let Kind::Object(object) = &mut schema.kind {
+            object.closed = !open;
+        }
+        Ok(schema)
     }
 
     /// Checks that the interface's text substitutes only its own tools and

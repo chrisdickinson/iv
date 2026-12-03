@@ -1,9 +1,11 @@
 //! [`CALL`]: an intrinsic that invokes one tool of a world's profile with its
 //! input, deterministically, without a model.
 //!
-//! It routes on the outcome: the tool's result leaves on [`SUCCESS`], and a
-//! failed invocation leaves on [`ERROR`] as `{error}`, so a patch can handle
-//! it. As with a Facilitator, a remote profile that fails to attach fails
+//! It routes on the outcome: the tool's result leaves on [`SUCCESS`], typed
+//! by what the interface declares the tool returns, and a failed invocation
+//! leaves on [`ERROR`] as `{error}`, so a patch can handle it. A result that
+//! doesn't match the declaration is untrusted data gone wrong, as from a
+//! remote, so it's an error too. As with a Facilitator, a remote profile that fails to attach fails
 //! the call instead.
 
 use std::sync::Arc;
@@ -52,6 +54,7 @@ pub enum CallError {
 struct Call {
     tool: String,
     parameters: Schema,
+    returns: Schema,
     implementation: Arc<dyn ToolImpl>,
     attachment: Option<Arc<Attachment>>,
 }
@@ -69,7 +72,7 @@ impl Intrinsic for Call {
         Signature {
             input: self.parameters.clone(),
             outputs: IndexMap::from([
-                (SUCCESS.into(), Schema::any()),
+                (SUCCESS.into(), self.returns.clone()),
                 (ERROR.into(), Self::error_schema()),
             ]),
             behavior: Behavior::Router,
@@ -81,7 +84,16 @@ impl Intrinsic for Call {
             attachment.attach(&Scope::of(&ctx)).await?;
         }
         let emission = match self.implementation.invoke(&ctx, input).await {
-            Ok(result) => Emission::new(SUCCESS, result),
+            Ok(result) => match self.returns.validate(&result) {
+                Ok(()) => Emission::new(SUCCESS, result),
+                Err(error) => Emission::new(
+                    ERROR,
+                    json!({"error": format!(
+                        "`{}` returned a result its interface doesn't declare ({error})",
+                        self.tool
+                    )}),
+                ),
+            },
             Err(error) => {
                 tracing::debug!(tool = %self.tool, "call failed: {error:#}");
                 Emission::new(ERROR, json!({"error": format!("{error:#}")}))
@@ -124,6 +136,7 @@ pub(crate) fn call(args: &Value, ctx: &LinkContext<'_>) -> anyhow::Result<Arc<dy
     Ok(Arc::new(Call {
         tool: args.tool.clone(),
         parameters: spec.parameters.schema.clone(),
+        returns: spec.returns.clone(),
         implementation: implementation.clone(),
         attachment: linked.attachment().cloned(),
     }))

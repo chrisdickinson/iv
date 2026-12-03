@@ -89,9 +89,18 @@ pub fn provide(request: &Request<'_>) -> anyhow::Result<Vec<Provided>> {
             ),
             _ => continue,
         };
+        // `list_dir` lists; the rest describe what they did in text.
+        let returns = match tool {
+            "list_dir" => Schema::object([
+                ("entries", Schema::array(string())),
+                ("truncated", Schema::boolean()),
+            ]),
+            _ => string(),
+        };
         provided.push(Provided {
             name: tool.to_owned(),
             parameters,
+            returns,
             implementation,
         });
     }

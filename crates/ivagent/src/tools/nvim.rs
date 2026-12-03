@@ -49,6 +49,8 @@ pub fn provide(request: &Request<'_>) -> anyhow::Result<Vec<Provided>> {
         provided.push(Provided {
             name: tool.to_owned(),
             parameters,
+            // Each tool returns what its Lua does.
+            returns: Schema::any(),
             implementation: Arc::new(Tool {
                 nvim: nvim.clone(),
                 lua,

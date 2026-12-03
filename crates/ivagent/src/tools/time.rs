@@ -17,6 +17,7 @@ pub fn provide(request: &Request<'_>) -> anyhow::Result<Vec<Provided>> {
         .map(|&tool| Provided {
             name: tool.to_owned(),
             parameters: Schema::object([]),
+            returns: Schema::object([("now", Schema::string())]),
             implementation: Arc::new(Now),
         })
         .collect())
