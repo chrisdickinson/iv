@@ -28,7 +28,7 @@ use crate::text::ProviderPath;
 use crate::tools::patch::Agents;
 
 /// The image format this build writes and reads.
-pub const FORMAT: u32 = 3;
+pub const FORMAT: u32 = 4;
 
 // MARK: Provider slots
 
@@ -127,6 +127,10 @@ pub struct Image {
     /// that name the same world share it.
     pub worlds: IndexMap<String, IndexMap<String, ImageProfile>>,
     pub agents: IndexMap<String, ImageAgent>,
+    /// Patches the harness writes, by name. Their nodes may call tools of
+    /// the worlds, and agents.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub patches: IndexMap<String, PatchSpec>,
 }
 
 /// A profile in an image: its interface, by name, what it selects, its
@@ -287,6 +291,8 @@ pub struct Runtime {
     pub image: ImageHash,
     /// In the image's order.
     pub agents: IndexMap<String, Arc<Patch>>,
+    /// In the image's order.
+    pub patches: IndexMap<String, Arc<Patch>>,
     pub default_agent: String,
 }
 
@@ -339,6 +345,8 @@ pub enum LinkProblem {
     Profile { world: String, source: ProfileError },
     #[error("agent `{agent}`: {source}")]
     Agent { agent: String, source: LinkError },
+    #[error("patch `{patch}`: {source}")]
+    Patch { patch: String, source: LinkError },
 }
 
 fn path_suffix(path: &ProviderPath) -> String {
@@ -355,8 +363,8 @@ impl Image {
     /// them to the implementation for their interface, then links each
     /// agent. Agents call each other by name, through the `agent:<name>`
     /// interfaces, so they link in any order and may call each other in
-    /// cycles. Every problem is collected; an agent whose slot or world
-    /// failed is skipped.
+    /// cycles. Then it links each patch. Every problem is collected; an
+    /// agent whose slot or world failed is skipped.
     pub fn link(&self, deployment: Deployment<'_>) -> Result<Runtime, LinkFailure> {
         let image = self.hash();
         let mut problems = Vec::new();
@@ -457,6 +465,18 @@ impl Image {
                 }),
             }
         }
+        let mut patches = IndexMap::with_capacity(self.patches.len());
+        for (name, spec) in &self.patches {
+            match deployment.registry.link_patch(spec, &ctx) {
+                Ok(patch) => {
+                    patches.insert(name.clone(), patch);
+                }
+                Err(source) => problems.push(LinkProblem::Patch {
+                    patch: name.clone(),
+                    source,
+                }),
+            }
+        }
         if !problems.is_empty() {
             return Err(LinkFailure { image, problems });
         }
@@ -464,6 +484,7 @@ impl Image {
         Ok(Runtime {
             image,
             agents: linked,
+            patches,
             default_agent: self.default_agent.clone(),
         })
     }

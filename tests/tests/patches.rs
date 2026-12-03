@@ -1,0 +1,178 @@
+//! Patches written in `iv.kdl`, linked and run.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use indexmap::IndexMap;
+use iv_tests::{ScriptedProvider, scratch};
+use ivagent::{
+    AllowAll, Capability, Deployment, MemoryStore, ProviderBinding, ProviderPath, Registry,
+    Runtime, Services,
+};
+use ivconfig::{Config, build};
+use ivcore::{CallOptions, CallOutcome};
+use ivllm::Message;
+use serde_json::{Value, json};
+use tokio::sync::broadcast;
+
+const HARNESS: &str = r#"
+provider main
+world code {
+    profile files {
+        interface "fs"
+        except "write_file" "edit_file" "delete_file"
+    }
+}
+agent reviewer {
+    provider "main"
+    system "Review code."
+    prompt "{{question}}"
+    exit verdict {
+        param safe "boolean"
+    }
+}
+patch review {
+    hook start {
+        param path "string"
+        out "read"
+    }
+    call read world="code" profile="files" tool="read_file" {
+        success "ask"
+        error "failed"
+    }
+    render ask {
+        field question "Is this safe to delete?\n\n{{.}}"
+        out "review"
+    }
+    agent review "reviewer" {
+        verdict "done"
+    }
+    terminal done {
+        param safe "boolean"
+    }
+    terminal failed {
+        param error "string"
+    }
+}
+"#;
+
+/// Links `HARNESS` with its workspace at `root`, on `provider`.
+fn link(root: &Path, provider: Arc<ScriptedProvider>) -> Runtime {
+    let config = Config::parse(HARNESS, Path::new("iv.kdl")).unwrap();
+    let providers = IndexMap::from([(
+        "main".to_owned(),
+        ProviderBinding {
+            provider,
+            path: ProviderPath::default(),
+            capabilities: [Capability::Tools, Capability::StructuredOutput]
+                .into_iter()
+                .collect(),
+        },
+    )]);
+    let services = Services {
+        store: Arc::new(MemoryStore::default()),
+        events: broadcast::channel(64).0,
+        proxy: Arc::new(AllowAll),
+    };
+    build(&config)
+        .unwrap()
+        .link(Deployment {
+            registry: &Registry::builtin(),
+            services: &services,
+            providers: &providers,
+            worlds: &IndexMap::new(),
+            root,
+        })
+        .unwrap()
+}
+
+async fn run(runtime: &Runtime, input: Value) -> CallOutcome {
+    ivcore::spawn(None)
+        .call(
+            &runtime.patches["review"],
+            "start",
+            input,
+            CallOptions::default(),
+        )
+        .unwrap()
+        .outcome()
+        .await
+}
+
+#[tokio::test]
+async fn test_patch_calls_a_tool_then_an_agent() {
+    let root = scratch("patch-review");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("old.rs"), "fn unused() {}").unwrap();
+    let provider = Arc::new(ScriptedProvider::new([
+        Message::assistant("Nothing calls it."),
+        Message::assistant(r#"{"verdict": {"safe": true}}"#),
+    ]));
+    let runtime = link(&root, provider.clone());
+    let outcome = run(&runtime, json!({"path": "old.rs"})).await;
+    assert_eq!(
+        outcome,
+        CallOutcome::Returned {
+            terminal: "done".into(),
+            data: json!({"safe": true}),
+        }
+    );
+    let seen = provider.seen();
+    let Message::User { content, .. } = &seen[0].messages[1] else {
+        panic!("{:?}", seen[0].messages);
+    };
+    assert_eq!(content, "Is this safe to delete?\n\nfn unused() {}");
+}
+
+#[tokio::test]
+async fn test_patch_routes_a_failed_call_to_its_error_edge() {
+    let root = scratch("patch-review-missing");
+    std::fs::create_dir_all(&root).unwrap();
+    let provider = Arc::new(ScriptedProvider::new([]));
+    let runtime = link(&root, provider.clone());
+    let CallOutcome::Returned { terminal, data } = run(&runtime, json!({"path": "gone.rs"})).await
+    else {
+        panic!("the patch didn't return");
+    };
+    assert_eq!(terminal.as_str(), "failed");
+    assert!(data["error"].is_string(), "{data}");
+    assert!(provider.seen().is_empty());
+}
+
+#[test]
+fn test_patch_edges_are_type_checked_when_linked() {
+    // `read_file` returns a string; `{{content}}` needs an object.
+    let text = HARNESS.replace("{{.}}", "{{content}}");
+    let config = Config::parse(&text, Path::new("iv.kdl")).unwrap();
+    let providers = IndexMap::from([(
+        "main".to_owned(),
+        ProviderBinding {
+            provider: Arc::new(ScriptedProvider::new([])),
+            path: ProviderPath::default(),
+            capabilities: [Capability::Tools, Capability::StructuredOutput]
+                .into_iter()
+                .collect(),
+        },
+    )]);
+    let services = Services {
+        store: Arc::new(MemoryStore::default()),
+        events: broadcast::channel(1).0,
+        proxy: Arc::new(AllowAll),
+    };
+    let failure = build(&config)
+        .unwrap()
+        .link(Deployment {
+            registry: &Registry::builtin(),
+            services: &services,
+            providers: &providers,
+            worlds: &IndexMap::new(),
+            root: Path::new("."),
+        })
+        .unwrap_err();
+    assert_eq!(failure.problems.len(), 1, "{failure}");
+    let problem = failure.problems[0].to_string();
+    assert!(
+        problem.starts_with(r#"patch `review`: edge `read.success -> ask` carries {"type":"string"}, which `ask` does not accept"#),
+        "{problem}"
+    );
+}

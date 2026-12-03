@@ -257,9 +257,16 @@ impl Connection for Session {
                     Some(schema) => read_schema(schema.clone()),
                     None => Err("it has no `inputSchema`".to_owned()),
                 };
+                // A tool without an `outputSchema` returns its content as
+                // `{text}` or `{content}`: some object.
+                let returns = match tool.get("outputSchema") {
+                    Some(schema) => read_schema(schema.clone()),
+                    None => Ok(catch_all()),
+                };
                 offers.push(Offer {
                     name: name.to_owned(),
                     parameters,
+                    returns,
                 });
             }
             cursor = result
@@ -396,7 +403,16 @@ fn call_result(result: Value) -> anyhow::Result<Value> {
     if let Some(structured) = result.get("structuredContent") {
         return Ok(structured.clone());
     }
-    Ok(text.map_or(Value::Array(content), Value::String))
+    Ok(match text {
+        Some(text) => json!({"text": text}),
+        None => json!({"content": content}),
+    })
+}
+
+/// The schema of what a tool without an `outputSchema` returns: an object
+/// with any properties.
+pub fn catch_all() -> Schema {
+    Schema::try_from(json!({"type": "object"})).expect("an open object is a schema")
 }
 
 /// Reads a server's input schema, dropping annotations. Keywords iv can't
@@ -759,8 +775,14 @@ mod tests {
                 {"type": "text", "text": "b"},
             ]}))
             .unwrap(),
-            json!("a\nb")
+            json!({"text": "a\nb"})
         );
+        let image = json!({"type": "image", "data": "", "mimeType": "image/png"});
+        assert_eq!(
+            call_result(json!({"content": [image]})).unwrap(),
+            json!({"content": [image]})
+        );
+        assert!(catch_all().validate(&json!({"text": "a"})).is_ok());
         let error = call_result(json!({
             "content": [{"type": "text", "text": "no such issue"}],
             "isError": true,

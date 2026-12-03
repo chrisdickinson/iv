@@ -63,6 +63,7 @@ impl Factory for AgentFactory {
             .map(|tool| Provided {
                 name: (*tool).to_owned(),
                 parameters: parameters.clone(),
+                returns: crate::agent::returns(),
                 implementation: Arc::new(PatchTool {
                     target: Target::Agent {
                         agents: self.agents.clone(),

@@ -9,12 +9,20 @@
 // `instructions` are included only when a profile selects it.
 // Any text may also have children keyed by provider path, e.g.
 // `description "…" { anthropic "…" }`; the argument is the fallback.
+// A tool's `returns` declares what it returns, as a param's type (`"object"`
+// with `param` children for an object, closed unless `open=#true`), or
+// `"any"`; without one, it's any value. Implementations must return only
+// what it allows. An MCP tool without an `outputSchema` returns an open
+// object.
 
 interface time {
     binding
     config
     tool now {
         description "Returns the current local date and time in RFC 3339 format."
+        returns "object" {
+            param now "string"
+        }
     }
 }
 
@@ -31,12 +39,17 @@ interface fs {
     tool list_dir {
         description "Lists a workspace directory. Directories end in `/`."
         param path "string" description="A path relative to the workspace root; `.` is the root."
+        returns "object" {
+            param entries "array" items="string"
+            param truncated "boolean"
+        }
     }
     tool read_file {
         description "Reads a UTF-8 file from the workspace, or a range of its lines."
         param path "string" description="A path relative to the workspace root."
         param offset "integer" optional=#true description="The first line to read, counting from 1."
         param limit "integer" optional=#true description="How many lines to read."
+        returns "string"
     }
     tool search {
         description """
@@ -45,12 +58,14 @@ interface fs {
             """
         param pattern "string" description="A regular expression (Rust syntax), e.g. `fn \\w+_status`."
         param path "string" optional=#true description="A file or directory to search; defaults to the root."
+        returns "string"
     }
     tool write_file {
         description "Creates or overwrites a workspace file, creating parent directories as needed."
         instructions "`{{tool.write_file}}` creates or overwrites a file."
         param path "string" description="A path relative to the workspace root."
         param content "string" description="The file's complete new contents."
+        returns "string"
     }
     tool edit_file {
         description """
@@ -62,11 +77,13 @@ interface fs {
         param path "string" description="A path relative to the workspace root."
         param old_text "string" description="Text copied exactly from the file, with enough surrounding lines to be unique."
         param new_text "string" description="The replacement; empty deletes it."
+        returns "string"
     }
     tool delete_file {
         description "Deletes a workspace file. Directories are left alone."
         instructions "`{{tool.delete_file}}` removes a file."
         param path "string" description="A path relative to the workspace root."
+        returns "string"
     }
 }
 
@@ -82,6 +99,11 @@ interface command {
     tool run {
         description "Runs a command without a shell and returns its exit status and output. Allowed prefixes: {{binding.allow | code | join}}."
         param args "array" items="string" description=#"The program and its arguments, one per item, e.g. ["cargo", "check", "--workspace"]."#
+        returns "object" {
+            param status "integer" optional=#true description="The exit status; absent if a signal ended it."
+            param stdout "string"
+            param stderr "string"
+        }
     }
 }
 
@@ -101,6 +123,7 @@ interface nvim {
         """
     tool windows {
         description "Lists Neovim's tabs and their windows: each window's id, file, cursor line, and whether it's focused or has unsaved changes."
+        returns "any"
     }
     tool open {
         description "Opens a file in Neovim, optionally at a line. By default it opens in a split to the right of the focused window, without moving focus."
@@ -109,20 +132,24 @@ interface nvim {
         param split "string" optional=#true description="Where to open it: `right` (the default), `below`, or `tab` (a new tab, which becomes current)."
         param window "integer" optional=#true description="An existing window to show the file in, instead of a split."
         param focus "boolean" optional=#true description="Whether to move focus to the file's window; false by default."
+        returns "any"
     }
     tool focus {
         description "Moves Neovim's focus to a window, or to a tab."
         param window "integer" optional=#true description="The window's id."
         param tab "integer" optional=#true description="The tab's number, counting from 1."
+        returns "any"
     }
     tool move_tab {
         description "Moves a tab to another position in Neovim's tab line."
         param tab "integer" description="The tab's number, counting from 1."
         param to "integer" description="Its new number."
+        returns "any"
     }
     tool close {
         description "Closes a Neovim window. A window with the only view of unsaved changes stays open."
         param window "integer" description="The window's id."
+        returns "any"
     }
     tool read {
         description "Reads lines from a Neovim buffer as the editor has it, unsaved edits included, with the cursor line and the last visual selection."
@@ -130,6 +157,7 @@ interface nvim {
         param window "integer" optional=#true description="A window whose buffer to read, instead of `path`."
         param offset "integer" optional=#true description="The first line to read, counting from 1."
         param limit "integer" optional=#true description="How many lines to read; at most 2000."
+        returns "any"
     }
     tool annotate {
         description "Adds a note to lines of a file in Neovim, shown as a diagnostic beside the code, until cleared."
@@ -138,9 +166,11 @@ interface nvim {
         param end_line "integer" optional=#true description="The last line the note covers, if more than one."
         param message "string" description="The note."
         param severity "string" optional=#true description="`error`, `warn`, `info` (the default), or `hint`."
+        returns "any"
     }
     tool clear_annotations {
         description "Removes notes added with `{{tool.annotate}}`, from one file or from all of them."
         param path "string" optional=#true description="A path relative to the workspace root; every file by default."
+        returns "any"
     }
 }

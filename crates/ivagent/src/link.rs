@@ -15,8 +15,10 @@ use serde_json::Value;
 use crate::Services;
 use crate::agent::{self, AGENT_INTERFACE, AgentError, FACILITATOR, RENDER};
 use crate::attach::Remote;
+use crate::call::{self, CALL};
 use crate::image::Capability;
 use crate::interface::{Factory, Linked, ProfileError, ProfileSpec};
+use crate::object::{self, OBJECT};
 use crate::text::ProviderPath;
 use crate::tools;
 use crate::tools::patch::{AgentFactory, Agents};
@@ -112,7 +114,8 @@ impl fmt::Debug for Registry {
 
 impl Registry {
     /// Returns a registry of the built-ins: the `fs`, `command`, `nvim`, and
-    /// `time` profile factories, and the [`RENDER`] and [`FACILITATOR`] intrinsics.
+    /// `time` profile factories, and the [`RENDER`], [`FACILITATOR`],
+    /// [`CALL`], and [`OBJECT`] intrinsics.
     pub fn builtin() -> Self {
         let mut registry = Self::default();
         registry
@@ -121,7 +124,9 @@ impl Registry {
             .register("nvim", tools::nvim::provide)
             .register("time", tools::time::provide)
             .register_intrinsic(RENDER, agent::render)
-            .register_intrinsic(FACILITATOR, agent::facilitator);
+            .register_intrinsic(FACILITATOR, agent::facilitator)
+            .register_intrinsic(CALL, call::call)
+            .register_intrinsic(OBJECT, object::object);
         registry
     }
 

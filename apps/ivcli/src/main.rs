@@ -56,12 +56,17 @@ enum Command {
         #[arg(long)]
         agent: Option<String>,
     },
-    /// Calls an agent once and prints the outcome as JSON. Messages are
-    /// echoed to stderr as they arrive.
+    /// Calls an agent or a patch once and prints the outcome as JSON.
+    /// Messages are echoed to stderr as they arrive.
     Call {
+        /// An agent or patch.
         agent: String,
         /// The hook input, as JSON.
         input: String,
+        /// The hook to enter a patch through; a patch's only hook, or an
+        /// agent's `start`, by default.
+        #[arg(long)]
+        hook: Option<String>,
         /// Continues a session, resuming its inactive conversation with
         /// `agent`.
         #[arg(long, conflicts_with = "new_session")]
@@ -71,7 +76,7 @@ enum Command {
         #[arg(long)]
         new_session: bool,
     },
-    /// Lists agents with their input and output interfaces.
+    /// Lists agents and patches with their input and output interfaces.
     Agents,
     /// Connects to the runner's MCP servers now, authorizing any that use
     /// OAuth, rather than when an agent first uses them.
@@ -194,13 +199,29 @@ async fn main() -> anyhow::Result<()> {
         Command::Call {
             agent,
             input,
+            hook,
             session,
             new_session,
         } => {
             let patch = runtime
                 .agents
                 .get(&agent)
-                .with_context(|| format!("unknown agent `{agent}`"))?;
+                .or_else(|| runtime.patches.get(&agent))
+                .with_context(|| format!("unknown agent or patch `{agent}`"))?;
+            let hook: ivcore::NodeId = match hook {
+                Some(hook) => hook.as_str().into(),
+                None if runtime.agents.contains_key(&agent) => START.into(),
+                None => {
+                    let hooks: Vec<_> = patch.hooks().map(|(hook, _)| hook.clone()).collect();
+                    match hooks.as_slice() {
+                        [hook] => hook.clone(),
+                        _ => anyhow::bail!(
+                            "patch `{agent}` has {} hooks; choose one with `--hook`",
+                            hooks.len()
+                        ),
+                    }
+                }
+            };
             let input: serde_json::Value =
                 serde_json::from_str(&input).context("parsing input as JSON")?;
             let session = match session {
@@ -219,14 +240,23 @@ async fn main() -> anyhow::Result<()> {
                 session,
                 caller: None,
             };
-            let outcome = harness.call(patch, START, input, options)?.outcome().await;
+            let outcome = harness.call(patch, hook, input, options)?.outcome().await;
             harness.flush().await;
             println!("{}", serde_json::to_string_pretty(&outcome)?);
             Ok(())
         }
         Command::Agents => {
             println!("image {}", runtime.image);
-            for (name, patch) in &runtime.agents {
+            let patches = runtime
+                .patches
+                .iter()
+                .map(|(name, patch)| (format!("patch {name}"), patch));
+            for (name, patch) in runtime
+                .agents
+                .iter()
+                .map(|(name, patch)| (name.clone(), patch))
+                .chain(patches)
+            {
                 println!("{name}");
                 for (hook, schema) in patch.hooks() {
                     println!("  in  {hook}: {schema}");

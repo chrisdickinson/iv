@@ -1,5 +1,6 @@
 //! Prompt templates: text with `{{ path.to.value }}` substitutions, each
 //! optionally piped through filters, as in `{{ items | code | join }}`.
+//! `{{ . }}` substitutes the whole input.
 
 use std::fmt;
 use std::str::FromStr;
@@ -72,15 +73,14 @@ impl FromStr for Template {
                 .find("}}")
                 .ok_or(TemplateError::Unclosed(offset + start))?;
             let mut pipeline = after[..end].split('|');
-            let path: Vec<String> = pipeline
-                .next()
-                .unwrap_or_default()
+            let head = pipeline.next().unwrap_or_default().trim();
+            let path: Vec<String> = head
                 .split('.')
                 .map(str::trim)
                 .filter(|segment| !segment.is_empty())
                 .map(str::to_owned)
                 .collect();
-            if path.is_empty() {
+            if path.is_empty() && head != "." {
                 return Err(TemplateError::Empty(offset + start));
             }
             let filters = pipeline
@@ -121,6 +121,13 @@ impl fmt::Display for Template {
         for part in &self.parts {
             match part {
                 Part::Text(text) => f.write_str(text)?,
+                Part::Var { path, filters } if path.is_empty() => {
+                    f.write_str("{{.")?;
+                    for filter in filters {
+                        write!(f, " | {filter}")?;
+                    }
+                    f.write_str("}}")?;
+                }
                 Part::Var { path, filters } => {
                     write!(f, "{{{{{}", path.join("."))?;
                     for filter in filters {
@@ -187,10 +194,19 @@ impl Template {
     /// Returns the input schema the template implies: an open object
     /// requiring each substituted path. Leaves are strings, or arrays when
     /// joined; a path used both as a leaf and as a prefix of another path, or
-    /// as leaves of different kinds, accepts any value.
+    /// as leaves of different kinds, accepts any value. A template that
+    /// substitutes only `{{.}}` takes a string (or an array, joined).
     pub fn schema(&self) -> Schema {
-        let mut root = Shape::Branch(IndexMap::new());
-        for part in &self.parts {
+        schema_of([self])
+    }
+}
+
+/// Returns the input schema that `templates`, rendered over the same input,
+/// imply together; see [`Template::schema`].
+pub fn schema_of<'t>(templates: impl IntoIterator<Item = &'t Template>) -> Schema {
+    let mut root = Shape::Branch(IndexMap::new());
+    for template in templates {
+        for part in &template.parts {
             if let Part::Var { path, filters } = part {
                 let leaf = if filters.contains(&Filter::Join) {
                     Schema::array(Schema::any())
@@ -200,8 +216,8 @@ impl Template {
                 root.insert(path, leaf);
             }
         }
-        root.into_schema()
     }
+    root.into_schema()
 }
 
 impl Filter {
@@ -240,10 +256,18 @@ enum Shape {
 
 impl Shape {
     fn insert(&mut self, path: &[String], leaf: Schema) {
+        // Only the root is given an empty path: `{{.}}`.
         let Some((head, tail)) = path.split_first() else {
+            *self = match self {
+                Shape::Branch(children) if children.is_empty() => Shape::Leaf(leaf),
+                Shape::Leaf(existing) if *existing == leaf => return,
+                _ => Shape::Conflict,
+            };
             return;
         };
         let Shape::Branch(children) = self else {
+            // A root substituted whole and by path.
+            *self = Shape::Conflict;
             return;
         };
         let child = children.entry(head.clone()).or_insert_with(|| {
@@ -285,6 +309,8 @@ impl Shape {
 mod tests {
     use serde_json::json;
 
+    use ivcore::Schema;
+
     use super::{Filter, Template, TemplateError};
 
     #[test]
@@ -294,6 +320,36 @@ mod tests {
             .render(&json!({"user": {"name": "Ada"}, "age": 36}))
             .unwrap();
         assert_eq!(rendered, "Hi Ada, you are 36.");
+    }
+
+    #[test]
+    fn test_dot_substitutes_the_whole_input() {
+        let template: Template = "Review:\n{{ . }}".parse().unwrap();
+        assert_eq!(
+            template.render(&json!("fn main() {}")).unwrap(),
+            "Review:\nfn main() {}"
+        );
+        assert_eq!(template.schema(), Schema::string());
+        assert_eq!(template.to_string(), "Review:\n{{.}}");
+        let mixed: Template = "{{.}} {{name}}".parse().unwrap();
+        assert_eq!(mixed.schema(), Schema::any());
+        assert_eq!(
+            "{{}}".parse::<Template>().unwrap_err(),
+            TemplateError::Empty(0)
+        );
+    }
+
+    #[test]
+    fn test_schema_of_merges_templates() {
+        let a: Template = "{{name}}".parse().unwrap();
+        let b: Template = "{{tags | join}}".parse().unwrap();
+        assert_eq!(
+            super::schema_of([&a, &b]),
+            "{{name}}{{tags | join}}"
+                .parse::<Template>()
+                .unwrap()
+                .schema()
+        );
     }
 
     #[test]
