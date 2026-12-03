@@ -2,17 +2,22 @@
 //! deployment an image is linked against.
 //!
 //! `iv.kdl` says what the harness is. A profile names an interface, from the
-//! prelude (`std.kdl`) or the document; an agent names a provider slot. The
-//! [`build`] validates the graph and emits an [`Image`]. `runner.kdl` says
-//! where the harness runs: the provider filling each slot, MCP servers
-//! implementing interfaces (`implement`), the database, and the root relative
-//! profile paths resolve against.
+//! prelude (`std.kdl`) or the document; a world names the profiles and
+//! agents it offers; an agent names a provider slot and the world it uses
+//! (`using`, or an inline `world { }` named after the agent). The [`build`]
+//! validates the graph and emits an [`Image`]. `runner.kdl` says where the
+//! harness runs: the provider filling each slot, MCP servers implementing
+//! interfaces (`implement`), the database, and the root relative profile
+//! paths resolve against.
 //!
 //! A profile's parameters split the same way. Its *binding* (`binding { }`
 //! in `iv.kdl`) is build-time parameterization, baked into the image and
-//! visible to model-facing text. Its *configuration* (`profile <name> { }`
-//! in `runner.kdl`) is supplied when the runner links the image. Each
-//! interface declares which of its keys are which.
+//! visible to model-facing text. Its *configuration* is supplied when the
+//! runner links the image: `profile <name> { }` in `runner.kdl` configures
+//! it in every world, and `world <name> { profile <name> { } }` in one,
+//! over that. Each interface declares which of its keys are which. A
+//! world's `implement <profile> { }` implements one of its profiles with an
+//! MCP server.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -23,14 +28,13 @@ use ivagent::interface::ProfileError;
 use ivagent::mcp::{McpServer, Transport};
 use ivagent::{
     AgentSpec, Capability, Deployment, ExitSpec, Image, ImageAgent, ImageProfile, Interface,
-    LinkFailure, ProfileSpec, ProviderBinding, ProviderPath, Registry, Runtime, Services, Slot,
-    Template, Text, WorldEntry,
+    LinkFailure, ProfileConfig, ProfileSpec, ProviderBinding, ProviderPath, Registry, Runtime,
+    Services, Slot, Template, Text, WorldEntry,
 };
 use ivllm::{
     Anthropic, AnthropicConfig, Bedrock, BedrockConfig, OpenAiCompatible, OpenAiConfig, Provider,
     SendReasoning,
 };
-use serde_json::Value;
 
 mod parse;
 
@@ -44,6 +48,9 @@ pub struct Config {
     /// The prelude's interfaces, then the document's.
     pub interfaces: IndexMap<String, Arc<Interface>>,
     pub profiles: IndexMap<String, ProfileSpec>,
+    /// Top-level worlds, then agents' inline ones. An agent entry's
+    /// description is its `description=` override, if any.
+    pub worlds: IndexMap<String, Vec<WorldEntry>>,
     pub agents: IndexMap<String, AgentConfig>,
 }
 
@@ -55,9 +62,8 @@ pub struct AgentConfig {
     /// The prompt template; the agent's input schema is inferred from it,
     /// and every variant infers the same one.
     pub prompt: Text<Template>,
-    /// What the agent can use: profiles and other agents. An agent entry's
-    /// description is its `description=` override, if any.
-    pub world: Vec<WorldEntry>,
+    /// The world the agent uses, by name.
+    pub world: Option<String>,
     /// The exit requirement: tools the agent must conclude by calling.
     pub exits: Vec<ExitSpec>,
     pub max_turns: usize,
@@ -77,7 +83,8 @@ pub struct RunnerConfig {
     /// MCP servers by the interface each implements, in place of any
     /// built-in implementation.
     pub implementations: IndexMap<String, Transport>,
-    /// Configuration by profile; see [`RunnerConfig::profile_config`].
+    /// Configuration by profile and world; see
+    /// [`RunnerConfig::profile_config`].
     pub(crate) profiles: parse::RunnerProfiles,
 }
 
@@ -148,18 +155,22 @@ pub enum ConfigError {
     NoAgents,
     #[error("unknown agent `{0}`")]
     UnknownAgent(String),
-    #[error("agent `{agent}` uses unknown agent `{callee}`")]
-    UnknownCallee { agent: String, callee: String },
+    #[error("world `{world}` uses unknown agent `{callee}`")]
+    UnknownCallee { world: String, callee: String },
     #[error("agent `{agent}` uses unknown provider slot `{slot}`")]
     UnknownSlot { agent: String, slot: String },
-    #[error("agent `{agent}` uses unknown profile `{profile}`")]
-    UnknownProfile { agent: String, profile: String },
-    #[error("agent `{agent}` has two tools named `{tool}`")]
-    DuplicateTool { agent: String, tool: String },
-    #[error("agent `{agent}`: exit `{exit}` shadows a tool in its world")]
-    ShadowedExit { agent: String, exit: String },
-    #[error("agents call each other in a cycle: {0}")]
-    Cycle(String),
+    #[error("agent `{agent}` uses unknown world `{world}`")]
+    UnknownWorld { agent: String, world: String },
+    #[error("world `{world}` uses unknown profile `{profile}`")]
+    UnknownProfile { world: String, profile: String },
+    #[error("world `{world}` has two tools named `{tool}`")]
+    DuplicateTool { world: String, tool: String },
+    #[error("agent `{agent}`: exit `{exit}` shadows a tool in world `{world}`")]
+    ShadowedExit {
+        agent: String,
+        world: String,
+        exit: String,
+    },
     #[error(transparent)]
     Profile(#[from] ProfileError),
     #[error("provider `{provider}` reads its API key from `{var}`, which is not set")]
@@ -178,13 +189,12 @@ impl Config {
         parse::config(text, path)
     }
 
-    /// Returns each agent as data. An agent used as a tool without a
-    /// `description=` is described by its own `description`.
-    pub fn agent_specs(&self) -> Result<IndexMap<String, AgentSpec>, ConfigError> {
-        let mut specs = IndexMap::with_capacity(self.agents.len());
-        for (name, agent) in &self.agents {
-            let mut world = agent.world.clone();
-            for entry in &mut world {
+    /// Returns each world, with each agent entry lacking a `description=`
+    /// described by the agent's own `description`.
+    pub fn worlds(&self) -> Result<IndexMap<String, Vec<WorldEntry>>, ConfigError> {
+        let mut worlds = self.worlds.clone();
+        for (name, world) in &mut worlds {
+            for entry in world {
                 let WorldEntry::Agent {
                     agent: callee,
                     description,
@@ -197,27 +207,34 @@ impl Config {
                     self.agents
                         .get(callee)
                         .ok_or_else(|| ConfigError::UnknownCallee {
-                            agent: name.clone(),
+                            world: name.clone(),
                             callee: callee.clone(),
                         })?;
                 if description.is_none() {
                     description.clone_from(&callee_config.description);
                 }
             }
-            specs.insert(
-                name.clone(),
-                AgentSpec {
+        }
+        Ok(worlds)
+    }
+
+    /// Returns each agent as data.
+    pub fn agent_specs(&self) -> IndexMap<String, AgentSpec> {
+        self.agents
+            .iter()
+            .map(|(name, agent)| {
+                let spec = AgentSpec {
                     name: name.clone(),
                     provider: agent.provider.clone(),
                     system: agent.system.clone(),
                     prompt: agent.prompt.clone(),
-                    world,
+                    world: agent.world.clone(),
                     exits: agent.exits.clone(),
                     max_turns: agent.max_turns,
-                },
-            );
-        }
-        Ok(specs)
+                };
+                (name.clone(), spec)
+            })
+            .collect()
     }
 }
 
@@ -260,10 +277,11 @@ impl RunnerConfig {
         registry
     }
 
-    /// Returns the configuration for each profile the runner configures,
-    /// shaped by the config schema `image` gives the profile's interface.
-    pub fn profile_config(&self, image: &Image) -> Result<IndexMap<String, Value>, ConfigError> {
-        self.profiles.config(image)
+    /// Returns how the runner configures profiles, in every world and in
+    /// each, shaped by the config schema `image` gives each profile's
+    /// interface, with each world's MCP servers.
+    pub fn profile_config(&self, image: &Image) -> Result<ProfileConfig, ConfigError> {
+        self.profiles.config(image, &self.root)
     }
 
     /// Builds each provider, reading API keys from the environment.
@@ -294,7 +312,8 @@ fn read(path: &Path) -> Result<String, ConfigError> {
 
 /// Validates `config` and builds its image. Each slot's requirements are
 /// those it declares plus those its agents imply, e.g. structured output
-/// for an agent with exits.
+/// for an agent with exits. Agents may call each other in cycles: an agent
+/// is called by name when its tool runs.
 pub fn build(config: &Config) -> Result<Image, ConfigError> {
     let default_agent = match &config.default_agent {
         Some(name) if config.agents.contains_key(name) => name.clone(),
@@ -315,29 +334,44 @@ pub fn build(config: &Config) -> Result<Image, ConfigError> {
             .collect();
         selected.insert(name.as_str(), tools);
     }
-    let specs = config.agent_specs()?;
+    let worlds = config.worlds()?;
+    let mut tools = IndexMap::with_capacity(worlds.len());
+    for (name, world) in &worlds {
+        tools.insert(name.as_str(), world_tools(name, world, &selected)?);
+    }
+    let specs = config.agent_specs();
     let mut slots = config.slots.clone();
     for spec in specs.values() {
-        check_world(spec, &selected)?;
+        let world = match &spec.world {
+            None => &[][..],
+            Some(world) => {
+                let names = tools
+                    .get(world.as_str())
+                    .ok_or_else(|| ConfigError::UnknownWorld {
+                        agent: spec.name.clone(),
+                        world: world.clone(),
+                    })?;
+                if let Some(exit) = spec.exits.iter().find(|exit| names.contains(&exit.name)) {
+                    return Err(ConfigError::ShadowedExit {
+                        agent: spec.name.clone(),
+                        world: world.clone(),
+                        exit: exit.name.clone(),
+                    });
+                }
+                &worlds[world][..]
+            }
+        };
         let slot = slots
             .get_mut(&spec.provider)
             .ok_or_else(|| ConfigError::UnknownSlot {
                 agent: spec.name.clone(),
                 slot: spec.provider.clone(),
             })?;
-        for requirement in spec.requirements() {
+        for requirement in spec.requirements(world) {
             if !slot.requires.contains(&requirement) {
                 slot.requires.push(requirement);
             }
         }
-    }
-    let mut order = Order {
-        specs: &specs,
-        done: HashSet::new(),
-        visiting: IndexSet::new(),
-    };
-    for name in specs.keys() {
-        order.visit(name)?;
     }
     let used: HashSet<&str> = config
         .profiles
@@ -358,6 +392,7 @@ pub fn build(config: &Config) -> Result<Image, ConfigError> {
             .iter()
             .map(|(name, profile)| (name.clone(), ImageProfile::from(profile)))
             .collect(),
+        worlds,
         agents: specs
             .iter()
             .map(|(name, spec)| (name.clone(), ImageAgent::from(spec)))
@@ -365,29 +400,33 @@ pub fn build(config: &Config) -> Result<Image, ConfigError> {
     })
 }
 
-/// Checks that `spec`'s world names known profiles, that its tools have
-/// distinct names after renaming, and that no exit shadows one. `selected`
-/// holds each profile's tools.
-fn check_world(spec: &AgentSpec, selected: &IndexMap<&str, Vec<&str>>) -> Result<(), ConfigError> {
+/// Returns the names of world `name`'s tools, checking that it uses known
+/// profiles and that its tools have distinct names after renaming.
+/// `selected` holds each profile's tools.
+fn world_tools(
+    name: &str,
+    world: &[WorldEntry],
+    selected: &IndexMap<&str, Vec<&str>>,
+) -> Result<HashSet<String>, ConfigError> {
     let mut names = HashSet::new();
     let mut add = |tool: String| {
         if names.insert(tool.clone()) {
             Ok(())
         } else {
             Err(ConfigError::DuplicateTool {
-                agent: spec.name.clone(),
+                world: name.to_owned(),
                 tool,
             })
         }
     };
-    for entry in &spec.world {
+    for entry in world {
         match entry {
             WorldEntry::Profile { profile, rename } => {
                 let tools =
                     selected
                         .get(profile.as_str())
                         .ok_or_else(|| ConfigError::UnknownProfile {
-                            agent: spec.name.clone(),
+                            world: name.to_owned(),
                             profile: profile.clone(),
                         })?;
                 for tool in tools {
@@ -401,42 +440,7 @@ fn check_world(spec: &AgentSpec, selected: &IndexMap<&str, Vec<&str>>) -> Result
             }
         }
     }
-    match spec.exits.iter().find(|exit| names.contains(&exit.name)) {
-        Some(exit) => Err(ConfigError::ShadowedExit {
-            agent: spec.name.clone(),
-            exit: exit.name.clone(),
-        }),
-        None => Ok(()),
-    }
-}
-
-/// Visits agents callees-first, rejecting cycles.
-struct Order<'a> {
-    specs: &'a IndexMap<String, AgentSpec>,
-    done: HashSet<&'a str>,
-    visiting: IndexSet<&'a str>,
-}
-
-impl<'a> Order<'a> {
-    fn visit(&mut self, name: &'a str) -> Result<(), ConfigError> {
-        if self.done.contains(name) {
-            return Ok(());
-        }
-        if !self.visiting.insert(name) {
-            let mut chain: Vec<&str> = self.visiting.iter().copied().collect();
-            chain.push(name);
-            return Err(ConfigError::Cycle(chain.join(" -> ")));
-        }
-        let spec = &self.specs[name];
-        for entry in &spec.world {
-            if let WorldEntry::Agent { agent, .. } = entry {
-                self.visit(agent)?;
-            }
-        }
-        self.visiting.shift_remove(name);
-        self.done.insert(name);
-        Ok(())
-    }
+    Ok(names)
 }
 
 // MARK: Loading
@@ -547,7 +551,7 @@ mod tests {
         AllowAll, Image, ImageError, LinkProblem, MemoryStore, ProviderPath, Registry, Services,
         World, tools,
     };
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use ivagent::mcp::{Auth, Transport};
     use ivcore::PatchSpec;
@@ -614,12 +618,12 @@ provider local {
             panic!("{error:?}");
         };
         assert!(
-            matches!(failure.problems[..], [LinkProblem::Profile(_)]),
+            matches!(failure.problems[..], [LinkProblem::Profile { .. }]),
             "{failure:?}"
         );
         assert_eq!(
             failure.problems[0].to_string(),
-            "profile `shell` doesn't satisfy interface `shell` (1 problem):\n  tool `run`, \
+            "world `a`: profile `shell` doesn't satisfy interface `shell` (1 problem):\n  tool `run`, \
              parameter `args`: the spec allows string; the implementation accepts only \
              array<string>"
         );
@@ -673,7 +677,7 @@ provider local {
         let problems: Vec<String> = failure.problems.iter().map(ToString::to_string).collect();
         assert_eq!(
             problems,
-            ["profile `tracker`: no implementation of interface `issues` is registered"]
+            ["world `a`: profile `tracker`: no implementation of interface `issues` is registered"]
         );
     }
 
@@ -837,8 +841,9 @@ agent a {
             Path::new("iv.kdl"),
         )
         .unwrap();
+        assert_eq!(config.agents["a"].world.as_deref(), Some("a"));
         assert_eq!(
-            config.agents["a"].world,
+            config.worlds["a"],
             [
                 WorldEntry::Profile {
                     profile: "deps".to_owned(),
@@ -1228,7 +1233,7 @@ agent a {
             proxy: Arc::new(AllowAll),
         };
         let runtime = assemble(&config, &runner, &services, &Registry::builtin()).unwrap();
-        let specs = config.agent_specs().unwrap();
+        let specs = config.agent_specs();
         for (name, patch) in &runtime.agents {
             let spec = specs[name].patch();
             assert_eq!(patch.spec().unwrap(), spec, "{name}");
@@ -1289,7 +1294,7 @@ provider local {
         assert_eq!(read, image);
         assert_eq!(read.hash(), image.hash());
         let file: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(file["format"], 2);
+        assert_eq!(file["format"], 3);
         assert_eq!(file["hash"], image.hash().to_string());
     }
 
@@ -1310,7 +1315,7 @@ provider local {
             Image::from_json(r#"{"format": 1, "hash": "?", "image": {"old": true}}"#).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "the image is format 1; this runner reads format 2"
+            "the image is format 1; this runner reads format 3"
         );
     }
 
@@ -1352,7 +1357,8 @@ agent b {
                 "agent `b` has exits and requires `structured_output`",
             ]
         );
-        assert_eq!(image.agents["a"].agents, ["b"]);
+        assert_eq!(image.agents["a"].world.as_deref(), Some("a"));
+        assert_eq!(image.agents["b"].world, None);
     }
 
     #[test]
@@ -1423,7 +1429,7 @@ provider main {
             problems,
             "  provider slot `main` (thinkingmachines:inkling:2-mini):\n    agent `c` has exits \
              and requires `structured_output`; the provider doesn't declare it\n  provider slot \
-             `spare`: the runner doesn't fill it\n  profile `tracker`: no implementation of \
+             `spare`: the runner doesn't fill it\n  world `a`: profile `tracker`: no implementation of \
              interface `issues` is registered"
         );
     }
@@ -1476,7 +1482,7 @@ agent a {
         .unwrap();
         assert_eq!(
             build(&config).unwrap_err().to_string(),
-            "agent `a` uses unknown profile `nope`"
+            "world `a` uses unknown profile `nope`"
         );
     }
 
@@ -1504,7 +1510,7 @@ agent x {
         .unwrap();
         assert_eq!(
             build(&config).unwrap_err().to_string(),
-            "agent `x` has two tools named `clock_now`"
+            "world `x` has two tools named `clock_now`"
         );
     }
 
@@ -1531,7 +1537,7 @@ agent x {
         .unwrap();
         assert_eq!(
             build(&config).unwrap_err().to_string(),
-            "agent `x`: exit `now` shadows a tool in its world"
+            "agent `x`: exit `now` shadows a tool in world `x`"
         );
     }
 
@@ -1956,7 +1962,7 @@ provider main {{
         let config = runner("profile net {\n    hosts \"example.com\"\n}\n")
             .profile_config(&image)
             .unwrap();
-        assert_eq!(config["net"], json!({"hosts": ["example.com"]}));
+        assert_eq!(config.profiles["net"], json!({"hosts": ["example.com"]}));
         assert_eq!(image.profiles["net"].binding, json!({"label": "net"}));
     }
 
@@ -1992,21 +1998,15 @@ provider main {{
             panic!("{error:?}");
         };
         let problems: Vec<String> = failure.problems.iter().map(ToString::to_string).collect();
-        assert_eq!(problems.len(), 3, "{problems:#?}");
+        // `net` isn't in a world, so it isn't linked or checked.
+        assert_eq!(problems.len(), 2, "{problems:#?}");
         assert_eq!(
             problems[0],
             "the runner configures profile `nope`, which the image doesn't have"
         );
         assert!(
             problems[1].starts_with(
-                "profile `net` has invalid runner config for interface `hosts` at `$`: missing \
-                 required property `hosts`"
-            ),
-            "{problems:#?}"
-        );
-        assert!(
-            problems[2].starts_with(
-                "profile `cargo` has invalid runner config for interface `command` at `$.root`"
+                "world `a`: profile `cargo` has invalid runner config for interface `command` at `$.root`"
             ),
             "{problems:#?}"
         );
@@ -2020,7 +2020,7 @@ provider main {{
             .profile_config(&image)
             .unwrap();
         let mut spec = config.profiles["cargo"].clone();
-        spec.config = profile_config["cargo"].clone();
+        spec.config = profile_config.profiles["cargo"].clone();
         let seen = Arc::new(std::sync::Mutex::new(None));
         let mut registry = Registry::builtin();
         let capture = seen.clone();
@@ -2035,6 +2035,148 @@ provider main {{
         assert_eq!(
             seen.lock().unwrap().take(),
             Some(json!({"allow": ["cargo check"], "root": "/work"}))
+        );
+    }
+
+    // MARK: Worlds
+
+    const WORLDS: &str = r#"
+provider main
+profile files {
+    interface "fs"
+    except "write_file" "edit_file" "delete_file"
+}
+world shared {
+    profile "files"
+}
+agent x {
+    provider "main"
+    using "shared"
+}
+agent y {
+    provider "main"
+    using "shared"
+}
+agent z {
+    provider "main"
+    world {
+        profile "files"
+        agent "z"
+    }
+}
+"#;
+
+    #[test]
+    fn test_agents_name_a_world_or_hold_their_own() {
+        let config = Config::parse(WORLDS, Path::new("iv.kdl")).unwrap();
+        assert_eq!(config.worlds.keys().collect::<Vec<_>>(), ["shared", "z"]);
+        let image = build(&config).unwrap();
+        assert_eq!(image.agents["x"].world.as_deref(), Some("shared"));
+        assert_eq!(image.agents["y"].world.as_deref(), Some("shared"));
+        assert_eq!(image.agents["z"].world.as_deref(), Some("z"));
+    }
+
+    #[test]
+    fn test_inline_world_may_be_named() {
+        let config = Config::parse(
+            "provider main\nagent a {\n    provider \"main\"\n    world tools {\n    }\n}\n\
+             agent b {\n    provider \"main\"\n    using \"tools\"\n}\n",
+            Path::new("iv.kdl"),
+        )
+        .unwrap();
+        assert_eq!(config.agents["a"].world.as_deref(), Some("tools"));
+        build(&config).unwrap();
+    }
+
+    #[test]
+    fn test_worlds_must_be_named_once() {
+        let error = Config::parse(
+            "world a {\n}\nagent a {\n    provider \"main\"\n    world {\n    }\n}\n",
+            Path::new("iv.kdl"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "parsing `iv.kdl`: line 5: world `a` is defined twice"
+        );
+        let error = Config::parse(
+            "agent a {\n    provider \"main\"\n    using \"b\"\n    world {\n    }\n}\n",
+            Path::new("iv.kdl"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "parsing `iv.kdl`: line 4: agent `a` has both `using` and `world`; use one"
+        );
+    }
+
+    #[test]
+    fn test_build_rejects_an_unknown_world() {
+        let config = Config::parse(
+            "provider main\nagent a {\n    provider \"main\"\n    using \"nope\"\n}\n",
+            Path::new("iv.kdl"),
+        )
+        .unwrap();
+        assert_eq!(
+            build(&config).unwrap_err().to_string(),
+            "agent `a` uses unknown world `nope`"
+        );
+    }
+
+    #[test]
+    fn test_agents_may_call_each_other_in_cycles() {
+        let config = Config::parse(
+            "provider main\nagent a {\n    provider \"main\"\n    world {\n        agent \"b\"\n    \
+             }\n}\nagent b {\n    provider \"main\"\n    world {\n        agent \"a\"\n        \
+             agent \"b\"\n    }\n}\n",
+            Path::new("iv.kdl"),
+        )
+        .unwrap();
+        let runtime = assemble(&config, &runner(""), &services(), &Registry::builtin()).unwrap();
+        assert_eq!(runtime.agents.keys().collect::<Vec<_>>(), ["a", "b"]);
+    }
+
+    /// Links `WORLDS` against `runner`, returning the root each linking of
+    /// `files` was configured with.
+    fn roots(runner: &RunnerConfig) -> Result<Vec<Value>, ConfigError> {
+        let config = Config::parse(WORLDS, Path::new("iv.kdl")).unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let capture = seen.clone();
+        let mut registry = Registry::builtin();
+        registry.register("fs", move |request: &ivagent::interface::Request<'_>| {
+            capture.lock().unwrap().push(request.config["root"].clone());
+            tools::fs::provide(request)
+        });
+        assemble(&config, runner, &services(), &registry)?;
+        Ok(seen.lock().unwrap().clone())
+    }
+
+    #[test]
+    fn test_world_config_overrides_profile_config() {
+        let runner = runner(
+            "profile files {\n    root \"/everywhere\"\n}\nworld z {\n    profile files {\n        \
+             root \"/z\"\n    }\n}\n",
+        );
+        // `shared` links `files` once, for both of its agents.
+        assert_eq!(roots(&runner).unwrap(), [json!("/everywhere"), json!("/z")]);
+    }
+
+    #[test]
+    fn test_link_checks_world_config() {
+        let error = roots(&runner(
+            "world nope {\n}\nworld z {\n    profile other {\n    }\n}\n",
+        ))
+        .unwrap_err();
+        let ConfigError::Link(failure) = error else {
+            panic!("{error:?}");
+        };
+        let problems: Vec<String> = failure.problems.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            problems,
+            [
+                "the runner configures world `nope`, which the image doesn't have",
+                "the runner configures profile `other` in world `z`, which doesn't use it",
+            ]
         );
     }
 }

@@ -56,6 +56,11 @@ profile nvim {
 }
 
 // MARK: Agents
+// Each agent uses a world: what it can call, profiles and agents. A world is
+// named at top level (`world code { … }`) and used by name (`using "code"`),
+// so agents can share one, or held inline (`world { … }`), named after its
+// agent. An agent in a world is called by name, so agents may call each
+// other, themselves included. The runner configures each world's profiles.
 
 agent assistant {
     provider "main"

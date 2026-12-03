@@ -3,7 +3,7 @@
 //!
 //! An [`AgentSpec`] is an agent as data. Its patch names its intrinsics,
 //! [`RENDER`] and [`FACILITATOR`], with their arguments; linking constructs
-//! them against a provider, profiles, and the agents it calls. An [`Agent`]
+//! them against a provider and a linked world. An [`Agent`]
 //! is built directly from live parts instead, e.g. in tests, and its patch
 //! isn't data.
 
@@ -44,9 +44,11 @@ pub enum AgentError {
     ShadowedExit(String),
     #[error("unknown provider `{0}`")]
     UnknownProvider(String),
-    #[error("unknown profile `{0}`")]
-    UnknownProfile(String),
-    #[error("agent `{0}` isn't linked; link the agents an agent calls before it")]
+    #[error("unknown world `{0}`")]
+    UnknownWorld(String),
+    #[error("world `{world}` uses profile `{profile}`, which isn't linked")]
+    UnknownProfile { world: String, profile: String },
+    #[error("unknown agent `{0}`")]
     UnknownAgent(String),
     #[error("{what} has no variant for provider path `{path}` and no fallback")]
     NoVariant { what: String, path: ProviderPath },
@@ -133,15 +135,16 @@ pub struct AgentSpec {
     pub system: Text,
     /// Every variant infers the same input schema, the agent's hook schema.
     pub prompt: Text<Template>,
-    /// What the agent can use: profiles and other agents.
-    pub world: Vec<WorldEntry>,
+    /// The world the agent uses, by name; with none, it has no tools but its
+    /// exits.
+    pub world: Option<String>,
     /// The exit requirement: the agent concludes with one of these, named
     /// with its arguments.
     pub exits: Vec<ExitSpec>,
     pub max_turns: usize,
 }
 
-/// One item of an agent's world.
+/// One item of a world.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WorldEntry {
@@ -183,17 +186,19 @@ struct FacilitatorArgs {
     agent: String,
     provider: String,
     system: Text,
-    world: Vec<WorldEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    world: Option<String>,
     exits: Vec<ExitSpec>,
     max_turns: usize,
 }
 
 impl AgentSpec {
     /// Returns what the agent requires of its provider: tools when it has
-    /// any, and structured output when it has exits.
-    pub fn requirements(&self) -> Vec<Requirement> {
+    /// any, and structured output when it has exits. `world` is the world
+    /// it uses.
+    pub fn requirements(&self, world: &[WorldEntry]) -> Vec<Requirement> {
         let mut requirements = Vec::new();
-        if !self.world.is_empty() || !self.exits.is_empty() {
+        if !world.is_empty() || !self.exits.is_empty() {
             requirements.push(Requirement {
                 capability: Capability::Tools,
                 reason: Reason::Tools {
@@ -300,7 +305,7 @@ pub(crate) fn render(args: &Value, ctx: &LinkContext<'_>) -> anyhow::Result<Arc<
 }
 
 /// Constructs [`FACILITATOR`]: resolves the agent's text for its provider
-/// and gathers its world from linked profiles and agents.
+/// and instantiates its linked world for that provider.
 pub(crate) fn facilitator(
     args: &Value,
     ctx: &LinkContext<'_>,
@@ -330,24 +335,37 @@ pub(crate) fn facilitator(
             })?,
         });
     }
-    let mut profiles: Vec<ToolProfile> = Vec::with_capacity(args.world.len());
-    for entry in &args.world {
+    let world = args
+        .world
+        .as_ref()
+        .map(|name| {
+            ctx.worlds
+                .get(name)
+                .map(|world| (name, world))
+                .ok_or_else(|| AgentError::UnknownWorld(name.clone()))
+        })
+        .transpose()?;
+    let entries = world.map_or(&[][..], |(_, world)| &world.entries[..]);
+    let mut profiles: Vec<ToolProfile> = Vec::with_capacity(entries.len());
+    for entry in entries {
         profiles.push(match entry {
-            WorldEntry::Profile { profile, rename } => ctx
-                .profiles
-                .get(profile)
-                .ok_or_else(|| AgentError::UnknownProfile(profile.clone()))?
-                .instantiate(rename.as_ref(), path)
-                .map_err(AgentError::from)?,
+            WorldEntry::Profile { profile, rename } => {
+                let (name, world) = world.expect("only a world has entries");
+                world
+                    .profiles
+                    .get(profile)
+                    .ok_or_else(|| AgentError::UnknownProfile {
+                        world: name.clone(),
+                        profile: profile.clone(),
+                    })?
+                    .instantiate(rename.as_ref(), path)
+                    .map_err(AgentError::from)?
+            }
             WorldEntry::Agent {
                 agent,
                 name,
                 description,
             } => {
-                let patch = ctx
-                    .agents
-                    .get(agent)
-                    .ok_or_else(|| AgentError::UnknownAgent(agent.clone()))?;
                 let description = match description {
                     Some(text) => text
                         .resolve(path)
@@ -356,8 +374,8 @@ pub(crate) fn facilitator(
                     None => format!("Delegates to the `{agent}` agent."),
                 };
                 let tool = name.as_deref().unwrap_or(agent);
-                tools::patch::profile(tool, description, patch.clone(), START.into())
-                    .expect("every agent's patch has a `start` hook")
+                tools::patch::agent(tool, description, ctx.agents, agent, START.into())
+                    .ok_or_else(|| AgentError::UnknownAgent(agent.clone()))?
             }
         });
     }

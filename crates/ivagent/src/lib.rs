@@ -23,13 +23,13 @@ pub use attach::{AttachFailure, AttachProblem, Attachment, Connection, Offer, Re
 pub use facilitator::{Facilitator, FacilitatorParts, REPLY};
 pub use image::{
     Capability, Deployment, Image, ImageAgent, ImageError, ImageProfile, LinkFailure, LinkProblem,
-    Reason, Requirement, Runtime, Slot,
+    ProfileConfig, Reason, Requirement, Runtime, Slot, WorldConfig,
 };
 pub use interface::{
     Factory, Interface, Linked, Mismatch, ProfileError, ProfileSpec, Provided, Rename, Selection,
     ToolSpec,
 };
-pub use link::{IntrinsicFactory, LinkContext, ProviderBinding, Registry};
+pub use link::{IntrinsicFactory, LinkContext, LinkedWorld, ProviderBinding, Registry};
 pub use store::{AgentEvent, ConversationStore, Entry, MemoryStore, NewConversation, Session};
 pub use template::{Template, TemplateError};
 pub use text::{Parameters, ProviderPath, Text};
