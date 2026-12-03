@@ -74,12 +74,16 @@ provider main {
 
 // An MCP server can implement an interface in place of the built-in one, in
 // every world (or one profile of one world, with `implement <profile>` in its
-// `world` block),
-// spawned (`command "npx" "-y" "…"`, with optional `env KEY="…"`) or remote
-// (`mcp "https://…"`, with optional `auth "bearer" env="TOKEN_VAR"`). Its
+// `world` block), spawned (`command "npx" "-y" "…"`, with optional `env
+// KEY="…"`) or remote (`mcp "https://…"`). A remote server may take `auth
+// "bearer" env="TOKEN_VAR"`, or `auth "oauth"`: iv discovers the server's
+// authorization server, registers itself (or uses `client_id=`, with
+// `client_secret_env=`), and authorizes through your browser; `scope=` and
+// `redirect_port=` are optional. Grants are saved under $IV_STATE_DIR (default
+// ~/.local/state/iv) and refreshed. `iv login` authorizes ahead of a run. Its
 // tools are checked against the interface when an agent first uses them.
 //
 // implement "issues" {
 //     mcp "https://mcp.example.com/issues"
-//     auth "bearer" env="ISSUES_TOKEN"
+//     auth "oauth"
 // }
