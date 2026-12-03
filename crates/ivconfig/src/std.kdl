@@ -88,8 +88,9 @@ interface command {
 // The Neovim the harness runs in, over its RPC socket. Windows are named by
 // their ids, which stay the same while they're open, and tabs by number.
 interface nvim {
+    binding
     config {
-        param root "string" optional=#true description="The directory relative paths resolve against."
+        param root "string" optional=#true description="The directory relative paths resolve against; the runner's root by default."
         param socket "string" optional=#true description="Neovim's RPC address; `$NVIM`, which Neovim sets in its terminals, by default."
     }
     instructions """

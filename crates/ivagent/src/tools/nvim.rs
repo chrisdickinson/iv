@@ -24,27 +24,23 @@ use crate::world::ToolImpl;
 /// prompt), and then it shouldn't hold the agent up.
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The `nvim` interface's config.
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+/// The `nvim` interface's binding and configuration.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Settings {
-    /// The directory relative paths resolve against.
-    root: Option<PathBuf>,
+    /// The directory relative paths resolve against; the runner's root by
+    /// default.
+    #[serde(default = "crate::tools::here")]
+    root: PathBuf,
     /// Neovim's RPC address: a socket path, or `host:port`. `$NVIM` if
     /// unset, read at each call.
+    #[serde(default)]
     socket: Option<String>,
 }
 
 pub fn provide(request: &Request<'_>) -> anyhow::Result<Vec<Provided>> {
-    let settings: Settings = if request.config.is_null() {
-        Settings::default()
-    } else {
-        request.config()?
-    };
-    let nvim = Arc::new(Nvim::new(
-        request.resolve(settings.root.as_deref().unwrap_or(Path::new("."))),
-        settings.socket,
-    ));
+    let settings: Settings = request.config()?;
+    let nvim = Arc::new(Nvim::new(request.resolve(&settings.root), settings.socket));
     let mut provided = Vec::with_capacity(request.tools.len());
     for &tool in request.tools {
         let Some((lua, parameters)) = spec(tool) else {
