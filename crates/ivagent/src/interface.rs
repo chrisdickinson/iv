@@ -567,6 +567,27 @@ impl fmt::Debug for Linked {
 }
 
 impl Linked {
+    /// Returns the selected tool named `tool` in the interface, before any
+    /// renaming, with its implementation.
+    pub fn tool(&self, tool: &str) -> Option<(&ToolSpec, &Arc<dyn ToolImpl>)> {
+        let selected = self.profile.check().ok()?;
+        let index = selected.iter().position(|spec| spec.name == tool)?;
+        Some((selected[index], &self.implementations[index]))
+    }
+
+    /// Returns the names of the tools the profile selects, before renaming.
+    pub fn selected(&self) -> Vec<&str> {
+        self.profile
+            .check()
+            .map(|selected| selected.iter().map(|spec| spec.name.as_str()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Returns what attaches the profile's tools, for a remote profile.
+    pub fn attachment(&self) -> Option<&Arc<Attachment>> {
+        self.attachment.as_ref()
+    }
+
     /// Returns the tool profile an agent bound to a provider at `path` sees,
     /// with its tools renamed and the interface's text resolved for `path`
     /// and rendered for those names.

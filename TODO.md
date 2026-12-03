@@ -52,6 +52,7 @@ the answer follows the arrow.
   - [x] Define errors for provider failures, failed tools, crashed Facilitator → errors, panics, and behavior violations fail the root call; tool errors go back to the model
   - [x] Outer actions silently empty on exhaustion; root frames get *exhausted*. Reconcile. → exhaustion propagates outward to the Root Frame
   - [ ] Recovery: retry transient provider errors? Let a patch handle a failure (e.g. an error output) instead of failing the whole call?
+    - A **Call Action** routes a failed tool invocation to its `error` output; other actions still fail the call
 - [ ] Resume semantics (v1 has none: live records left by a dead process are logged `abandoned` and dropped at startup)
   - [ ] Resumed leaves re-execute: state at-least-once
   - [ ] Tool side effects repeat; idempotency expectations?

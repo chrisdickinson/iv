@@ -7,6 +7,7 @@ use tokio::sync::broadcast;
 
 pub mod agent;
 pub mod attach;
+pub mod call;
 pub mod facilitator;
 pub mod image;
 pub mod interface;
@@ -22,6 +23,7 @@ pub use agent::{
     AGENT_INTERFACE, Agent, AgentError, AgentSpec, ExitSpec, FACILITATOR, RENDER, START,
 };
 pub use attach::{AttachFailure, AttachProblem, Attachment, Connection, Offer, Remote, Scope};
+pub use call::{CALL, CallArgs, CallError, ERROR, SUCCESS};
 pub use facilitator::{Facilitator, FacilitatorParts, REPLY};
 pub use image::{
     Capability, Deployment, Image, ImageAgent, ImageError, ImageProfile, LinkFailure, LinkProblem,
