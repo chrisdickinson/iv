@@ -18,12 +18,14 @@ pub mod text;
 pub mod tools;
 pub mod world;
 
-pub use agent::{Agent, AgentError, AgentSpec, ExitSpec, FACILITATOR, RENDER, START, WorldEntry};
+pub use agent::{
+    AGENT_INTERFACE, Agent, AgentError, AgentSpec, ExitSpec, FACILITATOR, RENDER, START,
+};
 pub use attach::{AttachFailure, AttachProblem, Attachment, Connection, Offer, Remote, Scope};
 pub use facilitator::{Facilitator, FacilitatorParts, REPLY};
 pub use image::{
     Capability, Deployment, Image, ImageAgent, ImageError, ImageProfile, LinkFailure, LinkProblem,
-    ProfileConfig, Reason, Requirement, Runtime, Slot, WorldConfig,
+    Reason, Requirement, Runtime, Slot, WorldConfig,
 };
 pub use interface::{
     Factory, Interface, Linked, Mismatch, ProfileError, ProfileSpec, Provided, Rename, Selection,

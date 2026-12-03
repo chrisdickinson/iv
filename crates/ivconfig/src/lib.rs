@@ -1,23 +1,23 @@
 //! Configuration: builds `iv.kdl` into an image, and loads `runner.kdl`, the
 //! deployment an image is linked against.
 //!
-//! `iv.kdl` says what the harness is. A profile names an interface, from the
-//! prelude (`std.kdl`) or the document; a world names the profiles and
-//! agents it offers; an agent names a provider slot and the world it uses
-//! (`using`, or an inline `world { }` named after the agent). The [`build`]
-//! validates the graph and emits an [`Image`]. `runner.kdl` says where the
-//! harness runs: the provider filling each slot, MCP servers implementing
-//! interfaces (`implement`), the database, and the root relative profile
-//! paths resolve against.
+//! `iv.kdl` says what the harness is. A world holds profiles, each naming an
+//! interface: from the prelude (`std.kdl`), the document, or one generated
+//! for each agent (`agent:<name>`, whose one tool calls the agent). An agent
+//! names a provider slot and the world it uses (`using`, or an inline
+//! `world { }` named after the agent). The [`build`] validates the graph
+//! and emits an [`Image`]. `runner.kdl` says where the harness runs: the
+//! provider filling each slot, MCP servers implementing interfaces
+//! (`implement`), the database, and the root relative profile paths
+//! resolve against.
 //!
 //! A profile's parameters split the same way. Its *binding* (`binding { }`
 //! in `iv.kdl`) is build-time parameterization, baked into the image and
-//! visible to model-facing text. Its *configuration* is supplied when the
-//! runner links the image: `profile <name> { }` in `runner.kdl` configures
-//! it in every world, and `world <name> { profile <name> { } }` in one,
-//! over that. Each interface declares which of its keys are which. A
-//! world's `implement <profile> { }` implements one of its profiles with an
-//! MCP server.
+//! visible to model-facing text. Its *configuration* (`world <name> {
+//! profile <name> { } }` in `runner.kdl`) is supplied when the runner links
+//! the image. Each interface declares which of its keys are which. A
+//! runner world's `implement <profile> { }` implements one of its profiles
+//! with an MCP server.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -28,8 +28,8 @@ use ivagent::interface::ProfileError;
 use ivagent::mcp::{McpServer, Transport};
 use ivagent::{
     AgentSpec, Capability, Deployment, ExitSpec, Image, ImageAgent, ImageProfile, Interface,
-    LinkFailure, ProfileConfig, ProfileSpec, ProviderBinding, ProviderPath, Registry, Runtime,
-    Services, Slot, Template, Text, WorldEntry,
+    LinkFailure, ProfileSpec, ProviderBinding, ProviderPath, Registry, Runtime, Services, Slot,
+    Template, Text, WorldConfig,
 };
 use ivllm::{
     Anthropic, AnthropicConfig, Bedrock, BedrockConfig, OpenAiCompatible, OpenAiConfig, Provider,
@@ -45,14 +45,15 @@ pub struct Config {
     pub default_agent: Option<String>,
     /// Provider requirement slots, with the requirements they declare.
     pub slots: IndexMap<String, Slot>,
-    /// The prelude's interfaces, then the document's.
+    /// The prelude's interfaces, then the document's, then each agent's.
     pub interfaces: IndexMap<String, Arc<Interface>>,
-    pub profiles: IndexMap<String, ProfileSpec>,
-    /// Top-level worlds, then agents' inline ones. An agent entry's
-    /// description is its `description=` override, if any.
-    pub worlds: IndexMap<String, Vec<WorldEntry>>,
+    /// Top-level worlds, then agents' inline ones.
+    pub worlds: IndexMap<String, World>,
     pub agents: IndexMap<String, AgentConfig>,
 }
+
+/// A world: its profiles, by name.
+pub type World = IndexMap<String, ProfileSpec>;
 
 #[derive(Clone, Debug)]
 pub struct AgentConfig {
@@ -67,7 +68,7 @@ pub struct AgentConfig {
     /// The exit requirement: tools the agent must conclude by calling.
     pub exits: Vec<ExitSpec>,
     pub max_turns: usize,
-    /// Describes the agent to callers that use it as a tool, resolved for
+    /// Describes the agent to callers, as its interface's tool, resolved for
     /// each caller's provider.
     pub description: Option<Text>,
 }
@@ -83,9 +84,9 @@ pub struct RunnerConfig {
     /// MCP servers by the interface each implements, in place of any
     /// built-in implementation.
     pub implementations: IndexMap<String, Transport>,
-    /// Configuration by profile and world; see
-    /// [`RunnerConfig::profile_config`].
-    pub(crate) profiles: parse::RunnerProfiles,
+    /// Configuration by world and profile; see
+    /// [`RunnerConfig::world_config`].
+    pub(crate) worlds: parse::RunnerWorlds,
 }
 
 #[derive(Clone, Debug)]
@@ -155,14 +156,10 @@ pub enum ConfigError {
     NoAgents,
     #[error("unknown agent `{0}`")]
     UnknownAgent(String),
-    #[error("world `{world}` uses unknown agent `{callee}`")]
-    UnknownCallee { world: String, callee: String },
     #[error("agent `{agent}` uses unknown provider slot `{slot}`")]
     UnknownSlot { agent: String, slot: String },
     #[error("agent `{agent}` uses unknown world `{world}`")]
     UnknownWorld { agent: String, world: String },
-    #[error("world `{world}` uses unknown profile `{profile}`")]
-    UnknownProfile { world: String, profile: String },
     #[error("world `{world}` has two tools named `{tool}`")]
     DuplicateTool { world: String, tool: String },
     #[error("agent `{agent}`: exit `{exit}` shadows a tool in world `{world}`")]
@@ -187,35 +184,6 @@ impl Config {
     /// Parses `text` as if read from `path`.
     pub fn parse(text: &str, path: &Path) -> Result<Self, ConfigError> {
         parse::config(text, path)
-    }
-
-    /// Returns each world, with each agent entry lacking a `description=`
-    /// described by the agent's own `description`.
-    pub fn worlds(&self) -> Result<IndexMap<String, Vec<WorldEntry>>, ConfigError> {
-        let mut worlds = self.worlds.clone();
-        for (name, world) in &mut worlds {
-            for entry in world {
-                let WorldEntry::Agent {
-                    agent: callee,
-                    description,
-                    ..
-                } = entry
-                else {
-                    continue;
-                };
-                let callee_config =
-                    self.agents
-                        .get(callee)
-                        .ok_or_else(|| ConfigError::UnknownCallee {
-                            world: name.clone(),
-                            callee: callee.clone(),
-                        })?;
-                if description.is_none() {
-                    description.clone_from(&callee_config.description);
-                }
-            }
-        }
-        Ok(worlds)
     }
 
     /// Returns each agent as data.
@@ -277,11 +245,14 @@ impl RunnerConfig {
         registry
     }
 
-    /// Returns how the runner configures profiles, in every world and in
-    /// each, shaped by the config schema `image` gives each profile's
-    /// interface, with each world's MCP servers.
-    pub fn profile_config(&self, image: &Image) -> Result<ProfileConfig, ConfigError> {
-        self.profiles.config(image, &self.root)
+    /// Returns how the runner configures each world's profiles, shaped by
+    /// the config schema `image` gives each profile's interface, with each
+    /// world's MCP servers.
+    pub fn world_config(
+        &self,
+        image: &Image,
+    ) -> Result<IndexMap<String, WorldConfig>, ConfigError> {
+        self.worlds.config(image, &self.root)
     }
 
     /// Builds each provider, reading API keys from the environment.
@@ -325,25 +296,15 @@ pub fn build(config: &Config) -> Result<Image, ConfigError> {
             .cloned()
             .ok_or(ConfigError::NoAgents)?,
     };
-    let mut selected = IndexMap::with_capacity(config.profiles.len());
-    for (name, profile) in &config.profiles {
-        let tools: Vec<&str> = profile
-            .check()?
-            .into_iter()
-            .map(|tool| tool.name.as_str())
-            .collect();
-        selected.insert(name.as_str(), tools);
-    }
-    let worlds = config.worlds()?;
-    let mut tools = IndexMap::with_capacity(worlds.len());
-    for (name, world) in &worlds {
-        tools.insert(name.as_str(), world_tools(name, world, &selected)?);
+    let mut tools = IndexMap::with_capacity(config.worlds.len());
+    for (name, world) in &config.worlds {
+        tools.insert(name.as_str(), world_tools(name, world)?);
     }
     let specs = config.agent_specs();
     let mut slots = config.slots.clone();
     for spec in specs.values() {
-        let world = match &spec.world {
-            None => &[][..],
+        let has_tools = match &spec.world {
+            None => false,
             Some(world) => {
                 let names = tools
                     .get(world.as_str())
@@ -358,7 +319,7 @@ pub fn build(config: &Config) -> Result<Image, ConfigError> {
                         exit: exit.name.clone(),
                     });
                 }
-                &worlds[world][..]
+                !names.is_empty()
             }
         };
         let slot = slots
@@ -367,15 +328,16 @@ pub fn build(config: &Config) -> Result<Image, ConfigError> {
                 agent: spec.name.clone(),
                 slot: spec.provider.clone(),
             })?;
-        for requirement in spec.requirements(world) {
+        for requirement in spec.requirements(has_tools) {
             if !slot.requires.contains(&requirement) {
                 slot.requires.push(requirement);
             }
         }
     }
     let used: HashSet<&str> = config
-        .profiles
+        .worlds
         .values()
+        .flat_map(IndexMap::values)
         .map(|profile| profile.interface.name.as_str())
         .collect();
     Ok(Image {
@@ -387,12 +349,17 @@ pub fn build(config: &Config) -> Result<Image, ConfigError> {
             .filter(|(name, _)| used.contains(name.as_str()))
             .map(|(name, interface)| (name.clone(), Interface::clone(interface)))
             .collect(),
-        profiles: config
-            .profiles
+        worlds: config
+            .worlds
             .iter()
-            .map(|(name, profile)| (name.clone(), ImageProfile::from(profile)))
+            .map(|(name, world)| {
+                let profiles = world
+                    .iter()
+                    .map(|(name, profile)| (name.clone(), ImageProfile::from(profile)))
+                    .collect();
+                (name.clone(), profiles)
+            })
             .collect(),
-        worlds,
         agents: specs
             .iter()
             .map(|(name, spec)| (name.clone(), ImageAgent::from(spec)))
@@ -400,43 +367,22 @@ pub fn build(config: &Config) -> Result<Image, ConfigError> {
     })
 }
 
-/// Returns the names of world `name`'s tools, checking that it uses known
-/// profiles and that its tools have distinct names after renaming.
-/// `selected` holds each profile's tools.
-fn world_tools(
-    name: &str,
-    world: &[WorldEntry],
-    selected: &IndexMap<&str, Vec<&str>>,
-) -> Result<HashSet<String>, ConfigError> {
+/// Returns the names of world `name`'s tools, checking that each profile
+/// selects tools its interface has and that their names are distinct after
+/// renaming.
+fn world_tools(name: &str, world: &World) -> Result<HashSet<String>, ConfigError> {
     let mut names = HashSet::new();
-    let mut add = |tool: String| {
-        if names.insert(tool.clone()) {
-            Ok(())
-        } else {
-            Err(ConfigError::DuplicateTool {
-                world: name.to_owned(),
-                tool,
-            })
-        }
-    };
-    for entry in world {
-        match entry {
-            WorldEntry::Profile { profile, rename } => {
-                let tools =
-                    selected
-                        .get(profile.as_str())
-                        .ok_or_else(|| ConfigError::UnknownProfile {
-                            world: name.to_owned(),
-                            profile: profile.clone(),
-                        })?;
-                for tool in tools {
-                    add(rename
-                        .as_ref()
-                        .map_or_else(|| (*tool).to_owned(), |rename| rename.apply(tool)))?;
-                }
-            }
-            WorldEntry::Agent { agent, name, .. } => {
-                add(name.clone().unwrap_or_else(|| agent.clone()))?;
+    for profile in world.values() {
+        for tool in profile.check()? {
+            let tool = profile
+                .rename
+                .as_ref()
+                .map_or_else(|| tool.name.clone(), |rename| rename.apply(&tool.name));
+            if !names.insert(tool.clone()) {
+                return Err(ConfigError::DuplicateTool {
+                    world: name.to_owned(),
+                    tool,
+                });
             }
         }
     }
@@ -455,13 +401,13 @@ pub fn assemble(
 ) -> Result<Runtime, ConfigError> {
     let image = build(config)?;
     let providers = runner.providers()?;
-    let profile_config = runner.profile_config(&image)?;
+    let worlds = runner.world_config(&image)?;
     let registry = runner.registry(registry);
     Ok(image.link(Deployment {
         registry: &registry,
         services,
         providers: &providers,
-        config: &profile_config,
+        worlds: &worlds,
         root: &runner.root,
     })?)
 }
@@ -556,9 +502,7 @@ mod tests {
     use ivagent::mcp::{Auth, Transport};
     use ivcore::PatchSpec;
 
-    use super::{
-        Config, ConfigError, ProviderKind, RunnerConfig, Text, WorldEntry, assemble, build,
-    };
+    use super::{Config, ConfigError, ProviderKind, RunnerConfig, assemble, build};
 
     // MARK: Linking
 
@@ -578,16 +522,15 @@ interface shell {
         param args "string"
     }
 }
-profile shell {
-    interface "shell"
-    binding {
-        allow "ls"
-    }
-}
 agent a {
     provider "local"
     world {
-        profile "shell"
+        profile shell {
+            interface "shell"
+            binding {
+                allow "ls"
+            }
+        }
     }
 }
 "#,
@@ -638,14 +581,13 @@ interface issues {
         param query "string"
     }
 }
-profile tracker {
-    interface "issues"
-}
 provider local
 agent a {
     provider "local"
     world {
-        profile "tracker"
+        profile tracker {
+            interface "issues"
+        }
     }
 }
 "#,
@@ -685,18 +627,20 @@ provider local {
     fn test_except_removes_tools_from_spec_and_binding() {
         let config = Config::parse(
             r#"
-profile reader {
-    interface "fs"
-    except "write_file" "edit_file" "delete_file"
+world w {
+    profile reader {
+        interface "fs"
+        except "write_file" "edit_file" "delete_file"
+    }
 }
 "#,
             Path::new("iv.kdl"),
         )
         .unwrap();
         let linked = Registry::builtin()
-            .link_profile(&config.profiles["reader"], Path::new("."))
+            .link_profile(&config.worlds["w"]["reader"], Path::new("."))
             .unwrap();
-        let profile = linked.instantiate(None, &ProviderPath::default()).unwrap();
+        let profile = linked.instantiate(&ProviderPath::default()).unwrap();
         let instructions = profile.instructions.clone().unwrap();
         let (spec, binding) = World {
             profiles: vec![profile],
@@ -714,20 +658,21 @@ profile reader {
     fn test_rename_updates_tool_references_in_text() {
         let config = Config::parse(
             r#"
-profile deps {
-    interface "fs"
-    only "list_dir" "read_file" "search"
+world w {
+    profile deps {
+        interface "fs"
+        only "list_dir" "read_file" "search"
+        as "deps_*"
+    }
 }
 "#,
             Path::new("iv.kdl"),
         )
         .unwrap();
         let linked = Registry::builtin()
-            .link_profile(&config.profiles["deps"], Path::new("."))
+            .link_profile(&config.worlds["w"]["deps"], Path::new("."))
             .unwrap();
-        let profile = linked
-            .instantiate(Some(&"deps_*".parse().unwrap()), &ProviderPath::default())
-            .unwrap();
+        let profile = linked.instantiate(&ProviderPath::default()).unwrap();
         let names: Vec<&str> = profile
             .tools
             .iter()
@@ -748,18 +693,20 @@ profile deps {
     fn test_selected_tools_contribute_their_instructions() {
         let config = Config::parse(
             r#"
-profile workspace {
-    interface "fs"
+world w {
+    profile workspace {
+        interface "fs"
+    }
 }
 "#,
             Path::new("iv.kdl"),
         )
         .unwrap();
         let linked = Registry::builtin()
-            .link_profile(&config.profiles["workspace"], Path::new("."))
+            .link_profile(&config.worlds["w"]["workspace"], Path::new("."))
             .unwrap();
         let instructions = linked
-            .instantiate(None, &ProviderPath::default())
+            .instantiate(&ProviderPath::default())
             .unwrap()
             .instructions
             .unwrap();
@@ -777,11 +724,13 @@ profile workspace {
     fn test_command_text_lists_allowed_prefixes() {
         let config = Config::parse(
             r#"
-profile cargo {
-    interface "command"
-    binding {
-        allow "cargo check"
-        allow "cargo test"
+world w {
+    profile cargo {
+        interface "command"
+        binding {
+            allow "cargo check"
+            allow "cargo test"
+        }
     }
 }
 "#,
@@ -789,13 +738,13 @@ profile cargo {
         )
         .unwrap();
         assert_eq!(
-            config.profiles["cargo"].binding,
+            config.worlds["w"]["cargo"].binding,
             json!({"allow": ["cargo check", "cargo test"]})
         );
         let linked = Registry::builtin()
-            .link_profile(&config.profiles["cargo"], Path::new("."))
+            .link_profile(&config.worlds["w"]["cargo"], Path::new("."))
             .unwrap();
-        let profile = linked.instantiate(None, &ProviderPath::default()).unwrap();
+        let profile = linked.instantiate(&ProviderPath::default()).unwrap();
         assert_eq!(
             profile.tools[0].definition.description,
             "Runs a command without a shell and returns its exit status and output. Allowed \
@@ -806,13 +755,16 @@ profile cargo {
     // MARK: Parsing
 
     #[test]
-    fn test_rename_without_one_star_is_an_error() {
+    fn test_rename_with_two_stars_is_an_error() {
         let error = Config::parse(
             r#"
 agent a {
     provider "local"
     world {
-        profile "deps" as="deps_"
+        profile deps {
+            interface "fs"
+            as "*_*"
+        }
     }
 }
 "#,
@@ -821,8 +773,8 @@ agent a {
         .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "parsing `iv.kdl`: line 5: agent `a`: rename pattern `deps_` must contain exactly \
-             one `*`"
+            "parsing `iv.kdl`: line 7: world `a` profile `deps`: rename `*_*` must be a name, or \
+             a pattern with one `*`"
         );
     }
 
@@ -833,28 +785,76 @@ agent a {
 agent a {
     provider "local"
     world {
-        profile "deps" as="deps_*"
-        agent "b" as="ask" description="Asks b."
+        profile deps {
+            interface "fs"
+            only "read_file" "list_dir" "search"
+            as "deps_*"
+        }
+        agent "b" as="ask"
     }
+}
+agent b {
+    provider "local"
+    description "Asks b." {
+        anthropic "Asks b, Claude."
+    }
+    prompt "{{question}}"
 }
 "#,
             Path::new("iv.kdl"),
         )
         .unwrap();
         assert_eq!(config.agents["a"].world.as_deref(), Some("a"));
+        let world = &config.worlds["a"];
+        assert_eq!(world.keys().collect::<Vec<_>>(), ["deps", "b"]);
+        assert_eq!(world["deps"].rename, Some("deps_*".parse().unwrap()));
+        let b = &world["b"];
+        assert_eq!(b.interface.name, "agent:b");
+        assert_eq!(b.rename, Some("ask".parse().unwrap()));
+        let tool = &b.interface.tools[0];
+        assert_eq!(tool.name, "b");
         assert_eq!(
-            config.worlds["a"],
-            [
-                WorldEntry::Profile {
-                    profile: "deps".to_owned(),
-                    rename: Some("deps_*".parse().unwrap()),
-                },
-                WorldEntry::Agent {
-                    agent: "b".to_owned(),
-                    name: Some("ask".to_owned()),
-                    description: Some(Text::plain("Asks b.".to_owned())),
-                },
-            ]
+            tool.parameters.schema,
+            "{{question}}"
+                .parse::<ivagent::Template>()
+                .unwrap()
+                .schema()
+        );
+        assert_eq!(
+            tool.description
+                .resolve(&"anthropic".parse().unwrap())
+                .map(ToString::to_string),
+            Some("Asks b, Claude.".to_owned())
+        );
+    }
+
+    #[test]
+    fn test_world_rejects_an_unknown_agent() {
+        let error = Config::parse(
+            "agent a {\n    provider \"local\"\n    world {\n        agent \"nope\"\n    }\n}\n",
+            Path::new("iv.kdl"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "parsing `iv.kdl`: line 4: world `a` uses unknown agent `nope`"
+        );
+    }
+
+    #[test]
+    fn test_top_level_profiles_point_to_worlds() {
+        let error = Config::parse("profile time {\n}\n", Path::new("iv.kdl")).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "parsing `iv.kdl`: line 1: profiles live in worlds now: move profile `time` into a \
+             world, e.g. `world \"tools\" { profile \"time\" { … } }`, or an agent's `world { }`"
+        );
+        let error =
+            RunnerConfig::parse("profile time {\n}\n", Path::new("runner.kdl")).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "parsing `runner.kdl`: line 1: profiles live in worlds: configure profile `time` in \
+             its world, e.g. `world \"tools\" { profile \"time\" { … } }`"
         );
     }
 
@@ -862,9 +862,11 @@ agent a {
     fn test_selection_must_name_interface_tools() {
         let error = Config::parse(
             r#"
-profile reader {
-    interface "fs"
-    only "read_file" "cat"
+world w {
+    profile reader {
+        interface "fs"
+        only "read_file" "cat"
+    }
 }
 "#,
             Path::new("iv.kdl"),
@@ -872,7 +874,7 @@ profile reader {
         .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "parsing `iv.kdl`: line 2: profile `reader` selects `cat`, which interface `fs` \
+            "parsing `iv.kdl`: line 3: profile `reader` selects `cat`, which interface `fs` \
              doesn't define"
         );
     }
@@ -881,8 +883,10 @@ profile reader {
     fn test_binding_must_conform_to_interface_schema() {
         let error = Config::parse(
             r#"
-profile cargo {
-    interface "command"
+world w {
+    profile cargo {
+        interface "command"
+    }
 }
 "#,
             Path::new("iv.kdl"),
@@ -890,7 +894,7 @@ profile cargo {
         .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "parsing `iv.kdl`: line 2: profile `cargo` has an invalid binding for interface \
+            "parsing `iv.kdl`: line 3: profile `cargo` has an invalid binding for interface \
              `command` at `$`: missing required property `allow`"
         );
     }
@@ -899,9 +903,11 @@ profile cargo {
     fn test_text_must_render_for_the_selection() {
         let error = Config::parse(
             r#"
-profile one {
-    interface "fs"
-    only "read_file"
+world w {
+    profile one {
+        interface "fs"
+        only "read_file"
+    }
 }
 "#,
             Path::new("iv.kdl"),
@@ -909,7 +915,7 @@ profile one {
         .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "parsing `iv.kdl`: line 2: profile `one`: instructions: input has no value at \
+            "parsing `iv.kdl`: line 3: profile `one`: instructions: input has no value at \
              `tool.list_dir`"
         );
     }
@@ -946,13 +952,13 @@ interface clock {
     #[test]
     fn test_retired_profile_syntax_explains_its_replacement() {
         let error = Config::parse(
-            "profile workspace {\n    kind \"fs\"\n}\n",
+            "world w {\nprofile workspace {\n    kind \"fs\"\n}\n}\n",
             Path::new("iv.kdl"),
         )
         .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "parsing `iv.kdl`: line 2: profile `workspace`: `kind` is now `interface`, e.g. \
+            "parsing `iv.kdl`: line 3: world `w` profile `workspace`: `kind` is now `interface`, e.g. \
              `interface \"fs\"`"
         );
     }
@@ -964,15 +970,17 @@ interface clock {
 interface issues {
     tool search_issues
 }
-profile tracker {
-    interface "issues"
-    binding {
-        endpoint "https://example.com"
-        label "bug"
-        label "p1"
-        scopes "read" "write"
-        limits {
-            per_minute 60
+world w {
+    profile tracker {
+        interface "issues"
+        binding {
+            endpoint "https://example.com"
+            label "bug"
+            label "p1"
+            scopes "read" "write"
+            limits {
+                per_minute 60
+            }
         }
     }
 }
@@ -981,7 +989,7 @@ profile tracker {
         )
         .unwrap();
         assert_eq!(
-            config.profiles["tracker"].binding,
+            config.worlds["w"]["tracker"].binding,
             json!({
                 "endpoint": "https://example.com",
                 "label": ["bug", "p1"],
@@ -1122,8 +1130,11 @@ interface clock {
         }
     }
 }
-profile clock {
-    interface "clock"
+world w {
+    profile clock {
+        interface "clock"
+        as "clock_*"
+    }
 }
 "#,
             Path::new("iv.kdl"),
@@ -1132,13 +1143,10 @@ profile clock {
         let mut registry = Registry::builtin();
         registry.register("clock", tools::time::provide);
         let linked = registry
-            .link_profile(&config.profiles["clock"], Path::new("."))
+            .link_profile(&config.worlds["w"]["clock"], Path::new("."))
             .unwrap();
         let profile = linked
-            .instantiate(
-                Some(&"clock_*".parse().unwrap()),
-                &"openai:gpt:5".parse().unwrap(),
-            )
+            .instantiate(&"openai:gpt:5".parse().unwrap())
             .unwrap();
         assert_eq!(
             profile.instructions.as_deref(),
@@ -1148,9 +1156,7 @@ profile clock {
             profile.tools[0].definition.description,
             "Returns the current time."
         );
-        let fallback = linked
-            .instantiate(None, &"anthropic".parse().unwrap())
-            .unwrap();
+        let fallback = linked.instantiate(&"anthropic".parse().unwrap()).unwrap();
         assert_eq!(
             fallback.tools[0].definition.description,
             "Returns the time."
@@ -1370,15 +1376,14 @@ interface issues {
         param query "string"
     }
 }
-profile tracker {
-    interface "issues"
-}
 provider main
 provider spare
 agent a {
     provider "main"
     world {
-        profile "tracker"
+        profile tracker {
+            interface "issues"
+        }
     }
 }
 agent b {
@@ -1466,23 +1471,15 @@ provider main {
     }
 
     #[test]
-    fn test_build_rejects_an_unknown_profile() {
+    fn test_profile_interface_defaults_to_its_name() {
         let config = Config::parse(
-            r#"
-provider main
-agent a {
-    provider "main"
-    world {
-        profile "nope"
-    }
-}
-"#,
+            "agent a {\n    provider \"main\"\n    world {\n        profile time\n        \
+             profile nope\n    }\n}\n",
             Path::new("iv.kdl"),
-        )
-        .unwrap();
+        );
         assert_eq!(
-            build(&config).unwrap_err().to_string(),
-            "world `a` uses unknown profile `nope`"
+            config.unwrap_err().to_string(),
+            "parsing `iv.kdl`: line 5: world `a` profile `nope` uses unknown interface `nope`"
         );
     }
 
@@ -1491,17 +1488,17 @@ agent a {
         let config = Config::parse(
             r#"
 provider main
-profile a {
-    interface "time"
-}
-profile b {
-    interface "time"
-}
 agent x {
     provider "main"
     world {
-        profile "a" as="clock_*"
-        profile "b" as="clock_*"
+        profile a {
+            interface "time"
+            as "clock_*"
+        }
+        profile b {
+            interface "time"
+            as "clock_*"
+        }
     }
 }
 "#,
@@ -1519,13 +1516,12 @@ agent x {
         let config = Config::parse(
             r#"
 provider main
-profile time {
-    interface "time"
-}
 agent x {
     provider "main"
     world {
-        profile "time"
+        profile time {
+            interface "time"
+        }
     }
     exit now {
         description "Ends."
@@ -1798,14 +1794,13 @@ interface issues {
         param query "string"
     }
 }
-profile tracker {
-    interface "issues"
-}
 provider main
 agent a {
     provider "main"
     world {
-        profile "tracker"
+        profile tracker {
+            interface "issues"
+        }
     }
 }
 "#,
@@ -1863,23 +1858,23 @@ interface hosts {
     }
     tool ping
 }
-profile net {
-    interface "hosts"
-    binding {
-        label "net"
+world w {
+    profile net {
+        interface "hosts"
+        binding {
+            label "net"
+        }
     }
-}
-profile cargo {
-    interface "command"
-    binding {
-        allow "cargo check"
+    profile cargo {
+        interface "command"
+        binding {
+            allow "cargo check"
+        }
     }
 }
 agent a {
     provider "main"
-    world {
-        profile "cargo"
-    }
+    using "w"
 }
 "#;
 
@@ -1903,32 +1898,38 @@ provider main {{
     #[test]
     fn test_config_in_iv_kdl_points_to_runner_kdl() {
         assert_eq!(
-            parse_error("profile cargo {\n    interface \"command\"\n    config {\n    }\n}\n"),
-            "parsing `iv.kdl`: line 3: profile `cargo`: config is the runner's: give it in \
-             runner.kdl as `profile \"cargo\" { … }`, and bind `allow`, `timeout_secs` here in \
-             `binding { }`"
+            parse_error(
+                "world w {\nprofile cargo {\n    interface \"command\"\n    config {\n    }\n}\n}\n"
+            ),
+            "parsing `iv.kdl`: line 4: world `w` profile `cargo`: config is the runner's: give \
+             it in runner.kdl as `world \"w\" { profile \"cargo\" { … } }`, and bind `allow`, \
+             `timeout_secs` here in `binding { }`"
         );
         assert_eq!(
             parse_error(
-                "profile cargo {\n    interface \"command\"\n    binding {\n        root \".\"\n    \
-                 }\n}\n"
+                "world w {\nprofile cargo {\n    interface \"command\"\n    binding {\n        \
+                 root \".\"\n    }\n}\n}\n"
             ),
-            "parsing `iv.kdl`: line 4: profile `cargo`: `root` is config, which the runner \
-             supplies: give it in runner.kdl as `profile \"cargo\" { root … }`"
+            "parsing `iv.kdl`: line 5: world `w` profile `cargo`: `root` is config, which the \
+             runner supplies: give it in runner.kdl as `world \"w\" { profile \"cargo\" { root … \
+             } }`"
         );
     }
 
     #[test]
     fn test_bare_profile_keys_say_where_they_belong() {
         assert_eq!(
-            parse_error("profile cargo {\n    interface \"command\"\n    allow \"ls\"\n}\n"),
-            "parsing `iv.kdl`: line 3: profile `cargo`: move `allow` into the profile's \
-             `binding { }` block"
+            parse_error(
+                "world w {\nprofile cargo {\n    interface \"command\"\n    allow \"ls\"\n}\n}\n"
+            ),
+            "parsing `iv.kdl`: line 4: world `w` profile `cargo`: move `allow` into the \
+             profile's `binding { }` block"
         );
         assert_eq!(
-            parse_error("profile w {\n    interface \"fs\"\n    root \".\"\n}\n"),
-            "parsing `iv.kdl`: line 3: profile `w`: `root` is config, which the runner \
-             supplies: give it in runner.kdl as `profile \"w\" { root … }`"
+            parse_error("world w {\nprofile files {\n    interface \"fs\"\n    root \".\"\n}\n}\n"),
+            "parsing `iv.kdl`: line 4: world `w` profile `files`: `root` is config, which the \
+             runner supplies: give it in runner.kdl as `world \"w\" { profile \"files\" { root \
+             … } }`"
         );
     }
 
@@ -1959,23 +1960,27 @@ provider main {{
     #[test]
     fn test_runner_config_is_shaped_by_the_images_schema() {
         let image = build(&Config::parse(HARNESS, Path::new("iv.kdl")).unwrap()).unwrap();
-        let config = runner("profile net {\n    hosts \"example.com\"\n}\n")
-            .profile_config(&image)
-            .unwrap();
-        assert_eq!(config.profiles["net"], json!({"hosts": ["example.com"]}));
-        assert_eq!(image.profiles["net"].binding, json!({"label": "net"}));
+        let config =
+            runner("world w {\n    profile net {\n        hosts \"example.com\"\n    }\n}\n")
+                .world_config(&image)
+                .unwrap();
+        assert_eq!(
+            config["w"].profiles["net"],
+            json!({"hosts": ["example.com"]})
+        );
+        assert_eq!(image.worlds["w"]["net"].binding, json!({"label": "net"}));
     }
 
     #[test]
     fn test_runner_cannot_configure_a_binding() {
         let image = build(&Config::parse(HARNESS, Path::new("iv.kdl")).unwrap()).unwrap();
-        let error = runner("profile cargo {\n    allow \"rm\"\n}\n")
-            .profile_config(&image)
+        let error = runner("world w {\n    profile cargo {\n        allow \"rm\"\n    }\n}\n")
+            .world_config(&image)
             .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "parsing `runner.kdl`: line 9: profile `cargo`: `allow` is bound by the image (in \
-             iv.kdl's `binding { }`), so the runner can't configure it"
+            "parsing `runner.kdl`: line 10: world `w` profile `cargo`: `allow` is bound by the \
+             image (in iv.kdl's `binding { }`), so the runner can't configure it"
         );
     }
 
@@ -1989,7 +1994,10 @@ provider main {{
         );
         let error = assemble(
             &config,
-            &runner("profile cargo {\n    root 5\n}\nprofile nope {\n    root \".\"\n}\n"),
+            &runner(
+                "world w {\n    profile cargo {\n        root 5\n    }\n    profile nope {\n        \
+                 root \".\"\n    }\n}\n",
+            ),
             &services(),
             &registry,
         )
@@ -1998,15 +2006,22 @@ provider main {{
             panic!("{error:?}");
         };
         let problems: Vec<String> = failure.problems.iter().map(ToString::to_string).collect();
-        // `net` isn't in a world, so it isn't linked or checked.
-        assert_eq!(problems.len(), 2, "{problems:#?}");
+        assert_eq!(problems.len(), 3, "{problems:#?}");
         assert_eq!(
             problems[0],
-            "the runner configures profile `nope`, which the image doesn't have"
+            "the runner configures profile `nope` in world `w`, which doesn't have it"
         );
         assert!(
             problems[1].starts_with(
-                "world `a`: profile `cargo` has invalid runner config for interface `command` at `$.root`"
+                "world `w`: profile `net` has invalid runner config for interface `hosts` at \
+                 `$`: missing required property `hosts`"
+            ),
+            "{problems:#?}"
+        );
+        assert!(
+            problems[2].starts_with(
+                "world `w`: profile `cargo` has invalid runner config for interface `command` \
+                 at `$.root`"
             ),
             "{problems:#?}"
         );
@@ -2016,11 +2031,11 @@ provider main {{
     fn test_implementation_receives_binding_and_config_as_one() {
         let config = Config::parse(HARNESS, Path::new("iv.kdl")).unwrap();
         let image = build(&config).unwrap();
-        let profile_config = runner("profile cargo {\n    root \"/work\"\n}\n")
-            .profile_config(&image)
+        let worlds = runner("world w {\n    profile cargo {\n        root \"/work\"\n    }\n}\n")
+            .world_config(&image)
             .unwrap();
-        let mut spec = config.profiles["cargo"].clone();
-        spec.config = profile_config.profiles["cargo"].clone();
+        let mut spec = config.worlds["w"]["cargo"].clone();
+        spec.config = worlds["w"].profiles["cargo"].clone();
         let seen = Arc::new(std::sync::Mutex::new(None));
         let mut registry = Registry::builtin();
         let capture = seen.clone();
@@ -2042,12 +2057,11 @@ provider main {{
 
     const WORLDS: &str = r#"
 provider main
-profile files {
-    interface "fs"
-    except "write_file" "edit_file" "delete_file"
-}
 world shared {
-    profile "files"
+    profile files {
+        interface "fs"
+        except "write_file" "edit_file" "delete_file"
+    }
 }
 agent x {
     provider "main"
@@ -2060,7 +2074,10 @@ agent y {
 agent z {
     provider "main"
     world {
-        profile "files"
+        profile files {
+            interface "fs"
+            except "write_file" "edit_file" "delete_file"
+        }
         agent "z"
     }
 }
@@ -2152,13 +2169,13 @@ agent z {
     }
 
     #[test]
-    fn test_world_config_overrides_profile_config() {
+    fn test_worlds_configure_their_profiles_apart() {
         let runner = runner(
-            "profile files {\n    root \"/everywhere\"\n}\nworld z {\n    profile files {\n        \
-             root \"/z\"\n    }\n}\n",
+            "world shared {\n    profile files {\n        root \"/shared\"\n    }\n}\nworld z {\n    \
+             profile files {\n        root \"/z\"\n    }\n}\n",
         );
         // `shared` links `files` once, for both of its agents.
-        assert_eq!(roots(&runner).unwrap(), [json!("/everywhere"), json!("/z")]);
+        assert_eq!(roots(&runner).unwrap(), [json!("/shared"), json!("/z")]);
     }
 
     #[test]
@@ -2175,7 +2192,7 @@ agent z {
             problems,
             [
                 "the runner configures world `nope`, which the image doesn't have",
-                "the runner configures profile `other` in world `z`, which doesn't use it",
+                "the runner configures profile `other` in world `z`, which doesn't have it",
             ]
         );
     }

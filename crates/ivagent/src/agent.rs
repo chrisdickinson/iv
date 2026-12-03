@@ -22,11 +22,10 @@ use serde_json::{Value, json};
 use crate::Services;
 use crate::facilitator::{Facilitator, FacilitatorParts, REPLY};
 use crate::image::{Capability, Reason, Requirement};
-use crate::interface::{ProfileError, Rename};
+use crate::interface::{Interface, ProfileError, ToolSpec};
 use crate::link::LinkContext;
 use crate::template::Template;
 use crate::text::{Parameters, ProviderPath, Text};
-use crate::tools;
 use crate::world::{DuplicateTool, ToolProfile, World};
 
 /// The hook every agent is entered through.
@@ -35,6 +34,9 @@ pub const START: &str = "start";
 pub const RENDER: &str = "iv:render";
 /// The intrinsic that drives an agent's conversation.
 pub const FACILITATOR: &str = "iv:facilitator";
+/// The prefix of the interface generated for calling each agent:
+/// `agent:<name>`.
+pub const AGENT_INTERFACE: &str = "agent:";
 
 #[derive(Debug, thiserror::Error)]
 pub enum AgentError {
@@ -46,10 +48,6 @@ pub enum AgentError {
     UnknownProvider(String),
     #[error("unknown world `{0}`")]
     UnknownWorld(String),
-    #[error("world `{world}` uses profile `{profile}`, which isn't linked")]
-    UnknownProfile { world: String, profile: String },
-    #[error("unknown agent `{0}`")]
-    UnknownAgent(String),
     #[error("{what} has no variant for provider path `{path}` and no fallback")]
     NoVariant { what: String, path: ProviderPath },
     #[error(transparent)]
@@ -144,27 +142,6 @@ pub struct AgentSpec {
     pub max_turns: usize,
 }
 
-/// One item of a world.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum WorldEntry {
-    /// A profile's tools, renamed by `rename` for this use.
-    Profile {
-        profile: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        rename: Option<Rename>,
-    },
-    /// One tool that calls an agent, making it a subagent. The tool is named
-    /// after the agent unless `name` is given.
-    Agent {
-        agent: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        name: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        description: Option<Text>,
-    },
-}
-
 /// A tool an agent concludes by calling.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ExitSpec {
@@ -193,12 +170,12 @@ struct FacilitatorArgs {
 }
 
 impl AgentSpec {
-    /// Returns what the agent requires of its provider: tools when it has
-    /// any, and structured output when it has exits. `world` is the world
-    /// it uses.
-    pub fn requirements(&self, world: &[WorldEntry]) -> Vec<Requirement> {
+    /// Returns what the agent requires of its provider: tools when its
+    /// world has any (`tools`) or it has exits, and structured output when
+    /// it has exits.
+    pub fn requirements(&self, tools: bool) -> Vec<Requirement> {
         let mut requirements = Vec::new();
-        if !world.is_empty() || !self.exits.is_empty() {
+        if tools || !self.exits.is_empty() {
             requirements.push(Requirement {
                 capability: Capability::Tools,
                 reason: Reason::Tools {
@@ -276,6 +253,38 @@ impl AgentSpec {
     }
 }
 
+/// Returns the interface for calling agent `name`: one tool, named after the
+/// agent, whose parameters are its prompt's input and whose description is
+/// its `description`, or else says it delegates to the agent.
+pub fn interface(name: &str, prompt: &Text<Template>, description: Option<&Text>) -> Interface {
+    let parameters = prompt
+        .values()
+        .next()
+        .map(Template::schema)
+        .unwrap_or_default();
+    let description = match description {
+        Some(text) => text
+            .clone()
+            .try_map(|text| Ok::<_, std::convert::Infallible>(Template::literal(text)))
+            .unwrap_or_else(|never| match never {}),
+        None => Text::plain(Template::literal(format!(
+            "Delegates to the `{name}` agent."
+        ))),
+    };
+    Interface {
+        name: format!("{AGENT_INTERFACE}{name}"),
+        binding: None,
+        config: None,
+        instructions: None,
+        tools: vec![ToolSpec {
+            name: name.to_owned(),
+            description,
+            instructions: None,
+            parameters: parameters.into(),
+        }],
+    }
+}
+
 fn edge(from: &str, output: &str, to: &str) -> ivcore::Edge {
     ivcore::Edge {
         from: from.into(),
@@ -335,49 +344,15 @@ pub(crate) fn facilitator(
             })?,
         });
     }
-    let world = args
-        .world
-        .as_ref()
-        .map(|name| {
-            ctx.worlds
-                .get(name)
-                .map(|world| (name, world))
-                .ok_or_else(|| AgentError::UnknownWorld(name.clone()))
-        })
-        .transpose()?;
-    let entries = world.map_or(&[][..], |(_, world)| &world.entries[..]);
-    let mut profiles: Vec<ToolProfile> = Vec::with_capacity(entries.len());
-    for entry in entries {
-        profiles.push(match entry {
-            WorldEntry::Profile { profile, rename } => {
-                let (name, world) = world.expect("only a world has entries");
-                world
-                    .profiles
-                    .get(profile)
-                    .ok_or_else(|| AgentError::UnknownProfile {
-                        world: name.clone(),
-                        profile: profile.clone(),
-                    })?
-                    .instantiate(rename.as_ref(), path)
-                    .map_err(AgentError::from)?
-            }
-            WorldEntry::Agent {
-                agent,
-                name,
-                description,
-            } => {
-                let description = match description {
-                    Some(text) => text
-                        .resolve(path)
-                        .ok_or_else(|| no_variant(format!("the description of agent `{agent}`")))?
-                        .clone(),
-                    None => format!("Delegates to the `{agent}` agent."),
-                };
-                let tool = name.as_deref().unwrap_or(agent);
-                tools::patch::agent(tool, description, ctx.agents, agent, START.into())
-                    .ok_or_else(|| AgentError::UnknownAgent(agent.clone()))?
-            }
-        });
+    let mut profiles: Vec<ToolProfile> = Vec::new();
+    if let Some(name) = &args.world {
+        let world = ctx
+            .worlds
+            .get(name)
+            .ok_or_else(|| AgentError::UnknownWorld(name.clone()))?;
+        for linked in world.profiles.values() {
+            profiles.push(linked.instantiate(path)?);
+        }
     }
     let world = World { profiles };
     let facilitator = Facilitator::new(
