@@ -10,6 +10,16 @@ profile deps {
     root "~/.cargo/registry/src"
 }
 
+// A world can configure its profiles apart, over the top-level config, so
+// two worlds can use one profile with different roots. A world's `implement`
+// implements one of its profiles with an MCP server (see below).
+//
+// world researcher {
+//     profile reader {
+//         root "docs"
+//     }
+// }
+
 // Fills iv.kdl's `main` slot. The image records what the slot requires;
 // linking checks it against `capabilities`.
 provider main {
@@ -66,7 +76,9 @@ provider main {
 //     additional_model_request_fields #"{"thinking": {"type": "adaptive"}}"#
 // }
 
-// An MCP server can implement an interface in place of the built-in one,
+// An MCP server can implement an interface in place of the built-in one, in
+// every world (or one profile in one world, with `implement <profile>` in a
+// `world` block),
 // spawned (`command "npx" "-y" "…"`, with optional `env KEY="…"`) or remote
 // (`mcp "https://…"`, with optional `auth "bearer" env="TOKEN_VAR"`). Its
 // tools are checked against the interface when an agent first uses them.

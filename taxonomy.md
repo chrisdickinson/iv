@@ -668,8 +668,10 @@ attached to the Facilitator, or the tool implementation may have failed.
 
 A set of tools provided as a bundle, usually sharing a single **Substrate**. A
 profile names an **Interface**, selects some or all of its tools, and gives
-its **Binding**; the **Runner** supplies its **Configuration**. Its implementation builds only the selected tools. An agent may
-rename a profile's tools where its world uses the profile.
+its **Binding**; the **Runner** supplies its **Configuration**, for every
+world that uses it and for each one. Its implementation builds only the
+selected tools. A world may rename a profile's tools where it uses the
+profile.
 
 ---
 
@@ -711,11 +713,23 @@ patch.
 
 ## World
 
-A union of several tool profiles including their instructions for use, which
-forms a contract held by an Agent. Agents present the World Spec as a list of
-tools available to the provider when driving a conversation loop. The agent will
-combine tool implementations for each item in the world -- the World Binding --
-to handle tool use during a conversation.
+A union of several tool profiles including their instructions for use, and of
+agents offered as tools, which forms a contract held by an Agent. Worlds are
+named: an agent names the one it uses (`using`), or holds its own (an inline
+`world { }`, named after the agent unless named). Agents that use the same
+world share it: its profiles are linked once, so they share implementations
+and attachments. The **Runner** configures a world's profiles, and may
+implement one with an MCP server, so two worlds can use the same profile with
+different configuration.
+
+Agents present the World Spec as a list of tools available to the provider
+when driving a conversation loop. The agent will combine tool implementations
+for each item in the world -- the World Binding -- to handle tool use during a
+conversation.
+
+An agent in a world is called by name when its tool runs, so agents may call
+each other in cycles, themselves included: a researcher can spawn
+sub-researchers. Calls nest at most eight agents deep.
 
 ---
 
