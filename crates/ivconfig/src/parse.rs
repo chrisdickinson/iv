@@ -6,10 +6,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use indexmap::{IndexMap, IndexSet};
-use ivagent::mcp::{Auth, Transport};
+use ivagent::mcp::{Auth, McpServer, Transport};
 use ivagent::{
-    Capability, ExitSpec, Image, Interface, Parameters, ProfileSpec, ProviderPath, Reason, Rename,
-    Requirement, Selection, Slot, Template, Text, ToolSpec, WorldEntry,
+    Capability, ExitSpec, Image, Interface, Parameters, ProfileConfig, ProfileSpec, ProviderPath,
+    Reason, Remote, Rename, Requirement, Selection, Slot, Template, Text, ToolSpec, WorldConfig,
+    WorldEntry,
 };
 use ivcore::Schema;
 use ivcore::schema::{Kind, Object};
@@ -71,6 +72,8 @@ pub(crate) fn config(text: &str, path: &Path) -> Result<Config, ConfigError> {
     let mut default_agent = None;
     let mut slots = IndexMap::new();
     let mut profiles = IndexMap::new();
+    let mut worlds = IndexMap::new();
+    let mut inline = Vec::new();
     let mut agents = IndexMap::new();
     for node in doc.nodes() {
         match node.name().value() {
@@ -92,9 +95,23 @@ pub(crate) fn config(text: &str, path: &Path) -> Result<Config, ConfigError> {
                 let profile = source.profile(node, &name, &interfaces)?;
                 source.insert(&mut profiles, node, "profile", name, profile)?;
             }
+            "world" => {
+                let name = source.name(node)?;
+                if node.entries().len() > 1 {
+                    return Err(source.error(
+                        node,
+                        format!(
+                            "world `{name}` takes only its name; what it offers goes in children"
+                        ),
+                    ));
+                }
+                let world = source.world(node, &format!("world `{name}`"))?;
+                source.insert(&mut worlds, node, "world", name, world)?;
+            }
             "agent" => {
                 let name = source.name(node)?;
-                let agent = source.agent(node, &name)?;
+                let (agent, world) = source.agent(node, &name)?;
+                inline.extend(world);
                 source.insert(&mut agents, node, "agent", name, agent)?;
             }
             other => {
@@ -102,11 +119,16 @@ pub(crate) fn config(text: &str, path: &Path) -> Result<Config, ConfigError> {
             }
         }
     }
+    // Inline worlds follow top-level ones, so a clash names the inline one.
+    for (name, node, world) in inline {
+        source.insert(&mut worlds, node, "world", name, world)?;
+    }
     Ok(Config {
         default_agent,
         slots,
         interfaces,
         profiles,
+        worlds,
         agents,
     })
 }
@@ -121,6 +143,7 @@ pub(crate) fn runner(text: &str, path: &Path) -> Result<RunnerConfig, ConfigErro
     let mut providers = IndexMap::new();
     let mut implementations = IndexMap::new();
     let mut profiles = IndexMap::new();
+    let mut worlds = IndexMap::new();
     for node in doc.nodes() {
         match node.name().value() {
             "database_url" => database_url = Some(source.string(node)?),
@@ -135,6 +158,11 @@ pub(crate) fn runner(text: &str, path: &Path) -> Result<RunnerConfig, ConfigErro
                     ));
                 }
                 source.insert(&mut profiles, node, "profile", name, node.clone())?;
+            }
+            "world" => {
+                let name = source.name(node)?;
+                let world = source.runner_world(node, &name)?;
+                source.insert(&mut worlds, node, "world", name, world)?;
             }
             "root" => root = Some(PathBuf::from(source.string(node)?)),
             "provider" => {
@@ -173,30 +201,40 @@ pub(crate) fn runner(text: &str, path: &Path) -> Result<RunnerConfig, ConfigErro
             path: path.to_owned(),
             text: text.into(),
             nodes: profiles,
+            worlds,
         },
     })
 }
 
-/// The runner's `profile` nodes, kept unparsed until the image they
-/// configure gives their schemas.
+/// The runner's `profile` nodes, top-level and in worlds, kept unparsed
+/// until the image they configure gives their schemas.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RunnerProfiles {
     path: PathBuf,
     text: Arc<str>,
     nodes: IndexMap<String, KdlNode>,
+    worlds: IndexMap<String, RunnerWorld>,
+}
+
+/// A runner's `world` node: its profiles' config nodes and the MCP servers
+/// implementing its profiles, by profile.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RunnerWorld {
+    profiles: IndexMap<String, KdlNode>,
+    implementations: IndexMap<String, Transport>,
 }
 
 impl RunnerProfiles {
-    /// Returns each profile's config, shaped by the schema `image` gives its
-    /// interface. A profile the image lacks is shaped without one, so
+    /// Returns how the runner configures profiles, each shaped by the schema
+    /// `image` gives its interface, with each world's MCP servers spawned
+    /// in `root`. A profile the image lacks is shaped without a schema, so
     /// linking reports it.
-    pub(crate) fn config(&self, image: &Image) -> Result<IndexMap<String, Value>, ConfigError> {
+    pub(crate) fn config(&self, image: &Image, root: &Path) -> Result<ProfileConfig, ConfigError> {
         let source = Source {
             path: &self.path,
             text: &self.text,
         };
-        let mut configs = IndexMap::with_capacity(self.nodes.len());
-        for (name, node) in &self.nodes {
+        let shape = |name: &str, node: &KdlNode, owner: &str| {
             let interface = image
                 .profiles
                 .get(name)
@@ -206,13 +244,41 @@ impl RunnerProfiles {
             });
             source.misplaced(node, binding, |key| {
                 format!(
-                    "profile `{name}`: `{key}` is bound by the image (in iv.kdl's `binding {{ }}`), \
-                     so the runner can't configure it"
+                    "{owner}: `{key}` is bound by the image (in iv.kdl's `binding {{ }}`), so the \
+                     runner can't configure it"
                 )
             })?;
-            configs.insert(name.clone(), source.config_object(node, config)?);
+            source.config_object(node, config)
+        };
+        let mut profiles = IndexMap::with_capacity(self.nodes.len());
+        for (name, node) in &self.nodes {
+            profiles.insert(
+                name.clone(),
+                shape(name, node, &format!("profile `{name}`"))?,
+            );
         }
-        Ok(configs)
+        let mut worlds = IndexMap::with_capacity(self.worlds.len());
+        for (world, runner) in &self.worlds {
+            let mut config = WorldConfig::default();
+            for (name, node) in &runner.profiles {
+                let owner = format!("world `{world}` profile `{name}`");
+                config
+                    .profiles
+                    .insert(name.clone(), shape(name, node, &owner)?);
+            }
+            for (name, transport) in &runner.implementations {
+                let mut transport = transport.clone();
+                if let Transport::Stdio { dir, .. } = &mut transport {
+                    root.clone_into(dir);
+                }
+                config.implementations.insert(
+                    name.clone(),
+                    Arc::new(McpServer::new(transport)) as Arc<dyn Remote>,
+                );
+            }
+            worlds.insert(world.clone(), config);
+        }
+        Ok(ProfileConfig { profiles, worlds })
     }
 }
 
@@ -970,6 +1036,68 @@ impl Source<'_> {
     }
 }
 
+// MARK: Worlds
+
+impl Source<'_> {
+    /// Parses a runner's `world` node: `profile <name> { }` configures one
+    /// of its profiles, and `implement <profile> { }` implements one with an
+    /// MCP server.
+    fn runner_world(&self, node: &KdlNode, name: &str) -> Result<RunnerWorld, ConfigError> {
+        let owner = format!("world `{name}`");
+        if node.entries().len() > 1 {
+            return Err(self.error(
+                node,
+                format!("{owner} takes only its name; its profiles go in children"),
+            ));
+        }
+        let mut world = RunnerWorld::default();
+        for child in node.iter_children() {
+            match child.name().value() {
+                "profile" => {
+                    let profile = self.name(child)?;
+                    if child.entries().len() > 1 {
+                        return Err(self.error(
+                            child,
+                            format!(
+                                "{owner}: profile `{profile}` takes only its name; its config \
+                                 goes in children"
+                            ),
+                        ));
+                    }
+                    self.insert(
+                        &mut world.profiles,
+                        child,
+                        &format!("{owner} profile"),
+                        profile,
+                        child.clone(),
+                    )?;
+                }
+                "implement" => {
+                    let profile = self.name(child)?;
+                    let transport = self.implement(child, &profile)?;
+                    self.insert(
+                        &mut world.implementations,
+                        child,
+                        &format!("{owner} implementation of profile"),
+                        profile,
+                        transport,
+                    )?;
+                }
+                other => {
+                    return Err(self.error(
+                        child,
+                        format!(
+                            "{owner} has unknown child node `{other}` (expected `profile` or \
+                             `implement`)"
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(world)
+    }
+}
+
 // MARK: Profiles
 
 impl Source<'_> {
@@ -1229,14 +1357,24 @@ impl Source<'_> {
 
 // MARK: Agents
 
+/// An agent's inline world: its name, its node, and its entries.
+type InlineWorld<'n> = (String, &'n KdlNode, Vec<WorldEntry>);
+
 impl Source<'_> {
-    fn agent(&self, node: &KdlNode, name: &str) -> Result<AgentConfig, ConfigError> {
+    /// Parses an agent, with its inline world, if it has one: the world's
+    /// name, which defaults to the agent's, its node, and its entries.
+    fn agent<'n>(
+        &self,
+        node: &'n KdlNode,
+        name: &str,
+    ) -> Result<(AgentConfig, Option<InlineWorld<'n>>), ConfigError> {
         let owner = format!("agent `{name}`");
         let mut exits = Vec::new();
         for child in node.iter_children() {
             match child.name().value() {
                 "exit" => exits.push(self.exit(child, &owner)?),
-                "provider" | "system" | "prompt" | "world" | "max_turns" | "description" => {}
+                "provider" | "system" | "prompt" | "world" | "using" | "max_turns"
+                | "description" => {}
                 other => {
                     return Err(
                         self.error(child, format!("{owner} has unknown child node `{other}`"))
@@ -1244,9 +1382,35 @@ impl Source<'_> {
                 }
             }
         }
-        let world = match self.child(node, "world")? {
-            None => Vec::new(),
-            Some(world) => self.world(world, &owner)?,
+        let inline = match self.child(node, "world")? {
+            None => None,
+            Some(world) => {
+                let world_name = match world.entries() {
+                    [] => name.to_owned(),
+                    [_] => self.name(world)?,
+                    _ => {
+                        return Err(self.error(
+                            world,
+                            format!(
+                                "{owner}: `world` takes at most a name, and lists what the agent \
+                                 can use in a block, e.g. `world {{ profile \"workspace\" }}`"
+                            ),
+                        ));
+                    }
+                };
+                Some((world_name, world, self.world(world, &owner)?))
+            }
+        };
+        let world = match (self.child_string(node, "using")?, &inline) {
+            (Some(_), Some((_, world, _))) => {
+                return Err(self.error(
+                    world,
+                    format!("{owner} has both `using` and `world`; use one"),
+                ));
+            }
+            (Some(using), None) => Some(using),
+            (None, Some((world_name, _, _))) => Some(world_name.clone()),
+            (None, None) => None,
         };
         let prompt = match self.child_template(node, "prompt", &owner)? {
             Some(prompt) => prompt,
@@ -1257,7 +1421,7 @@ impl Source<'_> {
             ),
         };
         self.check_prompt(self.child(node, "prompt")?.unwrap_or(node), &owner, &prompt)?;
-        Ok(AgentConfig {
+        let agent = AgentConfig {
             provider: self.required_string(node, "provider")?,
             system: self.child_text(node, "system", &owner)?.unwrap_or_default(),
             prompt,
@@ -1267,7 +1431,8 @@ impl Source<'_> {
                 .child_int(node, "max_turns")?
                 .unwrap_or(DEFAULT_MAX_TURNS),
             description: self.child_text(node, "description", &owner)?,
-        })
+        };
+        Ok((agent, inline))
     }
 
     /// Checks that every variant of a prompt infers the same input schema:
@@ -1309,16 +1474,8 @@ impl Source<'_> {
         Ok(())
     }
 
+    /// Parses a world's entries; its caller checks its name.
     fn world(&self, node: &KdlNode, owner: &str) -> Result<Vec<WorldEntry>, ConfigError> {
-        if !node.entries().is_empty() {
-            return Err(self.error(
-                node,
-                format!(
-                    "{owner}: `world` lists what the agent can use in a block, e.g. \
-                     `world {{ profile \"workspace\" }}`"
-                ),
-            ));
-        }
         let mut entries = Vec::new();
         for child in node.iter_children() {
             let entry = match child.name().value() {

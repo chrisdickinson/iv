@@ -3,10 +3,12 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use indexmap::IndexMap;
 use iv_tests::ScriptedProvider;
+use ivagent::tools::patch::MAX_DEPTH;
 use ivagent::{
-    Agent, AllowAll, ConversationStore, MemoryStore, NewConversation, ProviderPath, REPLY,
-    Registry, START, Services, World, tools,
+    Agent, AllowAll, Capability, ConversationStore, Deployment, MemoryStore, NewConversation,
+    ProfileConfig, ProviderBinding, ProviderPath, REPLY, Registry, START, Services, World, tools,
 };
 use ivconfig::Config;
 use ivcore::{CallOptions, CallOutcome, RecordId, Schema, SessionId};
@@ -324,6 +326,86 @@ async fn test_patch_tool_calls_subagent() {
             content: json!({"terminal": "answer", "output": {"text": "hi back"}}).to_string(),
             error: false,
         })
+    );
+}
+
+#[tokio::test]
+async fn test_agent_calls_itself_up_to_the_depth_limit() {
+    let config = Config::parse(
+        "provider main\nagent r {\n    provider \"main\"\n    world {\n        agent \"r\"\n    \
+         }\n}\n",
+        Path::new("iv.kdl"),
+    )
+    .unwrap();
+    let image = ivconfig::build(&config).unwrap();
+    // Each level calls itself until the call past the limit fails; then each
+    // replies, innermost first.
+    let call = |n: usize| Message::Assistant {
+        content: String::new(),
+        reasoning: None,
+        native: None,
+        tool_calls: vec![ToolCall {
+            id: format!("call-{n}"),
+            name: "r".to_owned(),
+            arguments: json!({"message": "deeper"}),
+        }],
+    };
+    let provider = Arc::new(ScriptedProvider::new(
+        (0..MAX_DEPTH)
+            .map(call)
+            .chain((0..MAX_DEPTH).map(|_| Message::assistant("done"))),
+    ));
+    let providers = IndexMap::from([(
+        "main".to_owned(),
+        ProviderBinding {
+            provider: provider.clone(),
+            path: ProviderPath::default(),
+            capabilities: [Capability::Tools, Capability::StructuredOutput]
+                .into_iter()
+                .collect(),
+        },
+    )]);
+    let services = Services {
+        store: Arc::new(MemoryStore::default()),
+        events: broadcast::channel(64).0,
+        proxy: Arc::new(AllowAll),
+    };
+    let runtime = image
+        .link(Deployment {
+            registry: &Registry::builtin(),
+            services: &services,
+            providers: &providers,
+            config: &ProfileConfig::default(),
+            root: Path::new("."),
+        })
+        .unwrap();
+    let harness = ivcore::spawn(None);
+    let outcome = harness
+        .call(
+            &runtime.agents["r"],
+            START,
+            json!({"message": "go"}),
+            CallOptions::default(),
+        )
+        .unwrap()
+        .outcome()
+        .await;
+    assert_eq!(
+        outcome,
+        CallOutcome::Returned {
+            terminal: REPLY.into(),
+            data: json!({"text": "done"}),
+        }
+    );
+    let seen = provider.seen();
+    assert_eq!(seen.len(), 2 * MAX_DEPTH);
+    let Some(Message::Tool { content, error, .. }) = seen[MAX_DEPTH].messages.last() else {
+        panic!("{:?}", seen[MAX_DEPTH].messages.last());
+    };
+    assert!(error, "{content}");
+    assert!(
+        content.contains(&format!("the limit is {MAX_DEPTH}")),
+        "{content}"
     );
 }
 

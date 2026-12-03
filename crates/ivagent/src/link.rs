@@ -1,7 +1,7 @@
 //! Linking: resolving what specs name but don't contain. A [`Registry`] holds
 //! the implementations: profile factories by interface name and intrinsic
 //! factories by name. A [`LinkContext`] holds what intrinsics are linked
-//! against: providers, linked profiles, and linked agents.
+//! against: providers, linked worlds, and the runtime's agents.
 
 use std::fmt;
 use std::path::Path;
@@ -13,12 +13,13 @@ use ivllm::Provider;
 use serde_json::Value;
 
 use crate::Services;
-use crate::agent::{self, AgentError, FACILITATOR, RENDER};
+use crate::agent::{self, AgentError, FACILITATOR, RENDER, WorldEntry};
 use crate::attach::Remote;
 use crate::image::Capability;
 use crate::interface::{Factory, Linked, ProfileError, ProfileSpec};
 use crate::text::ProviderPath;
 use crate::tools;
+use crate::tools::patch::Agents;
 
 /// A provider agents run on, with the path their text is resolved for and
 /// the capabilities the runner declares for it.
@@ -45,10 +46,10 @@ pub struct LinkContext<'a> {
     pub services: &'a Services,
     /// Providers by name.
     pub providers: &'a IndexMap<String, ProviderBinding>,
-    /// Linked profiles by name.
-    pub profiles: &'a IndexMap<String, Linked>,
-    /// Agents linked so far, by name, for the agents that call them.
-    pub agents: &'a IndexMap<String, Arc<Patch>>,
+    /// Linked worlds by name.
+    pub worlds: &'a IndexMap<String, LinkedWorld>,
+    /// The runtime's agents, for the agents that call them.
+    pub agents: &'a Arc<Agents>,
     /// The image being linked, recorded on each patch.
     pub image: Option<ImageHash>,
 }
@@ -59,6 +60,15 @@ impl LinkContext<'_> {
             .get(name)
             .ok_or_else(|| AgentError::UnknownProvider(name.to_owned()))
     }
+}
+
+/// A world whose profiles are linked: agents that share it share their
+/// implementations, and the attachments of remote ones.
+#[derive(Clone, Debug, Default)]
+pub struct LinkedWorld {
+    pub entries: Vec<WorldEntry>,
+    /// The world's profiles, by name, each configured for this world.
+    pub profiles: IndexMap<String, Linked>,
 }
 
 /// Constructs an intrinsic from its arguments.
