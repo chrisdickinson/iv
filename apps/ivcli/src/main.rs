@@ -5,9 +5,11 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
+use ivagent::mcp::McpServer;
+use ivagent::mcp::oauth::SystemBrowser;
 use ivagent::{
-    AgentEvent, AllowAll, ConversationStore, Deployment, Image, MemoryStore, Registry, START,
-    Services,
+    AgentEvent, AllowAll, ConversationStore, Deployment, Image, MemoryStore, Registry, Remote,
+    START, Scope, Services,
 };
 use ivconfig::{Config, RunnerConfig};
 use ivcore::{CallOptions, SessionId, TreeStore};
@@ -71,6 +73,13 @@ enum Command {
     },
     /// Lists agents with their input and output interfaces.
     Agents,
+    /// Connects to the runner's MCP servers now, authorizing any that use
+    /// OAuth, rather than when an agent first uses them.
+    Login {
+        /// Only servers implementing this interface, or this
+        /// `world/profile`.
+        name: Option<String>,
+    },
 }
 
 #[tokio::main]
@@ -111,7 +120,11 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let runner = RunnerConfig::load(&cli.runner)?;
+    let mut runner = RunnerConfig::load(&cli.runner)?;
+    if let Command::Login { name } = &command {
+        runner.browser = Arc::new(SystemBrowser { announce: true });
+        return login(&runner, &image, name.as_deref()).await;
+    }
     let (store, tree): (Arc<dyn ConversationStore>, Option<Arc<dyn TreeStore>>) = if cli.memory {
         (Arc::new(MemoryStore::default()), None)
     } else {
@@ -158,7 +171,9 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(image = %runtime.image, "linked");
 
     match command {
-        Command::Build { .. } => unreachable!("handled before connecting"),
+        Command::Build { .. } | Command::Login { .. } => {
+            unreachable!("handled before connecting")
+        }
         Command::Tui { agent } => {
             let agent = agent.unwrap_or(runtime.default_agent);
             anyhow::ensure!(
@@ -223,6 +238,41 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
     }
+}
+
+/// Connects to each MCP server the runner names, or only `name`'s.
+async fn login(runner: &RunnerConfig, image: &Image, name: Option<&str>) -> anyhow::Result<()> {
+    let mut remotes: Vec<(String, Arc<dyn Remote>)> = runner
+        .implementations
+        .iter()
+        .map(|(interface, transport)| {
+            let server = McpServer::new(transport.clone()).with_browser(runner.browser.clone());
+            (interface.clone(), Arc::new(server) as Arc<dyn Remote>)
+        })
+        .collect();
+    for (world, config) in runner.world_config(image)? {
+        for (profile, remote) in config.implementations {
+            remotes.push((format!("{world}/{profile}"), remote));
+        }
+    }
+    remotes.retain(|(label, _)| name.is_none_or(|name| name == label));
+    anyhow::ensure!(
+        !remotes.is_empty(),
+        "the runner implements no {} with an MCP server",
+        name.map_or_else(|| "interface".to_owned(), |name| format!("`{name}`"))
+    );
+    let mut failed = 0;
+    for (label, remote) in remotes {
+        match remote.connect(&Scope::Runner).await {
+            Ok(_) => eprintln!("{label}: connected to {}", remote.describe()),
+            Err(error) => {
+                failed += 1;
+                eprintln!("{label}: {}: {error:#}", remote.describe());
+            }
+        }
+    }
+    anyhow::ensure!(failed == 0, "{failed} server(s) failed");
+    Ok(())
 }
 
 /// Returns a session title for `input`: the start of its first string.

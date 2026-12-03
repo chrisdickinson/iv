@@ -5,7 +5,9 @@
 //! them, and answers pings. A `notifications/tools/list_changed` marks the
 //! session stale, so its attachment lists and checks the tools again; a
 //! dropped connection or ended HTTP session marks it closed, so the next use
-//! reconnects.
+//! reconnects. A server may require OAuth; see [`oauth`].
+
+pub mod oauth;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -24,6 +26,8 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex, oneshot};
 
 use crate::attach::{Connection, Offer, Remote, Scope};
+
+use self::oauth::{Browser, Challenge, Credential, MAX_CHALLENGES, OAuth, SystemBrowser};
 
 /// The protocol version the client asks for.
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -72,17 +76,32 @@ pub enum Auth {
     /// Sends `Authorization: Bearer <token>`, reading the token from the
     /// environment variable `env` when connecting.
     Bearer { env: String },
+    /// Authorizes with OAuth when the server challenges, through the user's
+    /// browser.
+    OAuth(OAuth),
 }
 
 /// An MCP server implementing an interface's tools.
 #[derive(Clone, Debug)]
 pub struct McpServer {
     transport: Transport,
+    browser: Arc<dyn Browser>,
 }
 
 impl McpServer {
     pub fn new(transport: Transport) -> Self {
-        Self { transport }
+        Self {
+            transport,
+            browser: Arc::new(SystemBrowser::default()),
+        }
+    }
+
+    /// Shows OAuth authorization URLs with `browser` instead of the
+    /// system's.
+    #[must_use]
+    pub fn with_browser(mut self, browser: Arc<dyn Browser>) -> Self {
+        self.browser = browser;
+        self
     }
 }
 
@@ -105,17 +124,24 @@ impl Remote for McpServer {
                 dir,
             } => Channel::Stdio(Stdio::spawn(command, args, env, dir, state.clone())?),
             Transport::Http { url, auth } => {
-                let token = match auth {
-                    Auth::None => None,
-                    Auth::Bearer { env } => Some(
+                let client = reqwest::Client::new();
+                let auth = match auth {
+                    Auth::None => Authorizer::None,
+                    Auth::Bearer { env } => Authorizer::Bearer(
                         std::env::var(env)
                             .with_context(|| format!("the token variable `{env}` is not set"))?,
                     ),
+                    Auth::OAuth(config) => Authorizer::OAuth(Box::new(Credential::new(
+                        client.clone(),
+                        url,
+                        config.clone(),
+                        self.browser.clone(),
+                    )?)),
                 };
                 Channel::Http(Http {
-                    client: reqwest::Client::new(),
+                    client,
                     url: url.clone(),
-                    token,
+                    auth,
                     session: SyncMutex::new(None),
                     version: SyncMutex::new(None),
                 })
@@ -186,11 +212,9 @@ impl Session {
         let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         let response = match &self.channel {
             Channel::Stdio(stdio) => stdio.request(id, &message, timeout).await?,
-            Channel::Http(http) => {
-                tokio::time::timeout(timeout, http.request(id, &message, &self.state))
-                    .await
-                    .map_err(|_| anyhow::anyhow!("no response within {}s", timeout.as_secs()))??
-            }
+            // The timeout applies to each exchange, not to the user's time
+            // authorizing in a browser.
+            Channel::Http(http) => http.request(id, &message, &self.state, timeout).await?,
         };
         response.map_err(|error| anyhow::anyhow!("{error}"))
     }
@@ -199,7 +223,10 @@ impl Session {
         let message = json!({"jsonrpc": "2.0", "method": method});
         match &self.channel {
             Channel::Stdio(stdio) => stdio.send(&message).await,
-            Channel::Http(http) => http.post(&message, &self.state).await.map(drop),
+            Channel::Http(http) => http
+                .post(&message, &self.state, LIST_TIMEOUT)
+                .await
+                .map(drop),
         }
     }
 }
@@ -516,10 +543,27 @@ async fn write(stdin: &Mutex<ChildStdin>, message: &Value) -> std::io::Result<()
 
 // MARK: Streamable HTTP
 
+/// How HTTP requests are authorized.
+enum Authorizer {
+    None,
+    Bearer(String),
+    OAuth(Box<Credential>),
+}
+
+impl Authorizer {
+    async fn token(&self) -> Option<String> {
+        match self {
+            Self::None => None,
+            Self::Bearer(token) => Some(token.clone()),
+            Self::OAuth(credential) => credential.token().await,
+        }
+    }
+}
+
 struct Http {
     client: reqwest::Client,
     url: String,
-    token: Option<String>,
+    auth: Authorizer,
     /// The `Mcp-Session-Id` the server assigned when initialized.
     session: SyncMutex<Option<String>>,
     /// The protocol version negotiated, sent on every later request.
@@ -527,8 +571,14 @@ struct Http {
 }
 
 impl Http {
-    async fn request(&self, id: u64, message: &Value, state: &State) -> anyhow::Result<Response> {
-        for incoming in self.post(message, state).await? {
+    async fn request(
+        &self,
+        id: u64,
+        message: &Value,
+        state: &State,
+        timeout: Duration,
+    ) -> anyhow::Result<Response> {
+        for incoming in self.post(message, state, timeout).await? {
             if let Incoming::Response {
                 id: answered,
                 response,
@@ -543,26 +593,54 @@ impl Http {
 
     /// Posts `message` and returns the responses received, after handling
     /// the notifications and requests among them.
-    async fn post(&self, message: &Value, state: &State) -> anyhow::Result<Vec<Incoming>> {
-        let mut request = self
-            .client
-            .post(&self.url)
-            .header("Accept", "application/json, text/event-stream")
-            .json(message);
-        if let Some(token) = &self.token {
-            request = request.bearer_auth(token);
-        }
-        let session = self.session.lock().expect("unpoisoned").clone();
-        if let Some(session) = &session {
-            request = request.header("Mcp-Session-Id", session);
-        }
-        if let Some(version) = self.version.lock().expect("unpoisoned").clone() {
-            request = request.header("MCP-Protocol-Version", version);
-        }
-        let response = request
-            .send()
-            .await
-            .with_context(|| format!("posting to {}", self.url))?;
+    async fn post(
+        &self,
+        message: &Value,
+        state: &State,
+        timeout: Duration,
+    ) -> anyhow::Result<Vec<Incoming>> {
+        let late = || anyhow::anyhow!("no response within {}s", timeout.as_secs());
+        let mut token = self.auth.token().await;
+        let mut challenges = 0;
+        let (response, session) = loop {
+            let mut request = self
+                .client
+                .post(&self.url)
+                .header("Accept", "application/json, text/event-stream")
+                .json(message);
+            if let Some(token) = &token {
+                request = request.bearer_auth(token);
+            }
+            let session = self.session.lock().expect("unpoisoned").clone();
+            if let Some(session) = &session {
+                request = request.header("Mcp-Session-Id", session);
+            }
+            if let Some(version) = self.version.lock().expect("unpoisoned").clone() {
+                request = request.header("MCP-Protocol-Version", version);
+            }
+            let response = tokio::time::timeout(timeout, request.send())
+                .await
+                .map_err(|_| late())?
+                .with_context(|| format!("posting to {}", self.url))?;
+            let challenge = response
+                .headers()
+                .get(reqwest::header::WWW_AUTHENTICATE)
+                .and_then(|value| value.to_str().ok())
+                .map(Challenge::parse)
+                .unwrap_or_default();
+            let challenged = match response.status() {
+                reqwest::StatusCode::UNAUTHORIZED => true,
+                reqwest::StatusCode::FORBIDDEN => challenge.insufficient_scope(),
+                _ => false,
+            };
+            match &self.auth {
+                Authorizer::OAuth(credential) if challenged && challenges < MAX_CHALLENGES => {
+                    challenges += 1;
+                    token = Some(credential.challenged(&challenge, token.as_deref()).await?);
+                }
+                _ => break (response, session),
+            }
+        };
         let status = response.status();
         if status == reqwest::StatusCode::NOT_FOUND && session.is_some() {
             state.closed.store(true, Ordering::Relaxed);
@@ -588,7 +666,10 @@ impl Http {
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.starts_with("text/event-stream"));
-        let body = response.text().await.context("reading the response")?;
+        let body = tokio::time::timeout(timeout, response.text())
+            .await
+            .map_err(|_| late())?
+            .context("reading the response")?;
         let messages: Vec<Value> = if events {
             sse_data(&body)
                 .into_iter()
@@ -606,7 +687,7 @@ impl Http {
                 Incoming::Notification { method } => state.notified(&method),
                 Incoming::Request { id, method } => {
                     // Best effort: a reply that fails only loses the ping.
-                    let _ = Box::pin(self.post(&reply(id, &method), state)).await;
+                    let _ = Box::pin(self.post(&reply(id, &method), state, LIST_TIMEOUT)).await;
                 }
                 incoming => responses.push(incoming),
             }
