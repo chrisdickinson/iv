@@ -28,7 +28,7 @@ use crate::text::ProviderPath;
 use crate::tools::patch::Agents;
 
 /// The image format this build writes and reads.
-pub const FORMAT: u32 = 3;
+pub const FORMAT: u32 = 4;
 
 // MARK: Provider slots
 

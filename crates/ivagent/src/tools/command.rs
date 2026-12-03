@@ -68,6 +68,7 @@ pub fn provide(request: &Request<'_>) -> anyhow::Result<Vec<Provided>> {
         .map(|&tool| Provided {
             name: tool.to_owned(),
             parameters: Schema::object([("args", Schema::array(Schema::string()))]),
+            returns: returns(),
             implementation: run.clone(),
         })
         .collect())
@@ -110,12 +111,31 @@ impl ToolImpl for Run {
         let output = tokio::time::timeout(self.0.timeout, child.wait_with_output())
             .await
             .map_err(|_| anyhow::anyhow!("timed out after {:?}", self.0.timeout))??;
-        Ok(json!({
-            "status": output.status.code(),
+        let mut result = json!({
             "stdout": clip(&output.stdout),
             "stderr": clip(&output.stderr),
-        }))
+        });
+        // A process killed by a signal has no status.
+        if let Some(status) = output.status.code() {
+            result["status"] = json!(status);
+        }
+        Ok(result)
     }
+}
+
+/// What `run` returns.
+fn returns() -> Schema {
+    Schema::try_from(json!({
+        "type": "object",
+        "properties": {
+            "status": {"type": "integer"},
+            "stdout": {"type": "string"},
+            "stderr": {"type": "string"},
+        },
+        "required": ["stdout", "stderr"],
+        "additionalProperties": false,
+    }))
+    .expect("the run result schema is valid")
 }
 
 /// Names the tool that does what a refused shell `program` was likely for:
