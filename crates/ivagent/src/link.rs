@@ -13,13 +13,13 @@ use ivllm::Provider;
 use serde_json::Value;
 
 use crate::Services;
-use crate::agent::{self, AgentError, FACILITATOR, RENDER, WorldEntry};
+use crate::agent::{self, AGENT_INTERFACE, AgentError, FACILITATOR, RENDER};
 use crate::attach::Remote;
 use crate::image::Capability;
 use crate::interface::{Factory, Linked, ProfileError, ProfileSpec};
 use crate::text::ProviderPath;
 use crate::tools;
-use crate::tools::patch::Agents;
+use crate::tools::patch::{AgentFactory, Agents};
 
 /// A provider agents run on, with the path their text is resolved for and
 /// the capabilities the runner declares for it.
@@ -66,7 +66,6 @@ impl LinkContext<'_> {
 /// implementations, and the attachments of remote ones.
 #[derive(Clone, Debug, Default)]
 pub struct LinkedWorld {
-    pub entries: Vec<WorldEntry>,
     /// The world's profiles, by name, each configured for this world.
     pub profiles: IndexMap<String, Linked>,
 }
@@ -171,6 +170,29 @@ impl Registry {
                     interface: profile.interface.name.clone(),
                 })?;
         Linked::link(factory.as_ref(), profile, base)
+    }
+
+    /// Links `profile` as [`Registry::link_profile`] does, except that an
+    /// agent's interface (`agent:<name>`) without a remote calls that agent
+    /// of `agents`.
+    pub fn link_world_profile(
+        &self,
+        profile: &ProfileSpec,
+        base: &Path,
+        agents: &Arc<Agents>,
+    ) -> Result<Linked, ProfileError> {
+        let interface = &profile.interface.name;
+        match interface.strip_prefix(AGENT_INTERFACE) {
+            Some(agent) if !self.remotes.contains_key(interface) => Linked::link(
+                &AgentFactory {
+                    agents: agents.clone(),
+                    agent: agent.to_owned(),
+                },
+                profile,
+                base,
+            ),
+            _ => self.link_profile(profile, base),
+        }
     }
 
     /// Builds `spec`, constructing each intrinsic it names against `ctx`.

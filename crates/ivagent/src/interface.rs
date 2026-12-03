@@ -82,6 +82,8 @@ pub struct ProfileSpec {
     pub binding: Value,
     /// Supplied by the runner at link time; an empty object until then.
     pub config: Value,
+    /// Renames the profile's tools in its world.
+    pub rename: Option<Rename>,
 }
 
 impl Interface {
@@ -130,10 +132,7 @@ impl ProfileSpec {
                 Selection::Except(names) => !names.contains(&tool.name),
             })
             .collect();
-        // Renaming changes the names `{{tool.*}}` resolves to, not which
-        // resolve, so rendering every variant once here proves each renders
-        // under any rename.
-        let renderer = Renderer::new(self, &selected, None);
+        let renderer = Renderer::new(self, &selected);
         for (text, what) in texts(&self.interface, &selected) {
             for template in text.values() {
                 renderer.render(template, &what)?;
@@ -172,17 +171,17 @@ impl ProfileSpec {
 
 // MARK: Renaming
 
-/// A pattern renaming a profile's tools where an agent uses the profile: `*`
-/// stands for each tool's original name, so `deps_*` turns `read_file` into
-/// `deps_read_file`.
+/// Renames a profile's tools where a world uses the profile. In a pattern,
+/// `*` stands for each tool's original name, so `deps_*` turns `read_file`
+/// into `deps_read_file`; a name without `*` names a single tool outright.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Rename {
-    prefix: String,
-    suffix: String,
+pub enum Rename {
+    Pattern { prefix: String, suffix: String },
+    Exact(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("rename pattern `{0}` must contain exactly one `*`")]
+#[error("rename `{0}` must be a name, or a pattern with one `*`")]
 pub struct RenameError(String);
 
 impl FromStr for Rename {
@@ -190,7 +189,8 @@ impl FromStr for Rename {
 
     fn from_str(pattern: &str) -> Result<Self, Self::Err> {
         match pattern.split_once('*') {
-            Some((prefix, suffix)) if !suffix.contains('*') => Ok(Self {
+            None if !pattern.is_empty() => Ok(Self::Exact(pattern.to_owned())),
+            Some((prefix, suffix)) if !suffix.contains('*') => Ok(Self::Pattern {
                 prefix: prefix.to_owned(),
                 suffix: suffix.to_owned(),
             }),
@@ -201,13 +201,19 @@ impl FromStr for Rename {
 
 impl Rename {
     pub fn apply(&self, name: &str) -> String {
-        format!("{}{name}{}", self.prefix, self.suffix)
+        match self {
+            Self::Pattern { prefix, suffix } => format!("{prefix}{name}{suffix}"),
+            Self::Exact(exact) => exact.clone(),
+        }
     }
 }
 
 impl fmt::Display for Rename {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}*{}", self.prefix, self.suffix)
+        match self {
+            Self::Pattern { prefix, suffix } => write!(f, "{prefix}*{suffix}"),
+            Self::Exact(exact) => f.write_str(exact),
+        }
     }
 }
 
@@ -562,15 +568,11 @@ impl fmt::Debug for Linked {
 
 impl Linked {
     /// Returns the tool profile an agent bound to a provider at `path` sees,
-    /// with its tools renamed by `rename` and the interface's text resolved
-    /// for `path` and rendered for those names.
-    pub fn instantiate(
-        &self,
-        rename: Option<&Rename>,
-        path: &ProviderPath,
-    ) -> Result<ToolProfile, ProfileError> {
+    /// with its tools renamed and the interface's text resolved for `path`
+    /// and rendered for those names.
+    pub fn instantiate(&self, path: &ProviderPath) -> Result<ToolProfile, ProfileError> {
         let selected = self.profile.check()?;
-        let renderer = Renderer::new(&self.profile, &selected, rename);
+        let renderer = Renderer::new(&self.profile, &selected);
         let resolve = |text: &Text<Template>, what: &str| {
             let template = text.resolve(path).ok_or_else(|| ProfileError::NoVariant {
                 profile: self.profile.name.clone(),
@@ -654,15 +656,13 @@ fn texts<'i>(
 /// Renders a profile's templates over its binding and its tools' names.
 struct Renderer<'p> {
     profile: &'p ProfileSpec,
-    rename: Option<&'p Rename>,
     input: Value,
 }
 
 impl<'p> Renderer<'p> {
-    fn new(profile: &'p ProfileSpec, selected: &[&ToolSpec], rename: Option<&'p Rename>) -> Self {
+    fn new(profile: &'p ProfileSpec, selected: &[&ToolSpec]) -> Self {
         let mut renderer = Self {
             profile,
-            rename,
             input: Value::Null,
         };
         let names: serde_json::Map<String, Value> = selected
@@ -675,7 +675,9 @@ impl<'p> Renderer<'p> {
 
     /// Returns the name a tool goes by after renaming.
     fn name(&self, tool: &str) -> String {
-        self.rename
+        self.profile
+            .rename
+            .as_ref()
             .map_or_else(|| tool.to_owned(), |rename| rename.apply(tool))
     }
 
@@ -764,8 +766,9 @@ mod tests {
     }
 
     #[test]
-    fn test_rename_requires_exactly_one_star() {
-        assert!("deps_".parse::<Rename>().is_err());
+    fn test_rename_takes_a_name_or_one_star() {
+        assert_eq!("ask".parse::<Rename>().unwrap().apply("researcher"), "ask");
+        assert!("".parse::<Rename>().is_err());
         assert!("*_*".parse::<Rename>().is_err());
     }
 

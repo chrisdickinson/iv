@@ -8,7 +8,7 @@ use iv_tests::ScriptedProvider;
 use ivagent::tools::patch::MAX_DEPTH;
 use ivagent::{
     Agent, AllowAll, Capability, ConversationStore, Deployment, MemoryStore, NewConversation,
-    ProfileConfig, ProviderBinding, ProviderPath, REPLY, Registry, START, Services, World, tools,
+    ProviderBinding, ProviderPath, REPLY, Registry, START, Services, World, tools,
 };
 use ivconfig::Config;
 use ivcore::{CallOptions, CallOutcome, RecordId, Schema, SessionId};
@@ -41,8 +41,10 @@ async fn test_agent_replies_after_tool_use() {
     };
     let config = Config::parse(
         r#"
+world w {
 profile time {
     interface "time"
+}
 }
 "#,
         Path::new("iv.kdl"),
@@ -56,9 +58,9 @@ profile time {
         world: World {
             profiles: vec![
                 Registry::builtin()
-                    .link_profile(&config.profiles["time"], Path::new("."))
+                    .link_profile(&config.worlds["w"]["time"], Path::new("."))
                     .unwrap()
-                    .instantiate(None, &ProviderPath::default())
+                    .instantiate(&ProviderPath::default())
                     .unwrap(),
             ],
         },
@@ -375,7 +377,7 @@ async fn test_agent_calls_itself_up_to_the_depth_limit() {
             registry: &Registry::builtin(),
             services: &services,
             providers: &providers,
-            config: &ProfileConfig::default(),
+            worlds: &IndexMap::new(),
             root: Path::new("."),
         })
         .unwrap();
@@ -433,8 +435,10 @@ async fn test_agent_replies_without_tools_when_turns_run_out() {
     };
     let config = Config::parse(
         r#"
+world w {
 profile time {
     interface "time"
+}
 }
 "#,
         Path::new("iv.kdl"),
@@ -448,9 +452,9 @@ profile time {
         world: World {
             profiles: vec![
                 Registry::builtin()
-                    .link_profile(&config.profiles["time"], Path::new("."))
+                    .link_profile(&config.worlds["w"]["time"], Path::new("."))
                     .unwrap()
-                    .instantiate(None, &ProviderPath::default())
+                    .instantiate(&ProviderPath::default())
                     .unwrap(),
             ],
         },
@@ -742,9 +746,11 @@ async fn test_repeated_call_with_same_result_is_flagged() {
     };
     let config = Config::parse(
         r#"
+world w {
 profile files {
     interface "fs"
     except "write_file" "edit_file" "delete_file"
+}
 }
 "#,
         Path::new("iv.kdl"),
@@ -759,11 +765,11 @@ profile files {
             profiles: vec![
                 Registry::builtin()
                     .link_profile(
-                        &config.profiles["files"],
+                        &config.worlds["w"]["files"],
                         Path::new(env!("CARGO_MANIFEST_DIR")),
                     )
                     .unwrap()
-                    .instantiate(None, &ProviderPath::default())
+                    .instantiate(&ProviderPath::default())
                     .unwrap(),
             ],
         },
