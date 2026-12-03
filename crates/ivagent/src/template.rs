@@ -106,6 +106,16 @@ impl FromStr for Template {
 }
 
 /// Writes the template's source, normalizing whitespace in substitutions.
+impl Template {
+    /// Returns a template of `text` as is, with no substitutions. Text
+    /// containing `{{` reads back as substitutions once serialized.
+    pub fn literal(text: impl Into<String>) -> Self {
+        Self {
+            parts: vec![Part::Text(text.into())],
+        }
+    }
+}
+
 impl fmt::Display for Template {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for part in &self.parts {

@@ -3,22 +3,18 @@
 
 database_url "postgres://iv:iv@localhost:54329/iv"
 
-// Configures iv.kdl's profiles by name, with keys from their interface's
-// `config` (its `binding` is the image's). Unconfigured profiles get their
-// defaults: `fs` and `command` profiles default `root` to the runner's root.
-profile deps {
-    root "~/.cargo/registry/src"
+// Configures iv.kdl's worlds' profiles by name, with keys from their
+// interface's `config` (its `binding` is the image's). Unconfigured profiles
+// get their defaults: `fs` and `command` profiles default `root` to the
+// runner's root. Each world is configured apart, so two worlds can use the
+// same interface with different roots. A world's `implement <profile>`
+// implements one of its profiles with an MCP server (see below), agents'
+// `agent:<name>` profiles included.
+world code {
+    profile deps {
+        root "~/.cargo/registry/src"
+    }
 }
-
-// A world can configure its profiles apart, over the top-level config, so
-// two worlds can use one profile with different roots. A world's `implement`
-// implements one of its profiles with an MCP server (see below).
-//
-// world researcher {
-//     profile reader {
-//         root "docs"
-//     }
-// }
 
 // Fills iv.kdl's `main` slot. The image records what the slot requires;
 // linking checks it against `capabilities`.
@@ -77,7 +73,7 @@ provider main {
 // }
 
 // An MCP server can implement an interface in place of the built-in one, in
-// every world (or one profile in one world, with `implement <profile>` in a
+// every world (or one profile of one world, with `implement <profile>` in its
 // `world` block),
 // spawned (`command "npx" "-y" "…"`, with optional `env KEY="…"`) or remote
 // (`mcp "https://…"`, with optional `auth "bearer" env="TOKEN_VAR"`). Its

@@ -8,9 +8,8 @@ use std::sync::Arc;
 use indexmap::{IndexMap, IndexSet};
 use ivagent::mcp::{Auth, McpServer, Transport};
 use ivagent::{
-    Capability, ExitSpec, Image, Interface, Parameters, ProfileConfig, ProfileSpec, ProviderPath,
+    AGENT_INTERFACE, Capability, ExitSpec, Image, Interface, Parameters, ProfileSpec, ProviderPath,
     Reason, Remote, Rename, Requirement, Selection, Slot, Template, Text, ToolSpec, WorldConfig,
-    WorldEntry,
 };
 use ivcore::Schema;
 use ivcore::schema::{Kind, Object};
@@ -18,7 +17,7 @@ use ivllm::{AnthropicConfig, SendReasoning};
 use kdl::{KdlDocument, KdlNode, KdlValue};
 use serde_json::{Map, Number, Value};
 
-use crate::{AgentConfig, Config, ConfigError, ProviderConfig, ProviderKind, RunnerConfig};
+use crate::{AgentConfig, Config, ConfigError, ProviderConfig, ProviderKind, RunnerConfig, World};
 
 /// The interfaces of the built-in tools.
 const PRELUDE: &str = include_str!("std.kdl");
@@ -47,6 +46,15 @@ pub(crate) fn config(text: &str, path: &Path) -> Result<Config, ConfigError> {
             continue;
         }
         let interface = source.interface(node)?;
+        if interface.name.starts_with(AGENT_INTERFACE) {
+            return Err(source.error(
+                node,
+                format!(
+                    "interface `{}`: `{AGENT_INTERFACE}` interfaces are generated for agents",
+                    interface.name
+                ),
+            ));
+        }
         match interfaces.get_index_of(&interface.name) {
             Some(index) if index < builtin => {
                 return Err(source.error(
@@ -68,10 +76,21 @@ pub(crate) fn config(text: &str, path: &Path) -> Result<Config, ConfigError> {
             }
         }
     }
+    // Then each agent's interface, so a world can call any agent.
+    for node in doc.nodes() {
+        if node.name().value() != "agent" {
+            continue;
+        }
+        let name = source.name(node)?;
+        let owner = format!("agent `{name}`");
+        let prompt = source.prompt(node, &owner)?;
+        let description = source.child_text(node, "description", &owner)?;
+        let interface = ivagent::agent::interface(&name, &prompt, description.as_ref());
+        interfaces.insert(interface.name.clone(), Arc::new(interface));
+    }
 
     let mut default_agent = None;
     let mut slots = IndexMap::new();
-    let mut profiles = IndexMap::new();
     let mut worlds = IndexMap::new();
     let mut inline = Vec::new();
     let mut agents = IndexMap::new();
@@ -92,8 +111,14 @@ pub(crate) fn config(text: &str, path: &Path) -> Result<Config, ConfigError> {
             }
             "profile" => {
                 let name = source.name(node)?;
-                let profile = source.profile(node, &name, &interfaces)?;
-                source.insert(&mut profiles, node, "profile", name, profile)?;
+                return Err(source.error(
+                    node,
+                    format!(
+                        "profiles live in worlds now: move profile `{name}` into a world, e.g. \
+                         `world \"tools\" {{ profile \"{name}\" {{ … }} }}`, or an agent's \
+                         `world {{ }}`"
+                    ),
+                ));
             }
             "world" => {
                 let name = source.name(node)?;
@@ -105,12 +130,12 @@ pub(crate) fn config(text: &str, path: &Path) -> Result<Config, ConfigError> {
                         ),
                     ));
                 }
-                let world = source.world(node, &format!("world `{name}`"))?;
+                let world = source.world(node, &name, &interfaces)?;
                 source.insert(&mut worlds, node, "world", name, world)?;
             }
             "agent" => {
                 let name = source.name(node)?;
-                let (agent, world) = source.agent(node, &name)?;
+                let (agent, world) = source.agent(node, &name, &interfaces)?;
                 inline.extend(world);
                 source.insert(&mut agents, node, "agent", name, agent)?;
             }
@@ -127,7 +152,6 @@ pub(crate) fn config(text: &str, path: &Path) -> Result<Config, ConfigError> {
         default_agent,
         slots,
         interfaces,
-        profiles,
         worlds,
         agents,
     })
@@ -142,22 +166,19 @@ pub(crate) fn runner(text: &str, path: &Path) -> Result<RunnerConfig, ConfigErro
     let mut root = None;
     let mut providers = IndexMap::new();
     let mut implementations = IndexMap::new();
-    let mut profiles = IndexMap::new();
     let mut worlds = IndexMap::new();
     for node in doc.nodes() {
         match node.name().value() {
             "database_url" => database_url = Some(source.string(node)?),
             "profile" => {
                 let name = source.name(node)?;
-                if node.entries().len() > 1 {
-                    return Err(source.error(
-                        node,
-                        format!(
-                            "profile `{name}` takes only its name; its config goes in children"
-                        ),
-                    ));
-                }
-                source.insert(&mut profiles, node, "profile", name, node.clone())?;
+                return Err(source.error(
+                    node,
+                    format!(
+                        "profiles live in worlds: configure profile `{name}` in its world, e.g. \
+                         `world \"tools\" {{ profile \"{name}\" {{ … }} }}`"
+                    ),
+                ));
             }
             "world" => {
                 let name = source.name(node)?;
@@ -197,22 +218,20 @@ pub(crate) fn runner(text: &str, path: &Path) -> Result<RunnerConfig, ConfigErro
         root: root.unwrap_or_default(),
         providers,
         implementations,
-        profiles: RunnerProfiles {
+        worlds: RunnerWorlds {
             path: path.to_owned(),
             text: text.into(),
-            nodes: profiles,
             worlds,
         },
     })
 }
 
-/// The runner's `profile` nodes, top-level and in worlds, kept unparsed
-/// until the image they configure gives their schemas.
+/// The runner's `world` nodes, their profiles' config kept unparsed until
+/// the image they configure gives its schemas.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct RunnerProfiles {
+pub(crate) struct RunnerWorlds {
     path: PathBuf,
     text: Arc<str>,
-    nodes: IndexMap<String, KdlNode>,
     worlds: IndexMap<String, RunnerWorld>,
 }
 
@@ -224,47 +243,41 @@ pub(crate) struct RunnerWorld {
     implementations: IndexMap<String, Transport>,
 }
 
-impl RunnerProfiles {
-    /// Returns how the runner configures profiles, each shaped by the schema
-    /// `image` gives its interface, with each world's MCP servers spawned
-    /// in `root`. A profile the image lacks is shaped without a schema, so
-    /// linking reports it.
-    pub(crate) fn config(&self, image: &Image, root: &Path) -> Result<ProfileConfig, ConfigError> {
+impl RunnerWorlds {
+    /// Returns how the runner configures each world's profiles, each shaped
+    /// by the schema `image` gives its interface, with MCP servers spawned
+    /// in `root`. A world or profile the image lacks is shaped without a
+    /// schema, so linking reports it.
+    pub(crate) fn config(
+        &self,
+        image: &Image,
+        root: &Path,
+    ) -> Result<IndexMap<String, WorldConfig>, ConfigError> {
         let source = Source {
             path: &self.path,
             text: &self.text,
         };
-        let shape = |name: &str, node: &KdlNode, owner: &str| {
-            let interface = image
-                .profiles
-                .get(name)
-                .and_then(|profile| image.interfaces.get(&profile.interface));
-            let (config, binding) = interface.map_or((None, None), |interface| {
-                (interface.config.as_ref(), interface.binding.as_ref())
-            });
-            source.misplaced(node, binding, |key| {
-                format!(
-                    "{owner}: `{key}` is bound by the image (in iv.kdl's `binding {{ }}`), so the \
-                     runner can't configure it"
-                )
-            })?;
-            source.config_object(node, config)
-        };
-        let mut profiles = IndexMap::with_capacity(self.nodes.len());
-        for (name, node) in &self.nodes {
-            profiles.insert(
-                name.clone(),
-                shape(name, node, &format!("profile `{name}`"))?,
-            );
-        }
         let mut worlds = IndexMap::with_capacity(self.worlds.len());
         for (world, runner) in &self.worlds {
             let mut config = WorldConfig::default();
             for (name, node) in &runner.profiles {
-                let owner = format!("world `{world}` profile `{name}`");
+                let interface = image
+                    .worlds
+                    .get(world)
+                    .and_then(|profiles| profiles.get(name))
+                    .and_then(|profile| image.interfaces.get(&profile.interface));
+                let (schema, binding) = interface.map_or((None, None), |interface| {
+                    (interface.config.as_ref(), interface.binding.as_ref())
+                });
+                source.misplaced(node, binding, |key| {
+                    format!(
+                        "world `{world}` profile `{name}`: `{key}` is bound by the image (in \
+                         iv.kdl's `binding {{ }}`), so the runner can't configure it"
+                    )
+                })?;
                 config
                     .profiles
-                    .insert(name.clone(), shape(name, node, &owner)?);
+                    .insert(name.clone(), source.config_object(node, schema)?);
             }
             for (name, transport) in &runner.implementations {
                 let mut transport = transport.clone();
@@ -278,7 +291,7 @@ impl RunnerProfiles {
             }
             worlds.insert(world.clone(), config);
         }
-        Ok(ProfileConfig { profiles, worlds })
+        Ok(worlds)
     }
 }
 
@@ -1101,17 +1114,29 @@ impl Source<'_> {
 // MARK: Profiles
 
 impl Source<'_> {
+    /// Parses profile `name` of world `world`.
     fn profile(
         &self,
         node: &KdlNode,
         name: &str,
+        world: &str,
         interfaces: &IndexMap<String, Arc<Interface>>,
     ) -> Result<ProfileSpec, ConfigError> {
-        let owner = format!("profile `{name}`");
+        let owner = format!("world `{world}` profile `{name}`");
+        let runner_form = |key: &str| {
+            let key = if key.is_empty() {
+                String::new()
+            } else {
+                format!("{key} ")
+            };
+            format!("world \"{world}\" {{ profile \"{name}\" {{ {key}… }} }}")
+        };
         // The interface, if it's known, says where a misplaced key belongs.
-        let named = self
-            .child_string(node, "interface")?
-            .and_then(|interface| interfaces.get(&interface));
+        let named = interfaces.get(
+            &self
+                .child_string(node, "interface")?
+                .unwrap_or_else(|| name.to_owned()),
+        );
         let keys = |schema: fn(&Interface) -> Option<&Schema>| -> Vec<String> {
             match named
                 .and_then(|interface| schema(interface))
@@ -1125,9 +1150,10 @@ impl Source<'_> {
         let configured = keys(|interface| interface.config.as_ref());
         for child in node.iter_children() {
             let retired = match child.name().value() {
-                "interface" | "only" | "except" | "binding" => continue,
+                "interface" | "only" | "except" | "binding" | "as" => continue,
                 "config" => format!(
-                    "config is the runner's: give it in runner.kdl as `profile \"{name}\" {{ … }}`{}",
+                    "config is the runner's: give it in runner.kdl as `{}`{}",
+                    runner_form(""),
                     if bound.is_empty() {
                         String::new()
                     } else {
@@ -1143,25 +1169,27 @@ impl Source<'_> {
                 ),
                 "kind" => "`kind` is now `interface`, e.g. `interface \"fs\"`".to_owned(),
                 "write" => "`write` is retired; select tools with `only` or `except`".to_owned(),
-                "prefix" => format!(
-                    "`prefix` is retired; rename tools where an agent uses the profile, e.g. \
-                     `world {{ profile \"{name}\" as=\"deps_*\" }}`"
-                ),
+                "prefix" => {
+                    "`prefix` is retired; rename tools with `as`, e.g. `as \"deps_*\"`".to_owned()
+                }
                 key if bound.iter().any(|bound| bound == key) => {
                     format!("move `{key}` into the profile's `binding {{ }}` block")
                 }
                 key if configured.iter().any(|configured| configured == key) => format!(
-                    "`{key}` is config, which the runner supplies: give it in runner.kdl as \
-                     `profile \"{name}\" {{ {key} … }}`"
+                    "`{key}` is config, which the runner supplies: give it in runner.kdl as `{}`",
+                    runner_form(key)
                 ),
-                "agent" | "description" => "agent profiles are retired; list the agent in a \
-                                            world instead, e.g. `world { agent \"researcher\" }`"
+                "agent" | "description" => "a profile calls an agent through its interface, e.g. \
+                                            `interface \"agent:researcher\"`, or list the agent \
+                                            in the world: `agent \"researcher\"`"
                     .to_owned(),
                 other => format!("unknown child node `{other}`"),
             };
             return Err(self.error(child, format!("{owner}: {retired}")));
         }
-        let interface_name = self.required_string(node, "interface")?;
+        let interface_name = self
+            .child_string(node, "interface")?
+            .unwrap_or_else(|| name.to_owned());
         let interface = interfaces.get(&interface_name).ok_or_else(|| {
             self.error(
                 node,
@@ -1187,11 +1215,16 @@ impl Source<'_> {
                 self.misplaced(binding, interface.config.as_ref(), |key| {
                     format!(
                         "{owner}: `{key}` is config, which the runner supplies: give it in \
-                         runner.kdl as `profile \"{name}\" {{ {key} … }}`"
+                         runner.kdl as `{}`",
+                        runner_form(key)
                     )
                 })?;
                 self.config_object(binding, interface.binding.as_ref())?
             }
+        };
+        let rename = match self.child(node, "as")? {
+            None => None,
+            Some(child) => Some(self.rename(child, &owner)?),
         };
         let profile = ProfileSpec {
             name: name.to_owned(),
@@ -1199,6 +1232,7 @@ impl Source<'_> {
             selection,
             binding,
             config: Value::Object(Map::new()),
+            rename,
         };
         profile.check().map_err(|error| self.error(node, error))?;
         Ok(profile)
@@ -1357,8 +1391,8 @@ impl Source<'_> {
 
 // MARK: Agents
 
-/// An agent's inline world: its name, its node, and its entries.
-type InlineWorld<'n> = (String, &'n KdlNode, Vec<WorldEntry>);
+/// An agent's inline world: its name, its node, and its profiles.
+type InlineWorld<'n> = (String, &'n KdlNode, World);
 
 impl Source<'_> {
     /// Parses an agent, with its inline world, if it has one: the world's
@@ -1367,6 +1401,7 @@ impl Source<'_> {
         &self,
         node: &'n KdlNode,
         name: &str,
+        interfaces: &IndexMap<String, Arc<Interface>>,
     ) -> Result<(AgentConfig, Option<InlineWorld<'n>>), ConfigError> {
         let owner = format!("agent `{name}`");
         let mut exits = Vec::new();
@@ -1398,7 +1433,8 @@ impl Source<'_> {
                         ));
                     }
                 };
-                Some((world_name, world, self.world(world, &owner)?))
+                let entries = self.world(world, &world_name, interfaces)?;
+                Some((world_name, world, entries))
             }
         };
         let world = match (self.child_string(node, "using")?, &inline) {
@@ -1412,15 +1448,7 @@ impl Source<'_> {
             (None, Some((world_name, _, _))) => Some(world_name.clone()),
             (None, None) => None,
         };
-        let prompt = match self.child_template(node, "prompt", &owner)? {
-            Some(prompt) => prompt,
-            None => Text::plain(
-                DEFAULT_PROMPT
-                    .parse()
-                    .expect("the default prompt is a valid template"),
-            ),
-        };
-        self.check_prompt(self.child(node, "prompt")?.unwrap_or(node), &owner, &prompt)?;
+        let prompt = self.prompt(node, &owner)?;
         let agent = AgentConfig {
             provider: self.required_string(node, "provider")?,
             system: self.child_text(node, "system", &owner)?.unwrap_or_default(),
@@ -1433,6 +1461,25 @@ impl Source<'_> {
             description: self.child_text(node, "description", &owner)?,
         };
         Ok((agent, inline))
+    }
+
+    /// Returns an agent's prompt, checking that every variant infers the
+    /// same input.
+    pub(crate) fn prompt(
+        &self,
+        node: &KdlNode,
+        owner: &str,
+    ) -> Result<Text<Template>, ConfigError> {
+        let prompt = match self.child_template(node, "prompt", owner)? {
+            Some(prompt) => prompt,
+            None => Text::plain(
+                DEFAULT_PROMPT
+                    .parse()
+                    .expect("the default prompt is a valid template"),
+            ),
+        };
+        self.check_prompt(self.child(node, "prompt")?.unwrap_or(node), owner, &prompt)?;
+        Ok(prompt)
     }
 
     /// Checks that every variant of a prompt infers the same input schema:
@@ -1474,60 +1521,89 @@ impl Source<'_> {
         Ok(())
     }
 
-    /// Parses a world's entries; its caller checks its name.
-    fn world(&self, node: &KdlNode, owner: &str) -> Result<Vec<WorldEntry>, ConfigError> {
-        let mut entries = Vec::new();
+    /// Parses world `name`'s profiles; its caller checks its name. `agent
+    /// "<name>"` is short for a profile of the agent's interface, named
+    /// after the agent.
+    fn world(
+        &self,
+        node: &KdlNode,
+        name: &str,
+        interfaces: &IndexMap<String, Arc<Interface>>,
+    ) -> Result<World, ConfigError> {
+        let owner = format!("world `{name}`");
+        let mut profiles = IndexMap::new();
         for child in node.iter_children() {
-            let entry = match child.name().value() {
+            let (profile, spec) = match child.name().value() {
                 "profile" => {
-                    let (_, props) = self.entries(child, &["as"])?;
-                    let rename = props
-                        .get("as")
-                        .map(|pattern| {
-                            let pattern = pattern.as_string().ok_or_else(|| {
-                                self.error(child, format!("{owner}: `as=` must be a string"))
-                            })?;
-                            pattern
-                                .parse::<Rename>()
-                                .map_err(|error| self.error(child, format!("{owner}: {error}")))
-                        })
-                        .transpose()?;
-                    WorldEntry::Profile {
-                        profile: self.name(child)?,
-                        rename,
+                    let profile = self.name(child)?;
+                    if child.entries().len() > 1 {
+                        return Err(self.error(
+                            child,
+                            format!(
+                                "{owner}: profile `{profile}` takes only its name; `as`, \
+                                 `interface` and the rest go in children"
+                            ),
+                        ));
                     }
+                    let spec = self.profile(child, &profile, name, interfaces)?;
+                    (profile, spec)
                 }
                 "agent" => {
-                    let (_, props) = self.entries(child, &["as", "description"])?;
-                    let prop = |key: &str| {
-                        props
-                            .get(key)
-                            .map(|value| {
-                                value.as_string().map(str::to_owned).ok_or_else(|| {
-                                    self.error(child, format!("{owner}: `{key}=` must be a string"))
-                                })
-                            })
-                            .transpose()
+                    let (_, props) = self.entries(child, &["as"])?;
+                    let agent = self.name(child)?;
+                    let interface = interfaces
+                        .get(&format!("{AGENT_INTERFACE}{agent}"))
+                        .ok_or_else(|| {
+                            self.error(child, format!("{owner} uses unknown agent `{agent}`"))
+                        })?;
+                    let rename =
+                        match props.get("as") {
+                            None => None,
+                            Some(value) => {
+                                let pattern = value.as_string().ok_or_else(|| {
+                                    self.error(child, format!("{owner}: `as=` must be a string"))
+                                })?;
+                                Some(pattern.parse::<Rename>().map_err(|error| {
+                                    self.error(child, format!("{owner}: {error}"))
+                                })?)
+                            }
+                        };
+                    let spec = ProfileSpec {
+                        name: agent.clone(),
+                        interface: interface.clone(),
+                        selection: Selection::All,
+                        binding: Value::Object(Map::new()),
+                        config: Value::Object(Map::new()),
+                        rename,
                     };
-                    WorldEntry::Agent {
-                        agent: self.name(child)?,
-                        name: prop("as")?,
-                        description: prop("description")?.map(Text::plain),
-                    }
+                    (agent, spec)
                 }
                 other => {
                     return Err(self.error(
                         child,
                         format!(
-                            "{owner}: `world` has unknown child node `{other}` (expected \
-                             `profile` or `agent`)"
+                            "{owner} has unknown child node `{other}` (expected `profile` or \
+                             `agent`)"
                         ),
                     ));
                 }
             };
-            entries.push(entry);
+            self.insert(
+                &mut profiles,
+                child,
+                &format!("{owner} profile"),
+                profile,
+                spec,
+            )?;
         }
-        Ok(entries)
+        Ok(profiles)
+    }
+
+    /// Parses an `as` node's rename.
+    fn rename(&self, node: &KdlNode, owner: &str) -> Result<Rename, ConfigError> {
+        self.string(node)?
+            .parse()
+            .map_err(|error| self.error(node, format!("{owner}: {error}")))
     }
 
     pub(crate) fn exit(&self, node: &KdlNode, agent: &str) -> Result<ExitSpec, ConfigError> {

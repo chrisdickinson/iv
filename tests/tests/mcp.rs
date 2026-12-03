@@ -39,8 +39,10 @@ interface echoer {
         param text "string"
     }
 }
+world w {
 profile echo {
     interface "echoer"
+}
 }
 "#,
         Path::new("iv.kdl"),
@@ -78,9 +80,9 @@ profile echo {
         world: World {
             profiles: vec![
                 registry
-                    .link_profile(&config.profiles["echo"], Path::new("."))
+                    .link_profile(&config.worlds["w"]["echo"], Path::new("."))
                     .unwrap()
-                    .instantiate(None, &ProviderPath::default())
+                    .instantiate(&ProviderPath::default())
                     .unwrap(),
             ],
         },
@@ -126,8 +128,10 @@ interface echoer {
         param text "string"
     }
 }
+world w {
 profile echo {
     interface "echoer"
+}
 }
 "#,
         Path::new("iv.kdl"),
@@ -165,9 +169,9 @@ profile echo {
         world: World {
             profiles: vec![
                 registry
-                    .link_profile(&config.profiles["echo"], Path::new("."))
+                    .link_profile(&config.worlds["w"]["echo"], Path::new("."))
                     .unwrap()
-                    .instantiate(None, &ProviderPath::default())
+                    .instantiate(&ProviderPath::default())
                     .unwrap(),
             ],
         },
@@ -236,8 +240,10 @@ interface echoer {
         description "Changes the server's tools."
     }
 }
+world w {
 profile echo {
     interface "echoer"
+}
 }
 "#,
         Path::new("iv.kdl"),
@@ -284,9 +290,9 @@ profile echo {
         world: World {
             profiles: vec![
                 registry
-                    .link_profile(&config.profiles["echo"], Path::new("."))
+                    .link_profile(&config.worlds["w"]["echo"], Path::new("."))
                     .unwrap()
-                    .instantiate(None, &ProviderPath::default())
+                    .instantiate(&ProviderPath::default())
                     .unwrap(),
             ],
         },
@@ -347,8 +353,10 @@ interface echoer {
         param text "string"
     }
 }
+world w {
 profile echo {
     interface "echoer"
+}
 }
 "#,
         Path::new("iv.kdl"),
@@ -387,9 +395,9 @@ profile echo {
         world: World {
             profiles: vec![
                 registry
-                    .link_profile(&config.profiles["echo"], Path::new("."))
+                    .link_profile(&config.worlds["w"]["echo"], Path::new("."))
                     .unwrap()
-                    .instantiate(None, &ProviderPath::default())
+                    .instantiate(&ProviderPath::default())
                     .unwrap(),
             ],
         },

@@ -12,6 +12,8 @@ use ivcore::{
 use ivllm::ToolDefinition;
 use serde_json::{Value, json};
 
+use crate::agent::START;
+use crate::interface::{Factory, Provided, Request};
 use crate::world::{Tool, ToolImpl, ToolProfile};
 
 /// How deep agents may call agents, counting the outermost call as 1.
@@ -38,30 +40,39 @@ pub fn profile(
     ))
 }
 
-/// Returns a profile with one tool, `name`, that calls agent `agent` of
-/// `agents` through `hook`. The agent is looked up when the tool is called,
-/// so agents can call each other in any order, themselves included. Returns
-/// `None` if `agents` doesn't declare the agent's hook.
-pub fn agent(
-    name: &str,
-    description: String,
-    agents: &Arc<Agents>,
-    agent: &str,
-    hook: NodeId,
-) -> Option<ToolProfile> {
-    let parameters = agents.hooks.get(agent)?.clone();
-    Some(single(
-        name,
-        description,
-        parameters,
-        Arc::new(PatchTool {
-            target: Target::Agent {
-                agents: agents.clone(),
-                agent: agent.to_owned(),
-            },
-            hook,
-        }),
-    ))
+/// Implements the interface for calling agent `agent` of `agents` (see
+/// [`crate::agent::interface`]): its one tool calls the agent's `start`
+/// hook. The agent is looked up when the tool is called, so agents can call
+/// each other in any order, themselves included.
+pub struct AgentFactory {
+    pub agents: Arc<Agents>,
+    pub agent: String,
+}
+
+impl Factory for AgentFactory {
+    fn provide(&self, request: &Request<'_>) -> anyhow::Result<Vec<Provided>> {
+        let parameters = self
+            .agents
+            .hooks
+            .get(&self.agent)
+            .ok_or_else(|| anyhow::anyhow!("unknown agent `{}`", self.agent))?;
+        Ok(request
+            .tools
+            .iter()
+            .filter(|tool| **tool == self.agent)
+            .map(|tool| Provided {
+                name: (*tool).to_owned(),
+                parameters: parameters.clone(),
+                implementation: Arc::new(PatchTool {
+                    target: Target::Agent {
+                        agents: self.agents.clone(),
+                        agent: self.agent.clone(),
+                    },
+                    hook: START.into(),
+                }),
+            })
+            .collect())
+    }
 }
 
 fn single(
