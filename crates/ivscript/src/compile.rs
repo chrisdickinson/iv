@@ -84,7 +84,7 @@ impl Build {
     };
     /// Porffor's compiler, which allocates more.
     pub const PORFC: Self = Self {
-        opt: "-O0",
+        opt: "-O1",
         arena: 30,
     };
 }
