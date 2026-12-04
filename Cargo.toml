@@ -14,6 +14,7 @@ ivagent = { path = "crates/ivagent" }
 ivconfig = { path = "crates/ivconfig" }
 ivcore = { path = "crates/ivcore" }
 ivllm = { path = "crates/ivllm" }
+ivscript = { path = "crates/ivscript" }
 ivstore = { path = "crates/ivstore" }
 ivtui = { path = "crates/ivtui" }
 
@@ -76,6 +77,20 @@ unicode-width = "0.2.3"
 # tree through reqwest.
 url = "2.5.9"
 uuid = { version = "1.29.3", features = ["serde", "v7"] }
+# Runs scripts, and the toolchain that compiles them, as Wasm. Exceptions need
+# `gc`; `cache` keeps compiled modules on disk between runs.
+wasmtime = { version = "51.0.0", default-features = false, features = [
+  "anyhow",
+  "async",
+  "cache",
+  "cranelift",
+  "gc",
+  "gc-drc",
+  "parallel-compilation",
+  "runtime",
+  "std",
+] }
+wasmtime-wasi = { version = "51.0.0", default-features = false, features = ["p1"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
