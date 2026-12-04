@@ -14,6 +14,7 @@ pub mod interface;
 pub mod link;
 pub mod mcp;
 pub mod object;
+pub mod script;
 pub mod store;
 pub mod template;
 pub mod text;
@@ -36,6 +37,7 @@ pub use interface::{
 };
 pub use link::{IntrinsicFactory, LinkContext, LinkedWorld, ProviderBinding, Registry};
 pub use object::{OBJECT, ObjectArgs};
+pub use script::{SCRIPT, ScriptArgs};
 pub use store::{AgentEvent, ConversationStore, Entry, MemoryStore, NewConversation, Session};
 pub use template::{Template, TemplateError};
 pub use text::{Parameters, ProviderPath, Text};

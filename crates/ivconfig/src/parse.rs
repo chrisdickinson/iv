@@ -11,7 +11,7 @@ use ivagent::mcp::{Auth, McpServer, Transport};
 use ivagent::{
     AGENT_INTERFACE, CallArgs, Capability, ERROR, ExitSpec, Image, Interface, ObjectArgs,
     Parameters, ProfileSpec, ProviderPath, REPLY, Reason, Remote, Rename, Requirement, SUCCESS,
-    Selection, Slot, Template, Text, ToolSpec, WorldConfig,
+    ScriptArgs, Selection, Slot, Template, Text, ToolSpec, WorldConfig,
 };
 use ivcore::schema::{Kind, Object};
 use ivcore::{Edge, OUT, Schema};
@@ -1798,14 +1798,14 @@ impl Source<'_> {
             // The outputs it has; an agent's are its exits.
             let outputs: Vec<String> = match kind {
                 "hook" | "render" | "wait" | "select" => vec![OUT.to_owned()],
-                "call" => vec![SUCCESS.to_owned(), ERROR.to_owned()],
+                "call" | "script" => vec![SUCCESS.to_owned(), ERROR.to_owned()],
                 "terminal" | "agent" => Vec::new(),
                 other => {
                     return Err(self.error(
                         child,
                         format!(
                             "patch `{name}` has unknown node kind `{other}` (expected hook, \
-                             terminal, call, render, agent, wait or select)"
+                             terminal, call, script, render, agent, wait or select)"
                         ),
                     ));
                 }
@@ -1874,6 +1874,66 @@ impl Source<'_> {
                     }
                     (PatchNode::Call(args), outputs)
                 }
+                "script" => {
+                    let props = self.entries_named(child, &["world", "profile"], &owner)?;
+                    let prop = |key: &str| {
+                        props
+                            .get(key)
+                            .and_then(|value| value.as_string())
+                            .map(str::to_owned)
+                            .ok_or_else(|| {
+                                self.error(child, format!("{owner} needs `{key}=`, a string"))
+                            })
+                    };
+                    let (world, profile) = (prop("world")?, prop("profile")?);
+                    worlds
+                        .get(&world)
+                        .ok_or_else(|| {
+                            self.error(child, format!("{owner} names unknown world `{world}`"))
+                        })?
+                        .get(&profile)
+                        .ok_or_else(|| {
+                            self.error(
+                                child,
+                                format!("{owner}: world `{world}` has no profile `{profile}`"),
+                            )
+                        })?;
+                    let parameters = self.params(child, &owner)?;
+                    if !parameters.descriptions.is_empty() {
+                        return Err(self.error(
+                            child,
+                            format!(
+                                "{owner}: its descriptions aren't model-facing, so they take no \
+                                 variants"
+                            ),
+                        ));
+                    }
+                    let returns = match self.child(child, "returns")? {
+                        Some(returns) => self.returns(returns, &owner)?,
+                        None => Schema::any(),
+                    };
+                    let source = self
+                        .child(child, "source")?
+                        .map(|source| self.string(source))
+                        .transpose()?
+                        .ok_or_else(|| {
+                            self.error(
+                                child,
+                                format!(
+                                    "{owner} needs its `source`, a module whose default export \
+                                     runs it"
+                                ),
+                            )
+                        })?;
+                    let args = ScriptArgs {
+                        world,
+                        profile,
+                        source,
+                        input: parameters.schema,
+                        returns,
+                    };
+                    (PatchNode::Script(Box::new(args)), outputs)
+                }
                 "render" => {
                     self.entries_named(child, &[], &owner)?;
                     let mut fields = IndexMap::new();
@@ -1932,6 +1992,7 @@ impl Source<'_> {
             // Children that aren't routes.
             let reserved: &[&str] = match kind {
                 "hook" | "terminal" => &["param"],
+                "script" => &["param", "returns", "source"],
                 "render" => &["field"],
                 _ => &[],
             };

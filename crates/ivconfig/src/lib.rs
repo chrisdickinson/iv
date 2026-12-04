@@ -30,7 +30,7 @@ use ivagent::mcp::{McpServer, Transport};
 use ivagent::{
     AgentSpec, CALL, CallArgs, Capability, Deployment, ExitSpec, Image, ImageAgent, ImageProfile,
     Interface, LinkFailure, OBJECT, ObjectArgs, ProfileSpec, ProviderBinding, ProviderPath,
-    Registry, Runtime, START, Services, Slot, Template, Text, WorldConfig,
+    Registry, Runtime, SCRIPT, START, ScriptArgs, Services, Slot, Template, Text, WorldConfig,
 };
 use ivcore::{Edge, IntrinsicRef, NodeSpec, PatchSpec, Schema};
 use ivllm::{
@@ -71,6 +71,8 @@ pub enum PatchNode {
     Terminal(Schema),
     /// Calls a tool of a world's profile.
     Call(CallArgs),
+    /// Runs JavaScript, which calls the tools of a world's profile.
+    Script(Box<ScriptArgs>),
     /// Renders templates into an object of strings.
     Render(ObjectArgs),
     /// Runs an agent, by name; its outputs are its exits.
@@ -103,6 +105,10 @@ impl PatchConfig {
                     PatchNode::Call(args) => intrinsic(
                         CALL,
                         serde_json::to_value(args).expect("call arguments serialize"),
+                    ),
+                    PatchNode::Script(args) => intrinsic(
+                        SCRIPT,
+                        serde_json::to_value(args).expect("script arguments serialize"),
                     ),
                     PatchNode::Render(args) => intrinsic(
                         OBJECT,
@@ -575,14 +581,14 @@ mod tests {
     use std::sync::Arc;
 
     use ivagent::{
-        AllowAll, Image, ImageError, LinkProblem, MemoryStore, ProviderPath, Registry, Services,
-        World, tools,
+        AllowAll, Image, ImageError, LinkProblem, MemoryStore, ProviderPath, Registry, SCRIPT,
+        ScriptArgs, Services, World, tools,
     };
     use serde_json::{Value, json};
 
     use ivagent::mcp::oauth::OAuth;
     use ivagent::mcp::{Auth, Transport};
-    use ivcore::PatchSpec;
+    use ivcore::{PatchSpec, Schema};
 
     use super::{Config, ConfigError, ProviderKind, RunnerConfig, assemble, build};
 
@@ -1149,6 +1155,63 @@ patch p {{
     }
 
     #[test]
+    fn test_patch_scripts_are_intrinsics() {
+        let config = Config::parse(
+            &format!(
+                r##"{PATCH_HARNESS}
+patch p {{
+    hook start {{
+        param zone "string"
+        out "clock"
+    }}
+    script clock world="code" profile="time" {{
+        param zone "string"
+        returns "object" {{
+            param hour "integer"
+        }}
+        source #"""
+            import {{ now }} from "iv:world";
+            export default ({{ zone }}) => ({{ hour: new Date(now({{ zone }})).getHours() }});
+            """#
+        success "done"
+        error "done"
+    }}
+    terminal done
+}}
+"##
+            ),
+            Path::new("iv.kdl"),
+        )
+        .unwrap();
+        let spec = build(&config).unwrap().patches["p"].clone();
+        let ivcore::NodeSpec::Intrinsic(intrinsic) = &spec.nodes["clock"] else {
+            panic!("a script is an intrinsic");
+        };
+        assert_eq!(intrinsic.name, SCRIPT);
+        let args: ScriptArgs = serde_json::from_value(intrinsic.args.clone()).unwrap();
+        assert_eq!(
+            (args.world.as_str(), args.profile.as_str()),
+            ("code", "time")
+        );
+        assert!(
+            args.source
+                .starts_with("import { now } from \"iv:world\";\n"),
+            "{}",
+            args.source
+        );
+        assert_eq!(args.input, Schema::object([("zone", Schema::string())]));
+        assert_eq!(
+            serde_json::to_value(&args.returns).unwrap(),
+            json!({
+                "type": "object",
+                "properties": {"hour": {"type": "integer"}},
+                "required": ["hour"],
+                "additionalProperties": false,
+            })
+        );
+    }
+
+    #[test]
     fn test_patch_errors_name_the_node() {
         let cases = [
             (
@@ -1181,6 +1244,15 @@ patch p {{
                 "line 11: patch `p` agent `b` has no output `verdict`; its outputs are `reply`",
             ),
             (
+                r#"patch p { hook a; script s world="code" profile="time" }"#,
+                "line 11: patch `p` script `s` needs its `source`, a module whose default export \
+                 runs it",
+            ),
+            (
+                r#"patch p { hook a; script s world="code" profile="none" { source "" } }"#,
+                "line 11: patch `p` script `s`: world `code` has no profile `none`",
+            ),
+            (
                 r#"patch p { terminal t }"#,
                 "line 11: patch `p` has no hooks",
             ),
@@ -1191,7 +1263,7 @@ patch p {{
             (
                 r#"patch p { hook a; loop b }"#,
                 "line 11: patch `p` has unknown node kind `loop` (expected hook, terminal, \
-                 call, render, agent, wait or select)",
+                 call, script, render, agent, wait or select)",
             ),
         ];
         for (patch, expected) in cases {
