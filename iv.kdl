@@ -144,3 +144,37 @@ agent researcher {
 //         param error "string"
 //     }
 // }
+//
+// A `script` node runs JavaScript, compiled to Wasm when the image links
+// (build the toolchain once with `just script-toolchain`). Its default export
+// takes the input, and the profile's tools are imports from `iv:world`. What
+// it returns leaves on `success`, checked against `returns`; what it throws,
+// on `error`:
+//
+// patch count {
+//     hook start {
+//         param path "string"
+//         out "count"
+//     }
+//     script count world="code" profile="workspace" {
+//         param path "string"
+//         returns "object" {
+//             param lines "integer"
+//         }
+//         source #"""
+//             import { read_file } from "iv:world";
+//             export default async ({ path }) => {
+//                 const text = await read_file({ path });
+//                 return { lines: text.split("\n").length };
+//             };
+//             """#
+//         success "done"
+//         error "failed"
+//     }
+//     terminal done {
+//         param lines "integer"
+//     }
+//     terminal failed {
+//         param error "string"
+//     }
+// }

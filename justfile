@@ -61,6 +61,39 @@ driver: setup
 @drive *args:
 	./target/driver/target/debug/ivcli --image target/driver/harness.ivimg "$@"
 
+# Builds the toolchain scripts compile with (patch `script` nodes), into
+# $IV_SCRIPT_TOOLCHAIN or ~/.cache/iv/script-toolchain: YoWASP's LLVM, a WASI
+# build of clang and wasm-ld, and Porffor's compiler, compiled to C by
+# Porffor itself under Node and to Wasm by that LLVM. Once built, compiling
+# a script needs neither Node nor a native compiler. Skips what's built.
+script-toolchain:
+	#!/bin/bash
+	set -euo pipefail
+	porffor_rev=09fd45a0898e845950c883cbe124c1d7b883f96e
+	yowasp=22.0.0-git20695-13
+	dir="${IV_SCRIPT_TOOLCHAIN:-${XDG_CACHE_HOME:-$HOME/.cache}/iv/script-toolchain}"
+	mkdir -p "$dir/src"
+	if [ ! -e "$dir/llvm.wasm" ] || [ ! -d "$dir/usr" ]; then
+		echo "fetching @yowasp/clang@$yowasp" >&2
+		rm -rf "$dir/src/yowasp" "$dir/usr"
+		mkdir -p "$dir/src/yowasp" "$dir/usr"
+		(cd "$dir/src/yowasp" && npm pack --silent "@yowasp/clang@$yowasp" >/dev/null && tar -xzf yowasp-clang-*.tgz)
+		cp "$dir/src/yowasp/package/gen/llvm.core.wasm" "$dir/llvm.wasm"
+		tar -xf "$dir/src/yowasp/package/gen/llvm-resources.tar" -C "$dir/usr"
+	fi
+	if [ ! -e "$dir/porfc.wasm" ]; then
+		if [ ! -d "$dir/src/porffor" ]; then
+			git clone --quiet https://github.com/CanadaHonk/porffor.git "$dir/src/porffor"
+		fi
+		git -C "$dir/src/porffor" checkout --quiet "$porffor_rev"
+		cp crates/ivscript/toolchain/porfc.js crates/ivscript/toolchain/porfc_shim.js "$dir/src/porffor/"
+		echo "compiling Porffor's compiler to C" >&2
+		node --experimental-import-text --no-warnings crates/ivscript/toolchain/bootstrap.mjs "$dir/src/porffor" "$dir/porfc.c"
+		echo "compiling it to Wasm (a few minutes, once)" >&2
+		cargo run --quiet --release -p ivscript --bin ivscript-toolchain -- "$dir"
+		rm "$dir/porfc.c"
+	fi
+
 # Opens psql against the local database.
 psql: setup
 	docker compose exec postgres psql -U iv iv
