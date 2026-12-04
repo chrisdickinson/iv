@@ -1,0 +1,42 @@
+name: test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: extractions/setup-just@v4
+
+      # Script tests skip without the toolchain; building it takes minutes and
+      # needs Node, so cache it on what goes into it.
+      - id: toolchain
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/iv/script-toolchain
+          key: script-toolchain-${{ runner.os }}-${{ hashFiles('justfile', 'crates/ivscript/toolchain/**', 'crates/ivscript/src/bin/**') }}
+      - if: steps.toolchain.outputs.cache-hit != 'true'
+        uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+      - if: steps.toolchain.outputs.cache-hit != 'true'
+        run: just script-toolchain
+
+      - run: cargo clippy --workspace --all-targets --locked
+      - run: cargo test --workspace --locked
