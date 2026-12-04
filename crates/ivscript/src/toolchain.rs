@@ -46,6 +46,7 @@ pub struct Toolchain {
     guests: Engine,
     porfc: Mutex<Option<Module>>,
     llvm: Mutex<Option<Module>>,
+    wcc: Mutex<Option<Module>>,
 }
 
 /// What a toolchain command did.
@@ -136,6 +137,7 @@ impl Toolchain {
             guests,
             porfc: Mutex::default(),
             llvm: Mutex::default(),
+            wcc: Mutex::default(),
         })
     }
 
@@ -175,6 +177,30 @@ impl Toolchain {
             &[
                 (&usr, "/usr", FsPerms::ReadOnly),
                 (work, "/work", FsPerms::ReadWrite),
+            ],
+        )
+    }
+
+    /// Runs xcc's wcc, an experimental C compiler that emits Wasm directly,
+    /// with its headers and libraries at `/usr`, our shims for what its libc
+    /// lacks at `/compat`, and `work` at `/work`, whose `tmp` is `/tmp`.
+    pub(crate) fn wcc(&self, args: &[&str], work: &Path) -> anyhow::Result<Output> {
+        let module = self.module(&self.wcc, "wcc/wcc.wasm")?;
+        let mut argv = vec!["wcc"];
+        argv.extend_from_slice(args);
+        let wcc = self.dir.join("wcc");
+        let tmp = work.join("tmp");
+        std::fs::create_dir_all(&tmp)?;
+        self.run(
+            &module,
+            &argv,
+            Vec::new(),
+            &[
+                (&wcc.join("include"), "/usr/include", FsPerms::ReadOnly),
+                (&wcc.join("lib"), "/usr/lib", FsPerms::ReadOnly),
+                (&wcc.join("compat"), "/compat", FsPerms::ReadOnly),
+                (work, "/work", FsPerms::ReadWrite),
+                (&tmp, "/tmp", FsPerms::ReadWrite),
             ],
         )
     }

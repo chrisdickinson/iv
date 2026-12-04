@@ -93,9 +93,18 @@ impl Toolchain {
     /// Compiles a script, whose `iv:world` exports `tools`, to Wasm, or
     /// returns what it was compiled to before.
     pub fn compile(&self, source: &str, tools: &[&str]) -> anyhow::Result<Vec<u8>> {
+        let wcc = std::env::var_os("IV_SCRIPT_CC").is_some_and(|cc| cc == "wcc");
+        self.compile_with(source, tools, wcc)
+    }
+
+    /// Compiles a script, with wcc in place of clang if `wcc`.
+    pub fn compile_with(&self, source: &str, tools: &[&str], wcc: bool) -> anyhow::Result<Vec<u8>> {
         let modules = modules(source, tools)?;
         let mut hash = Sha256::new();
         hash.update(VERSION);
+        if wcc {
+            hash.update("wcc");
+        }
         hash.update(porfc_stamp(self));
         hash.update(modules.to_string());
         let key = hex(&hash.finalize());
@@ -108,7 +117,11 @@ impl Toolchain {
             return Err(CompileError::Porffor(output.report()).into());
         }
         let c = String::from_utf8(output.stdout)?;
-        let wasm = self.build_c(&c, Build::SCRIPT, &key)?;
+        let wasm = if wcc {
+            self.build_c_wcc(&c, Build::SCRIPT, &key)?
+        } else {
+            self.build_c(&c, Build::SCRIPT, &key)?
+        };
         std::fs::create_dir_all(self.scripts_dir())?;
         // Written whole, then moved, so a reader never sees part of it.
         let partial = cached.with_extension(format!("{}.partial", std::process::id()));
@@ -145,6 +158,39 @@ impl Toolchain {
             ];
             args.extend_from_slice(LIBS);
             self.clang(&args, &work)?;
+            Ok(std::fs::read(work.join("main.wasm"))?)
+        })();
+        let _ = std::fs::remove_dir_all(&work);
+        result
+    }
+
+    /// Builds Porffor's C into a WASI command with wcc, an experiment: in
+    /// place of clang, a small compiler that emits Wasm without optimizing.
+    pub fn build_c_wcc(&self, c: &str, build: Build, key: &str) -> anyhow::Result<Vec<u8>> {
+        let c = patch_c_wcc(&patch_c(c, build.arena)?);
+        let work = self
+            .dir()
+            .join("cache")
+            .join("work")
+            .join(format!("{key}-wcc-{}", std::process::id()));
+        std::fs::create_dir_all(&work)?;
+        let result = (|| {
+            std::fs::write(work.join("main.c"), c)?;
+            let output = self.wcc(
+                &[
+                    "-I/compat",
+                    "-D__wasi__",
+                    "--stack-size=8388608",
+                    "-o",
+                    "/work/main.wasm",
+                    "/work/main.c",
+                    "/compat/wstubs.c",
+                ],
+                &work,
+            )?;
+            if output.status != 0 {
+                return Err(CompileError::Clang(output.report()).into());
+            }
             Ok(std::fs::read(work.join("main.wasm"))?)
         })();
         let _ = std::fs::remove_dir_all(&work);
@@ -282,6 +328,38 @@ pub(crate) fn patch_c(c: &str, arena: u32) -> Result<String, CompileError> {
             1,
         )
         .replacen(ARENA, &format!("#define PORF_ARENA_RESERVE (1ull << {arena})"), 1))
+}
+
+/// Patches Porffor's C for wcc: a prelude declaring what its libc lacks, and
+/// setjmp's argument hoisted, as wcc's setjmp lowering can't take a call.
+fn patch_c_wcc(c: &str) -> String {
+    const TRY: &str = "_setjmp(porf_try_ensure()[";
+    let mut out = String::with_capacity(c.len() + 4096);
+    out.push_str("#include \"prelude.h\"\n");
+    let mut rest = c.replacen(
+        "static jmp_buf* porf_try_data;",
+        "static jmp_buf* porf_try_data;\nstatic jmp_buf* porf_wcc_jb;",
+        1,
+    );
+    // `if (_setjmp(porf_try_ensure()[i]) == 0)` →
+    // `{ porf_wcc_jb = porf_try_ensure() + (i); } if (_setjmp(*porf_wcc_jb) == 0)`
+    while let Some(at) = rest.find(TRY) {
+        let Some(open) = rest[..at].rfind("if (") else {
+            break;
+        };
+        let index_start = at + TRY.len();
+        let Some(close) = rest[index_start..].find("])") else {
+            break;
+        };
+        let index = rest[index_start..index_start + close].to_owned();
+        out.push_str(&rest[..open]);
+        out.push_str(&format!(
+            "{{ porf_wcc_jb = porf_try_ensure() + ({index}); }} if (_setjmp(*porf_wcc_jb)"
+        ));
+        rest = rest[index_start + close + 2..].to_owned();
+    }
+    out.push_str(&rest);
+    out
 }
 
 /// Splits a job clang prints for `-###`: words in double quotes, in which

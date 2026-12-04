@@ -1,0 +1,189 @@
+diff --git a/src/wcc/traverse_setjmp.c b/src/wcc/traverse_setjmp.c
+index 1151ddd..86ba362 100644
+--- a/src/wcc/traverse_setjmp.c
++++ b/src/wcc/traverse_setjmp.c
+@@ -194,12 +194,15 @@ static bool modify_if_setjmp(LexicalStack *lp, Expr *jmpbuf_env, Expr *var) {
+   Vector *params = new_vector();
+   vec_push(params, var->type);
+   vec_push(params, try_block_expr->type);
++  vec_push(params, jmpbuf_env->type);
+   Type *functype = new_func_type(&tyVoid, params, false);
+ 
+   Vector *args = new_vector();
+   vec_push(args, jmpbuf_env);
+   vec_push(args, var);
+   vec_push(args, try_block_expr);
++  // Holds the caught payload, to throw it on if it's not for this env.
++  vec_push(args, alloc_tmp_var(curscope, jmpbuf_env->type));
+ 
+   Expr *try_catch_fn = new_expr_variable(alloc_cname("__builtin_try_catch_longjmp"),
+                                          functype, token, global_scope);
+diff --git a/src/wcc/wasm.h b/src/wcc/wasm.h
+index 15abbea..6bb0198 100644
+--- a/src/wcc/wasm.h
++++ b/src/wcc/wasm.h
+@@ -51,6 +51,7 @@ typedef struct {
+ #define OP_CALL           (0x10)
+ #define OP_CALL_INDIRECT  (0x11)
+ #define OP_CATCH_ALL      (0x19)
++#define OP_TRY_TABLE      (0x1f)
+ #define OP_DROP           (0x1a)
+ #define OP_SELECT         (0x1b)
+ #define OP_LOCAL_GET      (0x20)
+diff --git a/src/wcc/wcc_builtin.c b/src/wcc/wcc_builtin.c
+index 6e799bb..aaffed6 100644
+--- a/src/wcc/wcc_builtin.c
++++ b/src/wcc/wcc_builtin.c
+@@ -108,66 +108,96 @@ static void gen_builtin_longjmp(Expr *expr, enum BuiltinFunctionPhase phase) {
+   ADD_VARUINT32(ti->index);
+ }
+ 
++static void add_tag_reloc(void) {
++  TagInfo *ti = register_longjmp_tag();
++  FuncExtra *extra = curfunc->extra;
++  DataStorage *code = extra->code;
++  RelocInfo *ri = calloc_or_die(sizeof(*ri));
++  ri->type = R_WASM_TAG_INDEX_LEB;
++  ri->offset = code->len;
++  ri->addend = 0;
++  ri->index = ti->symbol_index;
++  vec_push(extra->reloc_code, ri);
++  ADD_VARUINT32(ti->index);
++}
++
++// Emits exception handling with try_table (the exnref proposal), which
++// engines without legacy exceptions, such as Wasmtime, run:
++//
++//   block                        ;; done
++//     loop                       ;; run the body again after a longjmp
++//       block (result i32)       ;; caught: the env longjmp threw
++//         try_table (catch $longjmp 0)
++//           body
++//           br 3                 ;; done
++//         end
++//         unreachable
++//       end
++//       local.set $payload
++//       if payload != env: throw $longjmp payload
++//       var = env->result; sp = *env
++//       br 0
++//     end
++//   end
+ static void gen_builtin_try_catch_longjmp(Expr *expr, enum BuiltinFunctionPhase phase) {
+   if (phase != BFP_GEN)
+     return;
+ 
+   assert(expr->kind == EX_FUNCALL);
+   Vector *args = expr->funcall.args;
+-  assert(args->len == 3);
++  assert(args->len == 4);
++  Expr *env = args->data[0];  // Assume env has no side effect.
++  Expr *var = args->data[1];
++  Expr *payload = args->data[3];
++  assert(var != NULL && var->kind == EX_VAR);
++  assert(payload->kind == EX_VAR);
+ 
+   ADD_CODE(OP_BLOCK, WT_VOID); {
+     ADD_CODE(OP_LOOP, WT_VOID); {
+-      cur_depth += 3;
+-      ADD_CODE(OP_TRY, WT_VOID); {
+-        Expr *try_block_expr = args->data[2];
+-        assert(try_block_expr->kind == EX_BLOCK);
+-        gen_stmt(try_block_expr->block, false);
+-        ADD_CODE(OP_BR, 2);
+-      }
+-      ADD_CODE(OP_CATCH); {
+-        TagInfo *ti = register_longjmp_tag();
+-        FuncExtra *extra = curfunc->extra;
+-        DataStorage *code = extra->code;
+-        RelocInfo *ri = calloc_or_die(sizeof(*ri));
+-        ri->type = R_WASM_TAG_INDEX_LEB;
+-        ri->offset = code->len;
+-        ri->addend = 0;
+-        ri->index = ti->symbol_index;
+-        vec_push(extra->reloc_code, ri);
+-
+-        ADD_VARUINT32(ti->index);
+-
+-        // Assume env has no side effect.
+-        Expr *env = args->data[0];
+-        gen_expr(env, true);
+-        ADD_CODE(OP_I32_NE,
+-                 OP_IF, WT_VOID,
+-                 OP_RETHROW, 1,
+-                 OP_END);
+-        Expr *var = args->data[1];
+-        assert(var != NULL && var->kind == EX_VAR);
+-
+-        const VarInfo *varinfo = scope_find(var->var.scope, var->var.name, NULL);
+-        if (!(varinfo->storage & VS_REF_TAKEN) && !is_global_datasec_var(varinfo, var->var.scope)) {
+-          gen_expr(env, true);
+-          ADD_CODE(OP_I32_LOAD, 2, 4);
+-          gen_set_to_var(var);
+-        } else {
+-          gen_lval(var);
+-          gen_expr(env, true);
+-          ADD_CODE(OP_I32_LOAD, 2, 4);
+-          gen_store(var->type);
++      ADD_CODE(OP_BLOCK, WT_I32); {
++        cur_depth += 4;
++        ADD_CODE(OP_TRY_TABLE, WT_VOID, 1, 0x00);  // one catch clause: catch tag label
++        add_tag_reloc();
++        ADD_VARUINT32(0);
++        {
++          Expr *try_block_expr = args->data[2];
++          assert(try_block_expr->kind == EX_BLOCK);
++          gen_stmt(try_block_expr->block, false);
++          ADD_CODE(OP_BR, 3);
+         }
+-
+-        // Restore stack pointer: sp = *env;
+-        const Token *token = expr->token;
+-        Expr *spvar = get_sp_var();
+-        gen_expr(new_expr_bop(EX_ASSIGN, &tyVoid, token, spvar,
+-                              new_expr_unary(EX_DEREF, spvar->type, token, env)), false);
++        ADD_CODE(OP_END);
++        ADD_CODE(OP_UNREACHABLE);
++        cur_depth -= 2;
+       } ADD_CODE(OP_END);
++
++      gen_set_to_var(payload);
++      gen_expr(payload, true);
++      gen_expr(env, true);
++      ADD_CODE(OP_I32_NE, OP_IF, WT_VOID);
++      gen_expr(payload, true);
++      ADD_CODE(OP_THROW);
++      add_tag_reloc();
++      ADD_CODE(OP_END);
++
++      const VarInfo *varinfo = scope_find(var->var.scope, var->var.name, NULL);
++      if (!(varinfo->storage & VS_REF_TAKEN) && !is_global_datasec_var(varinfo, var->var.scope)) {
++        gen_expr(env, true);
++        ADD_CODE(OP_I32_LOAD, 2, 4);
++        gen_set_to_var(var);
++      } else {
++        gen_lval(var);
++        gen_expr(env, true);
++        ADD_CODE(OP_I32_LOAD, 2, 4);
++        gen_store(var->type);
++      }
++
++      // Restore stack pointer: sp = *env;
++      const Token *token = expr->token;
++      Expr *spvar = get_sp_var();
++      gen_expr(new_expr_bop(EX_ASSIGN, &tyVoid, token, spvar,
++                            new_expr_unary(EX_DEREF, spvar->type, token, env)), false);
+       ADD_CODE(OP_BR, 0);  // loop.
+-      cur_depth -= 3;
++      cur_depth -= 2;
+     } ADD_CODE(OP_END);
+   } ADD_CODE(OP_END);
+ }
+@@ -631,6 +661,7 @@ void install_builtins(void) {
+     vec_push(params, &tyVoidPtr);  // jmpbuf
+     vec_push(params, &tyInt);      // r
+     vec_push(params, &tyVoid);     // try_block_expr
++    vec_push(params, &tyVoidPtr);  // payload
+     Type *type = new_func_type(rettype, params, false);
+     add_builtin_function("__builtin_try_catch_longjmp", type, &p_try_catch_longjmp, true);
+   }
