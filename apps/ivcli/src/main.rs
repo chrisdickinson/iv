@@ -165,7 +165,9 @@ async fn main() -> anyhow::Result<()> {
     };
     let providers = runner.providers()?;
     let worlds = runner.world_config(&image)?;
-    let registry = runner.registry(&Registry::builtin());
+    let mut builtin = Registry::builtin();
+    ivscript::register(&mut builtin);
+    let registry = runner.registry(&builtin);
     let runtime = image.link(Deployment {
         registry: &registry,
         services: &services,

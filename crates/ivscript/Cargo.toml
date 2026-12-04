@@ -1,0 +1,26 @@
+[package]
+name = "ivscript"
+description = "Patch nodes written in JavaScript, compiled to Wasm by a toolchain that runs as Wasm."
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+indexmap.workspace = true
+ivagent.workspace = true
+ivcore.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+wasmtime.workspace = true
+wasmtime-wasi.workspace = true
+
+[lints]
+workspace = true
