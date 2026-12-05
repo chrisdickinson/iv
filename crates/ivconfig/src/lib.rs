@@ -38,7 +38,10 @@ use ivllm::{
     SendReasoning,
 };
 
+mod import;
 mod parse;
+
+pub use import::{Import, import};
 
 /// What the harness is: `iv.kdl`, parsed.
 #[derive(Clone, Debug)]
@@ -313,6 +316,20 @@ impl RunnerConfig {
             }
         }
         Ok(runner)
+    }
+
+    /// Returns the MCP server implementing `name`, an interface or a
+    /// `world/profile`, spawned in the runner's root.
+    pub fn implementation(&self, name: &str) -> Option<Transport> {
+        let transport = match name.split_once('/') {
+            Some((world, profile)) => self.worlds.implementation(world, profile)?,
+            None => self.implementations.get(name)?,
+        };
+        let mut transport = transport.clone();
+        if let Transport::Stdio { dir, .. } = &mut transport {
+            self.root.clone_into(dir);
+        }
+        Some(transport)
     }
 
     /// Returns `base` with the runner's MCP servers registered.

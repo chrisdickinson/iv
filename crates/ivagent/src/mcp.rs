@@ -265,6 +265,10 @@ impl Connection for Session {
                 };
                 offers.push(Offer {
                     name: name.to_owned(),
+                    description: tool
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
                     parameters,
                     returns,
                 });

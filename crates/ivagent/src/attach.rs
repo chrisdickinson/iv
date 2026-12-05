@@ -81,6 +81,8 @@ pub trait Connection: Send + Sync {
 #[derive(Clone, Debug)]
 pub struct Offer {
     pub name: String,
+    /// The tool's description, if it gives one.
+    pub description: Option<String>,
     /// The schema the tool accepts, or why it can't be read as one.
     pub parameters: Result<Schema, String>,
     /// The schema of what the tool returns, or why it can't be read as one.
@@ -304,6 +306,7 @@ impl Attachment {
                     name,
                     parameters: Ok(parameters),
                     returns: Ok(returns),
+                    ..
                 }) => {
                     readable.push(tool);
                     accepted.push(Implemented {

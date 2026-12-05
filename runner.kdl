@@ -82,6 +82,8 @@ provider main {
 // `redirect_port=` are optional. Grants are saved under $IV_STATE_DIR (default
 // ~/.local/state/iv) and refreshed. `iv login` authorizes ahead of a run. Its
 // tools are checked against the interface when an agent first uses them.
+// `ivcli import <interface>` (or `<world>/<profile>`) writes an interface for
+// the server's tools into iv.kdl, or updates the one there in place.
 //
 // implement "issues" {
 //     mcp "https://mcp.example.com/issues"

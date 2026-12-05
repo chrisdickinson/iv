@@ -180,6 +180,11 @@ pub(crate) fn config(text: &str, path: &Path) -> Result<Config, ConfigError> {
 
 /// Parses `text`, read from `path`, into a runner configuration whose `root`
 /// is as written.
+/// Parses `text`, read from `path`, as KDL.
+pub(crate) fn document(text: &str, path: &Path) -> Result<KdlDocument, ConfigError> {
+    Source { path, text }.document()
+}
+
 pub(crate) fn runner(text: &str, path: &Path) -> Result<RunnerConfig, ConfigError> {
     let source = Source { path, text };
     let doc = source.document()?;
@@ -266,6 +271,11 @@ pub(crate) struct RunnerWorld {
 }
 
 impl RunnerWorlds {
+    /// Returns the MCP server implementing `world`'s `profile`, if any.
+    pub(crate) fn implementation(&self, world: &str, profile: &str) -> Option<&Transport> {
+        self.worlds.get(world)?.implementations.get(profile)
+    }
+
     /// Returns how the runner configures each world's profiles, each shaped
     /// by the schema `image` gives its interface, with MCP servers spawned
     /// in `root`. A world or profile the image lacks is shaped without a
