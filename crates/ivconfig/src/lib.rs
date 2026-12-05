@@ -1303,6 +1303,85 @@ patch p {{
     }
 
     #[test]
+    fn test_enum_params_parse_and_check_as_a_subset() {
+        let config = Config::parse(
+            r#"
+interface modes {
+    tool set {
+        param mode "enum" {
+            value "fast"
+            value "slow"
+        }
+        param levels "array" items="enum" optional=#true {
+            value 1
+            value 2
+        }
+        returns "enum" {
+            value #true
+        }
+    }
+}
+"#,
+            Path::new("iv.kdl"),
+        )
+        .unwrap();
+        let tool = &config.interfaces["modes"].tools[0];
+        assert_eq!(
+            Value::from(tool.parameters.schema.clone()),
+            json!({
+                "type": "object",
+                "properties": {
+                    "mode": {"enum": ["fast", "slow"]},
+                    "levels": {"type": "array", "items": {"enum": [1, 2]}},
+                },
+                "required": ["mode"],
+                "additionalProperties": false,
+            })
+        );
+        assert_eq!(Value::from(tool.returns.clone()), json!({"enum": [true]}));
+        // A server accepting the interface's values, or more, satisfies it.
+        let accepts = |mode: Value| {
+            Schema::try_from(json!({
+                "type": "object",
+                "properties": {"mode": mode, "levels": {"type": "array", "items": {"type": "integer"}}},
+                "required": ["mode"],
+            }))
+            .unwrap()
+            .accepts(&tool.parameters.schema)
+        };
+        assert!(accepts(json!({"enum": ["slow", "fast", "off"]})));
+        assert!(accepts(json!({"type": "string"})));
+        assert!(!accepts(json!({"enum": ["fast"]})));
+    }
+
+    #[test]
+    fn test_enum_params_need_unique_values_and_only_enums_take_them() {
+        let error = |param: &str| {
+            Config::parse(
+                &format!("interface i {{\n    tool t {{\n        {param}\n    }}\n}}\n"),
+                Path::new("iv.kdl"),
+            )
+            .unwrap_err()
+            .to_string()
+        };
+        assert_eq!(
+            error(r#"param m "enum""#),
+            "parsing `iv.kdl`: line 3: interface `i` tool `t` param `m`: an enum needs `value` \
+             children, e.g. `value \"fast\"`"
+        );
+        assert_eq!(
+            error(r#"param m "enum" { value "a"; value "a"; }"#),
+            "parsing `iv.kdl`: line 3: interface `i` tool `t` param `m`: value \"a\" is listed \
+             twice"
+        );
+        assert_eq!(
+            error(r#"param m "string" { value "a"; }"#),
+            "parsing `iv.kdl`: line 3: interface `i` tool `t` param `m`: only an enum (or an \
+             array of them) takes `value`s"
+        );
+    }
+
+    #[test]
     fn test_retired_profile_syntax_explains_its_replacement() {
         let error = Config::parse(
             "world w {\nprofile workspace {\n    kind \"fs\"\n}\n}\n",

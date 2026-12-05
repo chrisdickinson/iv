@@ -332,9 +332,26 @@ fn tool(offer: &Offer, notes: &mut Vec<String>) -> Option<String> {
 #[derive(Debug)]
 enum Ty {
     Scalar(&'static str),
-    /// Items are a scalar or an object.
+    /// Scalar values.
+    Enum(Vec<Value>),
+    /// Items are a scalar, an enum, or an object.
     Array(Box<Ty>),
     Object(Vec<Field>),
+}
+
+/// What goes in a param's block.
+enum Body<'a> {
+    None,
+    Values(&'a [Value]),
+    Fields(&'a [Field]),
+}
+
+/// Returns `values` as an enum if KDL can write each of them.
+fn enumerate(values: &[Value]) -> Option<Ty> {
+    values
+        .iter()
+        .all(|value| !value.is_array() && !value.is_object())
+        .then(|| Ty::Enum(values.to_vec()))
 }
 
 #[derive(Debug)]
@@ -358,14 +375,16 @@ impl Field {
         if !self.name.is_empty() {
             let _ = write!(out, " {}", KdlValue::String(self.name.clone()));
         }
-        let (type_name, items, fields) = match &self.ty {
-            Ty::Scalar(name) => (*name, None, None),
+        let (type_name, items, body) = match &self.ty {
+            Ty::Scalar(name) => (*name, None, Body::None),
+            Ty::Enum(values) => ("enum", None, Body::Values(values)),
             Ty::Array(items) => match items.as_ref() {
-                Ty::Scalar(name) => ("array", Some(*name), None),
-                Ty::Object(fields) => ("array", Some("object"), Some(fields)),
+                Ty::Scalar(name) => ("array", Some(*name), Body::None),
+                Ty::Enum(values) => ("array", Some("enum"), Body::Values(values)),
+                Ty::Object(fields) => ("array", Some("object"), Body::Fields(fields)),
                 Ty::Array(_) => unreachable!("arrays of arrays aren't narrowed to"),
             },
-            Ty::Object(fields) => ("object", None, Some(fields)),
+            Ty::Object(fields) => ("object", None, Body::Fields(fields)),
         };
         let _ = write!(out, " \"{type_name}\"");
         if let Some(items) = items {
@@ -384,17 +403,27 @@ impl Field {
                 KdlValue::String(description.clone())
             );
         }
-        match fields {
-            Some(fields) if !fields.is_empty() => {
+        let inner = INDENT.repeat(depth + 1);
+        match body {
+            Body::Values(values) => {
+                out.push_str(" {\n");
+                for value in values {
+                    let _ = writeln!(out, "{inner}value {}", kdl_value(value));
+                }
+            }
+            Body::Fields(fields) if !fields.is_empty() => {
                 out.push_str(" {\n");
                 for field in fields {
                     field.render(depth + 1, out);
                 }
-                out.push_str(&INDENT.repeat(depth));
-                out.push_str("}\n");
             }
-            _ => out.push('\n'),
+            _ => {
+                out.push('\n');
+                return;
+            }
         }
+        out.push_str(&INDENT.repeat(depth));
+        out.push_str("}\n");
     }
 }
 
@@ -483,8 +512,32 @@ fn narrow(schema: &Schema, path: &str, dropped: &mut Vec<String>) -> Result<Ty, 
                 Some(ty)
             })
             .ok_or_else(|| path.to_owned()),
-        Kind::Any | Kind::Null | Kind::Enum(_) => Err(path.to_owned()),
+        Kind::Enum(values) => enumerate(values).ok_or_else(|| path.to_owned()),
+        Kind::Any | Kind::Null => Err(path.to_owned()),
     }
+}
+
+/// Writes a scalar JSON value as KDL, quoting strings as types are.
+fn kdl_value(value: &Value) -> String {
+    let value = match value {
+        Value::String(text) => {
+            let written = KdlValue::String(text.clone()).to_string();
+            // A bare string is an identifier, which needs no escapes.
+            return if written.starts_with('"') {
+                written
+            } else {
+                format!("\"{written}\"")
+            };
+        }
+        Value::Bool(boolean) => KdlValue::Bool(*boolean),
+        Value::Number(number) => match (number.as_i64(), number.as_u64()) {
+            (Some(integer), _) => KdlValue::Integer(integer.into()),
+            (_, Some(integer)) => KdlValue::Integer(integer.into()),
+            _ => KdlValue::Float(number.as_f64().unwrap_or_default()),
+        },
+        _ => KdlValue::Null,
+    };
+    value.to_string()
 }
 
 fn description(schema: &Schema) -> Option<String> {
@@ -524,20 +577,7 @@ fn widen(schema: &Schema) -> Option<Ty> {
         Kind::Integer => Some(Ty::Scalar("integer")),
         Kind::Number => Some(Ty::Scalar("number")),
         Kind::String => Some(Ty::Scalar("string")),
-        Kind::Enum(values) => {
-            let all = |test: fn(&Value) -> bool| values.iter().all(test);
-            if all(Value::is_string) {
-                Some(Ty::Scalar("string"))
-            } else if all(Value::is_boolean) {
-                Some(Ty::Scalar("boolean"))
-            } else if all(|value| value.is_i64() || value.is_u64()) {
-                Some(Ty::Scalar("integer"))
-            } else if all(Value::is_number) {
-                Some(Ty::Scalar("number"))
-            } else {
-                None
-            }
-        }
+        Kind::Enum(values) => enumerate(values),
         Kind::Array(items) => match widen(items)? {
             Ty::Array(_) => None,
             items => Some(Ty::Array(Box::new(items))),
@@ -589,6 +629,10 @@ mod tests {
                         "fields": {"type": "array", "items": {"type": "string"}},
                         "state": {"enum": ["open", "closed"]},
                         "label": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                        "grid": {
+                            "type": "array",
+                            "items": {"type": "array", "items": {"type": "string"}},
+                        },
                     },
                     "required": ["number"],
                 }),
@@ -625,8 +669,21 @@ mod tests {
                 "Closes an issue.",
                 json!({
                     "type": "object",
-                    "properties": {"reason": {"enum": ["done", "wontfix"]}},
+                    "properties": {
+                        "reason": {"enum": ["done", "wontfix"]},
+                        "notify": {"type": "array", "items": {"enum": [1, 2, true]}},
+                    },
                     "required": ["reason"],
+                }),
+                None,
+            ),
+            offer(
+                "raw",
+                "Sends anything.",
+                json!({
+                    "type": "object",
+                    "properties": {"payload": {}},
+                    "required": ["payload"],
                 }),
                 None,
             ),
@@ -639,7 +696,7 @@ mod tests {
         let before = "provider main\n\n// Agents.\nagent a {\n    provider \"main\"\n}\n";
         let imported = import(before, path, "issues", "mcp `x`", &offers()).unwrap();
         assert!(imported.created);
-        assert_eq!(imported.tools, 2);
+        assert_eq!(imported.tools, 3);
         assert_eq!(
             imported.text,
             r#"provider main
@@ -654,16 +711,36 @@ interface issues {
             """
         param number "integer" description="The issue's number."
         param fields "array" items="string" optional=#true
+        param state "enum" optional=#true {
+            value "open"
+            value "closed"
+        }
         param label "string" optional=#true
         returns "object" {
             param title "string"
-            param state "string" optional=#true
+            param state "enum" optional=#true {
+                value "open"
+                value "closed"
+            }
         }
     }
     tool search {
         description "Searches issues."
         param filters "array" items="object" optional=#true {
             param key "string"
+        }
+        returns "object" open=#true
+    }
+    tool close {
+        description "Closes an issue."
+        param reason "enum" {
+            value "done"
+            value "wontfix"
+        }
+        param notify "array" items="enum" optional=#true {
+            value 1
+            value 2
+            value #true
         }
         returns "object" open=#true
     }
@@ -678,8 +755,8 @@ agent a {
         assert_eq!(
             imported.notes,
             [
-                "`get-issue`: left out optional parameter `state`, which has no KDL param type",
-                "skipped `close`: its required parameter `reason` has no KDL param type",
+                "`get-issue`: left out optional parameter `grid`, which has no KDL param type",
+                "skipped `raw`: its required parameter `payload` has no KDL param type",
             ]
         );
         Config::parse(&imported.text, path).unwrap();
