@@ -8,7 +8,8 @@ use iv_tests::ScriptedProvider;
 use iv_tests::mcp::{MockServer, serve_http};
 use ivagent::mcp::{Auth, McpServer, Transport};
 use ivagent::{
-    Agent, AllowAll, MemoryStore, ProviderPath, REPLY, Registry, START, Services, World,
+    Agent, AllowAll, MemoryStore, ProviderPath, REPLY, Registry, Remote, START, Scope, Services,
+    World,
 };
 use ivconfig::Config;
 use ivcore::{CallOptions, CallOutcome};
@@ -426,4 +427,58 @@ profile echo {
     };
     assert!(!error, "{content}");
     assert_eq!(content, r#"{"text":"hi"}"#);
+}
+
+#[tokio::test]
+async fn test_import_writes_an_interface_the_server_satisfies() {
+    let server = MockServer {
+        tools: vec![
+            json!({"name": "echo", "description": "Echoes its arguments.", "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string", "description": "What to echo."},
+                    "mode": {"enum": ["loud", "quiet"]},
+                },
+                "required": ["text"],
+            }}),
+            json!({"name": "count", "inputSchema": {
+                "type": "object",
+                "properties": {"n": {"type": "integer", "minimum": 0}},
+            }}),
+        ],
+        drift: Vec::new(),
+    };
+    let address = serve_http(server, None);
+    let remote = McpServer::new(Transport::Http {
+        url: format!("http://{address}/mcp"),
+        auth: Auth::None,
+    });
+    let offers = remote
+        .connect(&Scope::Runner)
+        .await
+        .unwrap()
+        .tools()
+        .await
+        .unwrap();
+    let path = Path::new("iv.kdl");
+    let source = "world w {\n    profile echoer\n}\n";
+    let imported = ivconfig::import(source, path, "echoer", "mock", &offers).unwrap();
+    assert_eq!(
+        imported.interface,
+        r#"// The tools of mock, from `ivcli import echoer`; run it again to update them.
+interface echoer {
+    tool echo {
+        description "Echoes its arguments."
+        param text "string" description="What to echo."
+        param mode "enum" optional=#true {
+            value "loud"
+            value "quiet"
+        }
+        returns "object" open=#true
+    }
+}"#
+    );
+    assert_eq!(imported.notes.len(), 1, "{:?}", imported.notes);
+    // The profile that named the missing interface now parses.
+    Config::parse(&imported.text, path).unwrap();
 }

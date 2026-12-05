@@ -38,7 +38,10 @@ use ivllm::{
     SendReasoning,
 };
 
+mod import;
 mod parse;
+
+pub use import::{Import, import};
 
 /// What the harness is: `iv.kdl`, parsed.
 #[derive(Clone, Debug)]
@@ -313,6 +316,20 @@ impl RunnerConfig {
             }
         }
         Ok(runner)
+    }
+
+    /// Returns the MCP server implementing `name`, an interface or a
+    /// `world/profile`, spawned in the runner's root.
+    pub fn implementation(&self, name: &str) -> Option<Transport> {
+        let transport = match name.split_once('/') {
+            Some((world, profile)) => self.worlds.implementation(world, profile)?,
+            None => self.implementations.get(name)?,
+        };
+        let mut transport = transport.clone();
+        if let Transport::Stdio { dir, .. } = &mut transport {
+            self.root.clone_into(dir);
+        }
+        Some(transport)
     }
 
     /// Returns `base` with the runner's MCP servers registered.
@@ -1282,6 +1299,85 @@ patch p {{
             error.to_string(),
             "parsing `iv.kdl`: line 1: interface `fs` is already defined by the prelude \
              (std.kdl)"
+        );
+    }
+
+    #[test]
+    fn test_enum_params_parse_and_check_as_a_subset() {
+        let config = Config::parse(
+            r#"
+interface modes {
+    tool set {
+        param mode "enum" {
+            value "fast"
+            value "slow"
+        }
+        param levels "array" items="enum" optional=#true {
+            value 1
+            value 2
+        }
+        returns "enum" {
+            value #true
+        }
+    }
+}
+"#,
+            Path::new("iv.kdl"),
+        )
+        .unwrap();
+        let tool = &config.interfaces["modes"].tools[0];
+        assert_eq!(
+            Value::from(tool.parameters.schema.clone()),
+            json!({
+                "type": "object",
+                "properties": {
+                    "mode": {"enum": ["fast", "slow"]},
+                    "levels": {"type": "array", "items": {"enum": [1, 2]}},
+                },
+                "required": ["mode"],
+                "additionalProperties": false,
+            })
+        );
+        assert_eq!(Value::from(tool.returns.clone()), json!({"enum": [true]}));
+        // A server accepting the interface's values, or more, satisfies it.
+        let accepts = |mode: Value| {
+            Schema::try_from(json!({
+                "type": "object",
+                "properties": {"mode": mode, "levels": {"type": "array", "items": {"type": "integer"}}},
+                "required": ["mode"],
+            }))
+            .unwrap()
+            .accepts(&tool.parameters.schema)
+        };
+        assert!(accepts(json!({"enum": ["slow", "fast", "off"]})));
+        assert!(accepts(json!({"type": "string"})));
+        assert!(!accepts(json!({"enum": ["fast"]})));
+    }
+
+    #[test]
+    fn test_enum_params_need_unique_values_and_only_enums_take_them() {
+        let error = |param: &str| {
+            Config::parse(
+                &format!("interface i {{\n    tool t {{\n        {param}\n    }}\n}}\n"),
+                Path::new("iv.kdl"),
+            )
+            .unwrap_err()
+            .to_string()
+        };
+        assert_eq!(
+            error(r#"param m "enum""#),
+            "parsing `iv.kdl`: line 3: interface `i` tool `t` param `m`: an enum needs `value` \
+             children, e.g. `value \"fast\"`"
+        );
+        assert_eq!(
+            error(r#"param m "enum" { value "a"; value "a"; }"#),
+            "parsing `iv.kdl`: line 3: interface `i` tool `t` param `m`: value \"a\" is listed \
+             twice"
+        );
+        assert_eq!(
+            error(r#"param m "string" { value "a"; }"#),
+            "parsing `iv.kdl`: line 3: interface `i` tool `t` param `m`: only an enum (or an \
+             array of them) takes `value`s"
         );
     }
 

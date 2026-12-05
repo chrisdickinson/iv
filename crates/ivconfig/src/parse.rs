@@ -180,6 +180,11 @@ pub(crate) fn config(text: &str, path: &Path) -> Result<Config, ConfigError> {
 
 /// Parses `text`, read from `path`, into a runner configuration whose `root`
 /// is as written.
+/// Parses `text`, read from `path`, as KDL.
+pub(crate) fn document(text: &str, path: &Path) -> Result<KdlDocument, ConfigError> {
+    Source { path, text }.document()
+}
+
 pub(crate) fn runner(text: &str, path: &Path) -> Result<RunnerConfig, ConfigError> {
     let source = Source { path, text };
     let doc = source.document()?;
@@ -266,6 +271,11 @@ pub(crate) struct RunnerWorld {
 }
 
 impl RunnerWorlds {
+    /// Returns the MCP server implementing `world`'s `profile`, if any.
+    pub(crate) fn implementation(&self, world: &str, profile: &str) -> Option<&Transport> {
+        self.worlds.get(world)?.implementations.get(profile)
+    }
+
     /// Returns how the runner configures each world's profiles, each shaped
     /// by the schema `image` gives its interface, with MCP servers spawned
     /// in `root`. A world or profile the image lacks is shaped without a
@@ -1124,7 +1134,15 @@ impl Source<'_> {
             }
             return Ok(Schema::any());
         }
-        self.only_params(node, &owner)?;
+        if let Some(child) = node
+            .iter_children()
+            .find(|child| !matches!(child.name().value(), "param" | "value"))
+        {
+            return Err(self.error(
+                child,
+                format!("{owner} has unknown child node `{}`", child.name().value()),
+            ));
+        }
         let parameters = self.param_type(node, type_name, items, &owner)?;
         if !parameters.descriptions.is_empty() {
             return Err(self.error(
@@ -2163,7 +2181,7 @@ impl Source<'_> {
         };
         if let Some(child) = node
             .iter_children()
-            .find(|child| !matches!(child.name().value(), "param" | "description"))
+            .find(|child| !matches!(child.name().value(), "param" | "value" | "description"))
         {
             return Err(self.error(
                 child,
@@ -2221,23 +2239,36 @@ impl Source<'_> {
             "boolean" => Some(Schema::boolean()),
             _ => None,
         };
+        let enumerated = type_name == "enum" || (type_name == "array" && items == Some("enum"));
+        if !enumerated
+            && let Some(child) = node
+                .iter_children()
+                .find(|child| child.name().value() == "value")
+        {
+            return Err(self.error(
+                child,
+                format!("{owner}: only an enum (or an array of them) takes `value`s"),
+            ));
+        }
         if let Some(schema) = scalar(type_name) {
             return Ok(schema.into());
         }
         match type_name {
+            "enum" => Ok(self.enum_values(node, owner)?.into()),
             "array" => {
                 let items = items
                     .ok_or_else(|| self.error(node, format!("{owner}: an array needs `items=`")))?;
                 // Description paths pass through arrays to their items.
                 let element = match items {
                     "object" => self.params(node, owner)?,
+                    "enum" => self.enum_values(node, owner)?.into(),
                     other => scalar(other)
                         .ok_or_else(|| {
                             self.error(
                                 node,
                                 format!(
-                                    "{owner}: `items=` must be a scalar type or \"object\", not \
-                                     `{other}`"
+                                    "{owner}: `items=` must be a scalar type, \"enum\" or \
+                                     \"object\", not `{other}`"
                                 ),
                             )
                         })?
@@ -2253,10 +2284,38 @@ impl Source<'_> {
                 node,
                 format!(
                     "{owner}: unknown type `{other}` (expected string, integer, number, boolean, \
-                     array or object)"
+                     enum, array or object)"
                 ),
             )),
         }
+    }
+}
+
+impl Source<'_> {
+    /// Parses an enum's `value` children, one value each.
+    fn enum_values(&self, node: &KdlNode, owner: &str) -> Result<Schema, ConfigError> {
+        let mut values: Vec<Value> = Vec::new();
+        for child in node
+            .iter_children()
+            .filter(|child| child.name().value() == "value")
+        {
+            let (args, _) = self.entries(child, &[])?;
+            let ([value], None) = (args.as_slice(), child.children()) else {
+                return Err(self.error(child, format!("{owner}: a `value` takes one value")));
+            };
+            let value = self.json(child, value)?;
+            if values.contains(&value) {
+                return Err(self.error(child, format!("{owner}: value {value} is listed twice")));
+            }
+            values.push(value);
+        }
+        if values.is_empty() {
+            return Err(self.error(
+                node,
+                format!("{owner}: an enum needs `value` children, e.g. `value \"fast\"`"),
+            ));
+        }
+        Ok(Kind::Enum(values).into())
     }
 }
 
