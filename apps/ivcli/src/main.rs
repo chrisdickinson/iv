@@ -85,6 +85,19 @@ enum Command {
         /// `world/profile`.
         name: Option<String>,
     },
+    /// Connects to an MCP server the runner names and writes an interface
+    /// for its tools into `--config`, or updates the one already there.
+    Import {
+        /// An interface the runner implements, or a `world/profile`.
+        name: String,
+        /// The interface to write; `name`, or the profile's name, by
+        /// default.
+        #[arg(long)]
+        interface: Option<String>,
+        /// Prints the interface instead of writing it.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[tokio::main]
@@ -106,6 +119,22 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let command = cli.command.unwrap_or(Command::Tui { agent: None });
+    // Before building, since the source may not build until the interface
+    // is there.
+    if let Command::Import {
+        name,
+        interface,
+        dry_run,
+    } = &command
+    {
+        let mut runner = RunnerConfig::load(&cli.runner)?;
+        runner.browser = Arc::new(SystemBrowser { announce: true });
+        let interface = interface.as_deref().unwrap_or_else(|| {
+            name.split_once('/')
+                .map_or(name.as_str(), |(_, profile)| profile)
+        });
+        return import(&runner, &cli.config, name, interface, *dry_run).await;
+    }
     let image = match &cli.image {
         Some(path) => {
             let text = std::fs::read_to_string(path)
@@ -178,7 +207,7 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(image = %runtime.image, "linked");
 
     match command {
-        Command::Build { .. } | Command::Login { .. } => {
+        Command::Build { .. } | Command::Login { .. } | Command::Import { .. } => {
             unreachable!("handled before connecting")
         }
         Command::Tui { agent } => {
@@ -304,6 +333,49 @@ async fn login(runner: &RunnerConfig, image: &Image, name: Option<&str>) -> anyh
         }
     }
     anyhow::ensure!(failed == 0, "{failed} server(s) failed");
+    Ok(())
+}
+
+/// Writes `interface` into the source at `config`, for the tools of the
+/// server implementing `name`.
+async fn import(
+    runner: &RunnerConfig,
+    config: &std::path::Path,
+    name: &str,
+    interface: &str,
+    dry_run: bool,
+) -> anyhow::Result<()> {
+    let transport = runner
+        .implementation(name)
+        .with_context(|| format!("the runner implements no `{name}` with an MCP server"))?;
+    let server = McpServer::new(transport).with_browser(runner.browser.clone());
+    let origin = server.describe();
+    let offers = server
+        .connect(&Scope::Runner)
+        .await
+        .with_context(|| format!("connecting to {origin}"))?
+        .tools()
+        .await
+        .with_context(|| format!("listing the tools of {origin}"))?;
+    let text = std::fs::read_to_string(config)
+        .with_context(|| format!("reading `{}`", config.display()))?;
+    let imported = ivconfig::import(&text, config, interface, &origin, &offers)?;
+    for note in &imported.notes {
+        eprintln!("{note}");
+    }
+    if dry_run {
+        println!("{}", imported.interface);
+        return Ok(());
+    }
+    std::fs::write(config, &imported.text)
+        .with_context(|| format!("writing `{}`", config.display()))?;
+    eprintln!(
+        "{} interface `{interface}` in `{}` ({} of {} tools)",
+        if imported.created { "added" } else { "updated" },
+        config.display(),
+        imported.tools,
+        offers.len(),
+    );
     Ok(())
 }
 
