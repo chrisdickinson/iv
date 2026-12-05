@@ -24,7 +24,7 @@ anyhow = "1.0.105"
 async-trait = "0.1.92"
 # The Bedrock provider: Converse API, credentials from the standard AWS chain.
 aws-config = { version = "1.13.4", features = ["behavior-version-latest"] }
-aws-sdk-bedrockruntime = "1.158.0"
+aws-sdk-bedrockruntime = { version = "1.158.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
 aws-smithy-types = "1.9.5"
 # PKCE challenges and `state` for MCP OAuth, base64url-encoded. Already in the
 # tree through reqwest.
@@ -79,7 +79,7 @@ url = "2.5.9"
 uuid = { version = "1.29.3", features = ["serde", "v7"] }
 # Runs scripts, and the toolchain that compiles them, as Wasm. Exceptions need
 # `gc`; `cache` keeps compiled modules on disk between runs.
-wasmtime = { version = "51.0.0", default-features = false, features = [
+wasmtime = { version = "51.0.1", default-features = false, features = [
   "anyhow",
   "async",
   "cache",
@@ -90,7 +90,7 @@ wasmtime = { version = "51.0.0", default-features = false, features = [
   "runtime",
   "std",
 ] }
-wasmtime-wasi = { version = "51.0.0", default-features = false, features = ["p1"] }
+wasmtime-wasi = { version = "51.0.1", default-features = false, features = ["p1"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
