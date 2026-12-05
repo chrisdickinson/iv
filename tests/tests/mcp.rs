@@ -470,11 +470,15 @@ interface echoer {
     tool echo {
         description "Echoes its arguments."
         param text "string" description="What to echo."
+        param mode "enum" optional=#true {
+            value "loud"
+            value "quiet"
+        }
         returns "object" open=#true
     }
 }"#
     );
-    assert_eq!(imported.notes.len(), 2, "{:?}", imported.notes);
+    assert_eq!(imported.notes.len(), 1, "{:?}", imported.notes);
     // The profile that named the missing interface now parses.
     Config::parse(&imported.text, path).unwrap();
 }

@@ -9,6 +9,8 @@
 // `instructions` are included only when a profile selects it.
 // Any text may also have children keyed by provider path, e.g.
 // `description "…" { anthropic "…" }`; the argument is the fallback.
+// A param of type `"enum"` lists its values as children, `value "fast"`
+// (and `items="enum"` does so for an array's items).
 // A tool's `returns` declares what it returns, as a param's type (`"object"`
 // with `param` children for an object, closed unless `open=#true`), or
 // `"any"`; without one, it's any value. Implementations must return only
