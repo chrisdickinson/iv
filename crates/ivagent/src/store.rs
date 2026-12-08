@@ -73,12 +73,15 @@ pub enum AgentEvent {
     Message {
         conversation: ConversationId,
         session: Option<SessionId>,
+        /// The Root Frame of the call the conversation runs in.
+        root: RecordId,
         agent: Arc<str>,
         message: Message,
     },
     Status {
         conversation: ConversationId,
         session: Option<SessionId>,
+        root: RecordId,
         agent: Arc<str>,
         status: ConversationStatus,
     },

@@ -1,5 +1,11 @@
 //! A terminal UI for chatting with agents while watching the Activation Tree.
+//!
+//! One main pane shows a transcript: the session's, or that of a patch
+//! running in the Activation Tree, e.g. a subagent, while it's watched. Below
+//! it: a statusline, the prompt, and a substatus line whose segments open
+//! menus of sessions and of running patches.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,18 +16,25 @@ use crossterm::event::{
 use futures::StreamExt;
 use indexmap::IndexMap;
 use ivagent::{AgentEvent, ConversationStore, REPLY, START, Session};
-use ivcore::{CallOptions, CallOutcome, HarnessHandle, Patch, RecordId, SessionId, TreeSnapshot};
-use ivllm::Message;
+use ivcore::{
+    CallOptions, CallOutcome, HarnessHandle, Patch, RecordId, RecordState, RecordView, SessionId,
+    TreeSnapshot,
+};
+use ivllm::{ConversationId, Message};
 use ratatui::DefaultTerminal;
 use ratatui::layout::{Position, Rect};
+use ratatui::style::{Style, Stylize};
+use ratatui::text::Span;
 use serde_json::json;
 use tokio::sync::{broadcast, mpsc};
 
 use crate::input::Input;
+use crate::menu::{Kind, Menu, Outcome, Row, Target};
 use crate::transcript::{Item, Transcript};
 
 mod help;
 mod input;
+mod menu;
 mod transcript;
 mod tty;
 mod view;
@@ -59,15 +72,14 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
         session: None,
         transcript: Transcript::default(),
         input: Input::default(),
-        focus: Focus::Input,
+        menu: None,
+        watch: None,
+        live: HashMap::new(),
         running: None,
         tree: TreeSnapshot::default(),
         scroll: 0,
         seen: (0, 0),
         page: 10,
-        tree_scroll: 0,
-        sessions_offset: 0,
-        reveal: true,
         areas: Areas::default(),
         detail: false,
         help: None,
@@ -79,12 +91,6 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
     let result = app.run(&mut terminal, events).await;
     tty::restore();
     result
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Focus {
-    Input,
-    Sessions,
 }
 
 /// What the event loop does after an input event.
@@ -100,10 +106,22 @@ enum Flow {
 /// drawn is empty.
 #[derive(Clone, Copy, Debug, Default)]
 struct Areas {
-    sessions: Rect,
     transcript: Rect,
-    tree: Rect,
-    input: Rect,
+    /// The substatus segments that open each menu.
+    sessions: Rect,
+    patches: Rect,
+}
+
+/// A call's conversations as they happen, kept while its Root Frame is in
+/// the tree, or while it's watched.
+#[derive(Default)]
+struct Live {
+    /// Each conversation seen, and its agent: to rebuild the transcript
+    /// from the store after missing events.
+    conversations: Vec<(ConversationId, String)>,
+    transcript: Transcript,
+    /// The Root Frame's label, kept for after it leaves the tree.
+    label: String,
 }
 
 struct App {
@@ -119,7 +137,11 @@ struct App {
     session: Option<SessionId>,
     transcript: Transcript,
     input: Input,
-    focus: Focus,
+    menu: Option<Menu>,
+    /// The Root Frame whose conversations the main pane shows, in place of
+    /// the session's transcript.
+    watch: Option<RecordId>,
+    live: HashMap<RecordId, Live>,
     /// The Root Frame of the call in flight.
     running: Option<RecordId>,
     tree: TreeSnapshot,
@@ -130,12 +152,6 @@ struct App {
     seen: (u16, usize),
     /// How far PgUp/PgDn scroll: the transcript's height, less some overlap.
     page: usize,
-    /// Lines scrolled down from the top of the activation tree.
-    tree_scroll: usize,
-    /// The first session row shown (row zero is "new session").
-    sessions_offset: usize,
-    /// Whether the next draw scrolls the sessions list to the selection.
-    reveal: bool,
     areas: Areas,
     /// Whether the transcript shows everything: the system prompt, and
     /// reasoning, tool calls, and results in full.
@@ -183,7 +199,10 @@ impl App {
                     None => break,
                 },
                 changed = tree.changed(), if tree_open => match changed {
-                    Ok(()) => self.tree = tree.borrow_and_update().clone(),
+                    Ok(()) => {
+                        self.tree = tree.borrow_and_update().clone();
+                        self.prune();
+                    }
                     Err(_) => tree_open = false,
                 },
                 event = events.recv(), if events_open => match event {
@@ -196,7 +215,7 @@ impl App {
                     Err(broadcast::error::RecvError::Closed) => events_open = false,
                 },
                 Some((root, outcome)) = finished.recv() => self.on_outcome(root, outcome),
-                _ = ticker.tick(), if self.running.is_some() => {
+                _ = ticker.tick(), if self.busy() => {
                     self.tick = self.tick.wrapping_add(1);
                 }
             }
@@ -219,7 +238,7 @@ impl App {
                 None => self.on_mouse(mouse).await?,
             },
             Event::Paste(text) if self.help.is_none() => {
-                self.focus = Focus::Input;
+                self.menu = None;
                 self.input.paste(&text);
             }
             Event::FocusGained => self.focused = true,
@@ -241,57 +260,66 @@ impl App {
             }
             return Ok(Flow::Continue);
         }
+        if let Some(menu) = &mut self.menu {
+            let kind = menu.kind;
+            match key.code {
+                KeyCode::Tab | KeyCode::BackTab => {
+                    self.cycle_menu(key.code == KeyCode::Tab);
+                    return Ok(Flow::Continue);
+                }
+                KeyCode::Char('s') if alt(key) => return self.toggle_menu(Kind::Sessions),
+                KeyCode::Char('p') if alt(key) => return self.toggle_menu(Kind::Patches),
+                _ => {}
+            }
+            let rows = self.rows(kind);
+            let page = self.page;
+            if let Some(menu) = &mut self.menu {
+                match menu.handle(key, &rows, page) {
+                    Outcome::Kept => {}
+                    Outcome::Closed => self.menu = None,
+                    Outcome::Chose(target) => self.choose(target).await?,
+                }
+            }
+            return Ok(Flow::Continue);
+        }
         // History search takes keys first: Esc and Ctrl+C end it.
-        if self.focus == Focus::Input && self.input.searching() && self.input.handle(key) {
+        if self.input.searching() && self.input.handle(key) {
             return Ok(Flow::Continue);
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
             KeyCode::Char('c') if ctrl => return Ok(self.interrupt()),
             KeyCode::Char('q') if ctrl => return Ok(Flow::Quit),
             KeyCode::Char('d') if ctrl && self.input.is_empty() => return Ok(Flow::Quit),
             KeyCode::Char('z') if ctrl => return Ok(Flow::Suspend),
             KeyCode::Char('l') if ctrl => return Ok(Flow::Redraw),
-            KeyCode::Char('n') if alt => self.select(0).await?,
+            KeyCode::Char('n') if alt(key) => self.select(0).await?,
+            KeyCode::Char('s') if alt(key) => return self.toggle_menu(Kind::Sessions),
+            KeyCode::Char('p') if alt(key) => return self.toggle_menu(Kind::Patches),
             KeyCode::Char('o') if ctrl => self.cycle_agent(),
-            KeyCode::Char('r') if alt => self.detail = !self.detail,
+            KeyCode::Char('r') if alt(key) => self.detail = !self.detail,
             KeyCode::F(1) => self.help = Some(0),
             KeyCode::F(2) => {
                 self.mouse = !self.mouse;
                 tty::set_mouse(self.mouse)?;
             }
-            KeyCode::Esc => match self.running {
-                Some(root) => self.harness.cancel(root),
-                None => self.focus = Focus::Input,
-            },
-            KeyCode::Tab | KeyCode::BackTab => {
-                self.focus = match self.focus {
-                    Focus::Input => Focus::Sessions,
-                    Focus::Sessions => Focus::Input,
-                };
+            KeyCode::Esc => {
+                if self.watch.is_some() {
+                    self.unwatch();
+                } else if let Some(root) = self.running {
+                    self.harness.cancel(root);
+                }
             }
+            KeyCode::Tab | KeyCode::BackTab => self.cycle_menu(key.code == KeyCode::Tab),
             KeyCode::PageUp => self.scroll = self.scroll.saturating_add(self.page),
             KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(self.page),
-            code => match self.focus {
-                Focus::Sessions => match code {
-                    KeyCode::Up if self.selected > 0 => self.select(self.selected - 1).await?,
-                    KeyCode::Down if self.selected < self.sessions.len() => {
-                        self.select(self.selected + 1).await?;
-                    }
-                    KeyCode::Enter => self.focus = Focus::Input,
-                    _ => {}
-                },
-                Focus::Input => match code {
-                    KeyCode::Enter if key.modifiers.is_empty() => self.send(outcomes).await?,
-                    KeyCode::Char('?') if self.input.is_empty() => self.help = Some(0),
-                    KeyCode::Home if self.input.is_empty() => self.scroll = usize::MAX,
-                    KeyCode::End if self.input.is_empty() => self.scroll = 0,
-                    _ => {
-                        self.input.handle(key);
-                    }
-                },
-            },
+            KeyCode::Enter if key.modifiers.is_empty() => self.send(outcomes).await?,
+            KeyCode::Char('?') if self.input.is_empty() => self.help = Some(0),
+            KeyCode::Home if self.input.is_empty() => self.scroll = usize::MAX,
+            KeyCode::End if self.input.is_empty() => self.scroll = 0,
+            _ => {
+                self.input.handle(key);
+            }
         }
         Ok(Flow::Continue)
     }
@@ -309,44 +337,48 @@ impl App {
         Flow::Continue
     }
 
-    /// The wheel scrolls whatever pane is under the pointer; a click opens a
-    /// session or focuses the input.
+    /// The wheel scrolls the transcript, or the open menu; a click on a
+    /// substatus segment opens its menu, and a click on a menu row takes it.
     async fn on_mouse(&mut self, mouse: MouseEvent) -> anyhow::Result<()> {
         let at = Position::new(mouse.column, mouse.row);
         let Areas {
-            sessions,
             transcript,
-            tree,
-            input,
+            sessions,
+            patches,
         } = self.areas;
+        let in_menu = self
+            .menu
+            .as_ref()
+            .is_some_and(|menu| menu.rect.contains(at));
         match mouse.kind {
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-                let up = mouse.kind == MouseEventKind::ScrollUp;
-                // Transcript scroll counts from the bottom; the others, the top.
-                let step = |value: usize, by: usize, back: bool| {
-                    if back {
-                        value.saturating_add(by)
-                    } else {
-                        value.saturating_sub(by)
+                let down = mouse.kind == MouseEventKind::ScrollDown;
+                if in_menu {
+                    let kind = self.menu.as_ref().map_or(Kind::Sessions, |menu| menu.kind);
+                    let rows = self.rows(kind);
+                    if let Some(menu) = &mut self.menu {
+                        menu.scroll(down, &rows);
                     }
-                };
-                if transcript.contains(at) {
-                    self.scroll = step(self.scroll, WHEEL_LINES, up);
-                } else if tree.contains(at) {
-                    self.tree_scroll = step(self.tree_scroll, 1, !up);
-                } else if sessions.contains(at) {
-                    self.sessions_offset = step(self.sessions_offset, 1, !up);
+                } else if transcript.contains(at) {
+                    // Transcript scroll counts back from the bottom.
+                    self.scroll = if down {
+                        self.scroll.saturating_sub(WHEEL_LINES)
+                    } else {
+                        self.scroll.saturating_add(WHEEL_LINES)
+                    };
                 }
             }
             MouseEventKind::Down(MouseButton::Left) => {
-                if input.contains(at) {
-                    self.focus = Focus::Input;
-                } else if sessions.contains(at) {
-                    let row = self.sessions_offset + usize::from(at.y - sessions.y);
-                    if row <= self.sessions.len() {
-                        self.select(row).await?;
-                        self.focus = Focus::Input;
+                if in_menu {
+                    if let Some(target) = self.menu.as_ref().and_then(|menu| menu.at(at)) {
+                        self.choose(target).await?;
                     }
+                } else if sessions.contains(at) {
+                    self.toggle_menu(Kind::Sessions)?;
+                } else if patches.contains(at) {
+                    self.toggle_menu(Kind::Patches)?;
+                } else {
+                    self.menu = None;
                 }
             }
             _ => {}
@@ -355,19 +387,28 @@ impl App {
     }
 
     fn on_agent(&mut self, event: AgentEvent) {
-        if let AgentEvent::Message {
-            session: Some(session),
+        let AgentEvent::Message {
+            conversation,
+            session,
+            root,
             agent,
             message,
-            ..
         } = event
-            && self.session == Some(session)
-        {
-            self.transcript.push(Item::Message {
-                agent: agent.to_string(),
-                message,
-            });
+        else {
+            return;
+        };
+        let live = self.live.entry(root).or_default();
+        if !live.conversations.iter().any(|(id, _)| *id == conversation) {
+            live.conversations.push((conversation, agent.to_string()));
         }
+        let item = Item::Message {
+            agent: agent.to_string(),
+            message,
+        };
+        if session.is_some() && session == self.session {
+            self.transcript.push(item.clone());
+        }
+        live.transcript.push(item);
     }
 
     fn on_outcome(&mut self, root: RecordId, outcome: CallOutcome) {
@@ -405,8 +446,7 @@ impl App {
             return Ok(());
         }
         self.selected = index;
-        self.scroll = 0;
-        self.reveal = true;
+        self.unwatch();
         match index
             .checked_sub(1)
             .and_then(|index| self.sessions.get(index))
@@ -451,6 +491,18 @@ impl App {
                 .collect(),
         };
         self.transcript.replace(items);
+        for live in self.live.values_mut() {
+            let mut items = Vec::new();
+            for (conversation, agent) in &live.conversations {
+                for message in self.store.messages(*conversation).await? {
+                    items.push(Item::Message {
+                        agent: agent.clone(),
+                        message,
+                    });
+                }
+            }
+            live.transcript.replace(items);
+        }
         Ok(())
     }
 
@@ -515,5 +567,266 @@ impl App {
             let _ = outcomes.send((root, outcome));
         });
         Ok(())
+    }
+
+    // MARK: Menus and patches
+
+    /// Whether anything is running: the session's call, or another.
+    fn busy(&self) -> bool {
+        self.running.is_some()
+            || self
+                .tree
+                .records
+                .iter()
+                .any(|record| record.parent.is_none())
+    }
+
+    fn toggle_menu(&mut self, kind: Kind) -> anyhow::Result<Flow> {
+        if self.menu.as_ref().is_some_and(|menu| menu.kind == kind) {
+            self.menu = None;
+        } else {
+            self.open_menu(kind);
+        }
+        Ok(Flow::Continue)
+    }
+
+    fn open_menu(&mut self, kind: Kind) {
+        let current = match kind {
+            Kind::Sessions => Target::Session(self.selected),
+            Kind::Patches => Target::Patch(self.watch),
+        };
+        self.menu = Some(Menu::new(kind, &self.rows(kind), current));
+    }
+
+    /// Tab steps through the sessions menu, the patches menu, and neither;
+    /// Shift+Tab, back.
+    fn cycle_menu(&mut self, forward: bool) {
+        let order = [None, Some(Kind::Sessions), Some(Kind::Patches)];
+        let now = self.menu.as_ref().map(|menu| menu.kind);
+        let index = order.iter().position(|kind| *kind == now).unwrap_or(0);
+        let next = if forward {
+            index + 1
+        } else {
+            index + order.len() - 1
+        };
+        match order[next % order.len()] {
+            None => self.menu = None,
+            Some(kind) => self.open_menu(kind),
+        }
+    }
+
+    async fn choose(&mut self, target: Target) -> anyhow::Result<()> {
+        self.menu = None;
+        match target {
+            Target::Session(index) => self.select(index).await?,
+            Target::Patch(None) => self.unwatch(),
+            Target::Patch(Some(root)) if Some(root) == self.running => self.unwatch(),
+            Target::Patch(Some(root)) => {
+                let label = self.tree.records.iter().find(|record| record.id == root);
+                let label = label.map(|record| record.label.clone());
+                let live = self.live.entry(root).or_default();
+                if let Some(label) = label {
+                    live.label = label;
+                }
+                self.watch = Some(root);
+                self.scroll = 0;
+                self.seen = (0, 0);
+            }
+        }
+        Ok(())
+    }
+
+    fn unwatch(&mut self) {
+        self.watch = None;
+        self.scroll = 0;
+        self.seen = (0, 0);
+        self.prune();
+    }
+
+    /// Forgets the conversations of calls that have left the tree, unless
+    /// they're watched.
+    fn prune(&mut self) {
+        let roots: Vec<RecordId> = self.roots().map(|record| record.id).collect();
+        let watch = self.watch;
+        self.live
+            .retain(|root, _| roots.contains(root) || Some(*root) == watch);
+    }
+
+    fn roots(&self) -> impl Iterator<Item = &RecordView> {
+        self.tree
+            .records
+            .iter()
+            .filter(|record| record.parent.is_none())
+    }
+
+    /// The Root Frame each record runs under.
+    fn root_of(&self) -> HashMap<RecordId, RecordId> {
+        let parents: HashMap<RecordId, Option<RecordId>> = self
+            .tree
+            .records
+            .iter()
+            .map(|record| (record.id, record.parent))
+            .collect();
+        parents
+            .keys()
+            .map(|&id| {
+                let mut root = id;
+                while let Some(Some(parent)) = parents.get(&root) {
+                    root = *parent;
+                }
+                (id, root)
+            })
+            .collect()
+    }
+
+    /// The newest running record under `root`: what its call is doing.
+    fn activity(&self, root: RecordId) -> Option<&RecordView> {
+        let root_of = self.root_of();
+        self.tree
+            .records
+            .iter()
+            .filter(|record| {
+                record.id != root
+                    && record.state == RecordState::Running
+                    && root_of.get(&record.id) == Some(&root)
+            })
+            .max_by_key(|record| record.seq)
+    }
+
+    /// Running Root Frames, each beneath the call whose tool made it, so a
+    /// subagent sits under the agent that called it.
+    fn patch_tree(&self) -> Vec<(usize, &RecordView)> {
+        let root_of = self.root_of();
+        // A call a tool made names the tool's record as its caller.
+        let parent_of = |record: &RecordView| {
+            let caller = record.caller.as_deref()?.strip_prefix("tool:")?;
+            let caller: RecordId = caller.parse().ok()?;
+            root_of.get(&caller).copied()
+        };
+        let roots: Vec<&RecordView> = self.roots().collect();
+        let mut children: HashMap<Option<RecordId>, Vec<&RecordView>> = HashMap::new();
+        for record in &roots {
+            let parent = parent_of(record).filter(|parent| *parent != record.id);
+            let parent = parent.filter(|parent| roots.iter().any(|root| root.id == *parent));
+            children.entry(parent).or_default().push(record);
+        }
+        let mut out = Vec::new();
+        let mut stack: Vec<(&RecordView, usize)> = children
+            .get(&None)
+            .into_iter()
+            .flatten()
+            .rev()
+            .map(|record| (*record, 0))
+            .collect();
+        while let Some((record, depth)) = stack.pop() {
+            out.push((depth, record));
+            if let Some(kids) = children.get(&Some(record.id)) {
+                stack.extend(kids.iter().rev().map(|kid| (*kid, depth + 1)));
+            }
+        }
+        out
+    }
+
+    fn rows(&self, kind: Kind) -> Vec<Row> {
+        match kind {
+            Kind::Sessions => self.session_rows(),
+            Kind::Patches => self.patch_rows(),
+        }
+    }
+
+    fn session_rows(&self) -> Vec<Row> {
+        let now = chrono::Utc::now();
+        let new = Row {
+            target: Target::Session(0),
+            left: vec![Span::raw("+ new session").dark_gray()],
+            right: String::new(),
+            pinned: true,
+        };
+        std::iter::once(new)
+            .chain(self.sessions.iter().enumerate().map(|(index, session)| {
+                let mut left = vec![Span::raw(session.title.replace(['\n', '\r'], " "))];
+                if session.agent != self.default_agent {
+                    left.push(Span::raw(format!(" · {}", session.agent)).dark_gray());
+                }
+                Row {
+                    target: Target::Session(index + 1),
+                    left,
+                    right: age(now - session.created_at),
+                    pinned: false,
+                }
+            }))
+            .collect()
+    }
+
+    fn patch_rows(&self) -> Vec<Row> {
+        let mut rows = vec![Row {
+            target: Target::Patch(None),
+            left: vec![Span::raw("↩ this session").dark_gray()],
+            right: String::new(),
+            pinned: true,
+        }];
+        for (depth, record) in self.patch_tree() {
+            let running = self.activity(record.id).is_some();
+            let glyph = if running {
+                SPINNER[self.tick % SPINNER.len()]
+            } else {
+                "◇"
+            };
+            let mut left = vec![
+                Span::raw("  ".repeat(depth)),
+                Span::raw(format!("{glyph} ")).style(if running {
+                    Style::new().yellow()
+                } else {
+                    Style::new()
+                }),
+                Span::raw(record.label.clone()),
+            ];
+            if Some(record.id) == self.running {
+                left.push(Span::raw(" · this session").dark_gray());
+            }
+            let right = self
+                .activity(record.id)
+                .map(|activity| activity.label.clone())
+                .unwrap_or_default();
+            rows.push(Row {
+                target: Target::Patch(Some(record.id)),
+                left,
+                right,
+                pinned: false,
+            });
+        }
+        if let Some(watch) = self.watch
+            && !self.roots().any(|record| record.id == watch)
+        {
+            rows.push(Row {
+                target: Target::Patch(Some(watch)),
+                left: vec![Span::raw(format!(
+                    "✓ {}",
+                    self.live.get(&watch).map_or("", |live| live.label.as_str())
+                ))],
+                right: "finished".to_owned(),
+                pinned: false,
+            });
+        }
+        rows
+    }
+}
+
+/// Spinner frames, for anything running.
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+fn alt(key: KeyEvent) -> bool {
+    key.modifiers.contains(KeyModifiers::ALT)
+}
+
+/// A short age: `now`, `5m`, `3h`, `2d`, `6w`.
+fn age(elapsed: chrono::TimeDelta) -> String {
+    let minutes = elapsed.num_minutes();
+    match minutes {
+        ..1 => "now".to_owned(),
+        1..60 => format!("{minutes}m"),
+        60..1440 => format!("{}h", minutes / 60),
+        1440..20160 => format!("{}d", minutes / 1440),
+        _ => format!("{}w", minutes / 10080),
     }
 }

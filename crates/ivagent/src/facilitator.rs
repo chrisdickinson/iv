@@ -6,7 +6,9 @@ use std::time::Instant;
 
 use anyhow::Context;
 use async_trait::async_trait;
-use ivcore::{ActionContext, Behavior, Emission, Intrinsic, Schema, SessionId, Signature};
+use ivcore::{
+    ActionContext, Behavior, Emission, Intrinsic, RecordId, Schema, SessionId, Signature,
+};
 use ivllm::{
     ConversationId, ConversationStatus, FinishReason, Message, Provider, Request, Response,
     ToolCall, ToolChoice, ToolDefinition,
@@ -190,6 +192,7 @@ impl Facilitator {
                 facilitator: self,
                 id,
                 session: Some(session),
+                root: ctx.root,
                 messages: store.messages(id).await?,
             };
             transcript
@@ -223,6 +226,7 @@ impl Facilitator {
             facilitator: self,
             id,
             session: ctx.session,
+            root: ctx.root,
             messages: Vec::new(),
         };
         if !self.system.is_empty() {
@@ -597,6 +601,7 @@ struct Transcript<'f> {
     facilitator: &'f Facilitator,
     id: ConversationId,
     session: Option<SessionId>,
+    root: RecordId,
     messages: Vec<Message>,
 }
 
@@ -608,6 +613,7 @@ impl Transcript<'_> {
         let _ = services.events.send(AgentEvent::Message {
             conversation: self.id,
             session: self.session,
+            root: self.root,
             agent: self.facilitator.agent.clone(),
             message: message.clone(),
         });
@@ -621,6 +627,7 @@ impl Transcript<'_> {
         let _ = services.events.send(AgentEvent::Status {
             conversation: self.id,
             session: self.session,
+            root: self.root,
             agent: self.facilitator.agent.clone(),
             status,
         });

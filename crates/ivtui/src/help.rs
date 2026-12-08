@@ -15,8 +15,8 @@ pub(crate) enum Scope {
     Message,
     /// Also the message input: editing keys, emacs-style.
     Editing,
-    /// The sessions list has focus.
-    Sessions,
+    /// A sessions or patches menu is open.
+    Menu,
 }
 
 pub(crate) struct Binding {
@@ -33,7 +33,7 @@ const fn bind(keys: &'static str, action: &'static str, scope: Scope) -> Binding
     }
 }
 
-use Scope::{Anywhere, Editing, Message, Sessions};
+use Scope::{Anywhere, Editing, Menu, Message};
 
 /// Every binding, in the order they're listed.
 pub(crate) const BINDINGS: &[Binding] = &[
@@ -43,22 +43,26 @@ pub(crate) const BINDINGS: &[Binding] = &[
     bind("^R", "search history", Message),
     bind("Home/End", "scroll to top/bottom, if empty", Message),
     bind("?", "this help, if empty", Message),
-    bind("↑/↓", "choose a session", Sessions),
-    bind("Enter/Esc", "back to the message", Sessions),
-    bind("Tab", "switch focus", Anywhere),
+    bind("type", "filter", Menu),
+    bind("↑/↓ ^P/^N", "choose", Menu),
+    bind("Enter/Click", "open, or watch a patch", Menu),
+    bind("Esc", "close", Menu),
+    bind("Tab/S-Tab", "sessions, patches, neither", Anywhere),
+    bind("Alt+S", "sessions menu", Anywhere),
+    bind("Alt+P", "patches menu: watch one", Anywhere),
     bind("Alt+N", "new session", Anywhere),
     bind("^O", "next agent", Anywhere),
     bind("Alt+R", "show everything", Anywhere),
     bind("PgUp/PgDn", "scroll", Anywhere),
     bind("F1", "help", Anywhere),
     bind("^C", "cancel, clear, or quit", Anywhere),
-    bind("Esc", "cancel the call", Anywhere),
+    bind("Esc", "stop watching, or cancel", Anywhere),
     bind("^Z", "suspend", Anywhere),
     bind("^L", "redraw", Anywhere),
     bind("^D/^Q", "quit (^D if empty)", Anywhere),
     bind("F2", "toggle mouse, to select text", Anywhere),
-    bind("Wheel", "scroll the pane under it", Anywhere),
-    bind("Click", "open session / focus input", Anywhere),
+    bind("Wheel", "scroll transcript or menu", Anywhere),
+    bind("Click", "substatus opens a menu", Anywhere),
     bind("←/→ ^B/^F", "move by char", Editing),
     bind("Alt+←/→ Alt+B/F", "move by word", Editing),
     bind("Home/End ^A/^E", "line start/end", Editing),
@@ -80,7 +84,7 @@ pub(crate) const BINDINGS: &[Binding] = &[
 /// Draws every binding in a box over the middle of the screen, in two
 /// columns when they fit, scrolled by `scroll` (clamped) when they don't.
 pub(crate) fn draw(frame: &mut Frame, scroll: &mut usize) {
-    let left = section_lines(&[(Anywhere, "anywhere"), (Sessions, "sessions")]);
+    let left = section_lines(&[(Anywhere, "anywhere"), (Menu, "menus")]);
     let right = section_lines(&[(Message, "message"), (Editing, "editing")]);
     let widest = |lines: &[Line]| lines.iter().map(Line::width).max().unwrap_or(0);
     let (left_width, right_width) = (widest(&left), widest(&right));
