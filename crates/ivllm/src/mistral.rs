@@ -500,4 +500,68 @@ mod tests {
         assert_eq!(body["max_tokens"], 1024);
         assert!(body.get("tools").is_none());
     }
+
+    /// Calls the live API: `MISTRAL_API_KEY=… cargo test -p ivllm -- --ignored
+    /// live_mistral`. `MISTRAL_MODEL` picks the model.
+    #[tokio::test]
+    #[ignore = "calls the Mistral API"]
+    async fn live_mistral_tool_round_trip() {
+        use crate::message::ToolDefinition;
+
+        let provider = Mistral::new(
+            "mistral",
+            MistralConfig {
+                base_url: MistralConfig::DEFAULT_BASE_URL.to_owned(),
+                model: std::env::var("MISTRAL_MODEL")
+                    .unwrap_or_else(|_| "mistral-medium-latest".to_owned()),
+                api_key: std::env::var(MistralConfig::DEFAULT_API_KEY_ENV).unwrap(),
+                max_tokens: Some(2048),
+                temperature: None,
+                reasoning_effort: std::env::var("MISTRAL_EFFORT").ok(),
+            },
+        );
+        let tools = [ToolDefinition {
+            name: "now".to_owned(),
+            description: "Returns the current time.".to_owned(),
+            parameters: json!({"type": "object", "properties": {}})
+                .try_into()
+                .unwrap(),
+        }];
+        let mut messages = vec![
+            Message::System {
+                content: "Use tools to answer.".to_owned(),
+            },
+            Message::user("What time is it? Call `now`."),
+        ];
+        fn request<'a>(messages: &'a [Message], tools: &'a [ToolDefinition]) -> Request<'a> {
+            Request {
+                messages,
+                tools,
+                tool_choice: ToolChoice::Auto,
+                format: None,
+            }
+        }
+        let first = provider.complete(request(&messages, &tools)).await.unwrap();
+        eprintln!(
+            "first: {:?} {:?}\n{:#?}",
+            first.finish, first.usage, first.message
+        );
+        let Message::Assistant { tool_calls, .. } = &first.message else {
+            unreachable!()
+        };
+        let call = tool_calls.first().expect("a tool call").clone();
+        messages.push(first.message.clone());
+        messages.push(Message::Tool {
+            call_id: call.id,
+            name: call.name,
+            content: "12:00 UTC".to_owned(),
+            error: false,
+        });
+        let second = provider.complete(request(&messages, &tools)).await.unwrap();
+        eprintln!(
+            "second: {:?} {:?}\n{:#?}",
+            second.finish, second.usage, second.message
+        );
+        assert_eq!(second.finish, FinishReason::Stop);
+    }
 }
