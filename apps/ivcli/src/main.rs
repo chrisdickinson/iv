@@ -17,6 +17,8 @@ use ivllm::Message;
 use ivstore::PgStore;
 use tokio::sync::broadcast;
 
+mod nvim;
+
 #[derive(Parser)]
 #[command(version, about = "An agent harness.")]
 struct Cli {
@@ -38,6 +40,11 @@ struct Cli {
     /// Where logs go; the TUI owns the terminal.
     #[arg(long, env = "IV_LOG", default_value = "iv.log")]
     log: PathBuf,
+    /// Opens the TUI here rather than in Neovim. Started outside Neovim on
+    /// a terminal, the TUI opens in a new `nvim`, in a terminal window, so
+    /// the `nvim` tools have an editor to drive.
+    #[arg(long, env = "IV_NO_NVIM", value_parser = clap::builder::FalseyValueParser::new())]
+    no_nvim: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -119,6 +126,9 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let command = cli.command.unwrap_or(Command::Tui { agent: None });
+    if matches!(command, Command::Tui { .. }) && !cli.no_nvim {
+        nvim::exec();
+    }
     // Before building, since the source may not build until the interface
     // is there.
     if let Command::Import {
