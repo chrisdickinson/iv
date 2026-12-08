@@ -2,3 +2,4 @@
 /iv.log
 # Built images; `ivcli build -o harness.ivimg`.
 *.ivimg
+/.env
