@@ -34,8 +34,8 @@ use ivagent::{
 };
 use ivcore::{Edge, IntrinsicRef, NodeSpec, PatchSpec, Schema};
 use ivllm::{
-    Anthropic, AnthropicConfig, Bedrock, BedrockConfig, OpenAiCompatible, OpenAiConfig, Provider,
-    SendReasoning,
+    Anthropic, AnthropicConfig, Bedrock, BedrockConfig, Mistral, MistralConfig, OpenAiCompatible,
+    OpenAiConfig, Provider, SendReasoning,
 };
 
 mod import;
@@ -225,6 +225,17 @@ pub enum ProviderKind {
         additional_model_request_fields: Option<serde_json::Value>,
         /// Whether requests mark cache points.
         cache: bool,
+    },
+    /// Mistral's chat completions API.
+    Mistral {
+        base_url: String,
+        model: String,
+        /// The environment variable holding the API key; by default
+        /// `MISTRAL_API_KEY`.
+        api_key_env: String,
+        max_tokens: Option<u32>,
+        temperature: Option<f32>,
+        reasoning_effort: Option<String>,
     },
 }
 
@@ -580,6 +591,24 @@ fn build_provider(name: &str, kind: &ProviderKind) -> Result<Arc<dyn Provider>, 
                 effort: effort.clone(),
                 additional_model_request_fields: additional_model_request_fields.clone(),
                 cache: *cache,
+            },
+        ))),
+        ProviderKind::Mistral {
+            base_url,
+            model,
+            api_key_env,
+            max_tokens,
+            temperature,
+            reasoning_effort,
+        } => Ok(Arc::new(Mistral::new(
+            name,
+            MistralConfig {
+                base_url: base_url.clone(),
+                model: model.clone(),
+                api_key: api_key(name, api_key_env)?,
+                max_tokens: *max_tokens,
+                temperature: *temperature,
+                reasoning_effort: reasoning_effort.clone(),
             },
         ))),
     }
@@ -2018,6 +2047,33 @@ agent x {
         assert_eq!(*max_tokens, 16_000);
         assert_eq!(*effort, None);
         assert!(*fallbacks);
+    }
+
+    #[test]
+    fn test_mistral_provider_defaults() {
+        let runner = RunnerConfig::parse(
+            "provider main {\n    kind \"mistral\"\n    model \"mistral-medium-latest\"\n    \
+             reasoning_effort \"high\"\n}\n",
+            Path::new("runner.kdl"),
+        )
+        .unwrap();
+        let ProviderKind::Mistral {
+            base_url,
+            model,
+            api_key_env,
+            max_tokens,
+            temperature,
+            reasoning_effort,
+        } = &runner.providers["main"].kind
+        else {
+            panic!("{:?}", runner.providers["main"].kind);
+        };
+        assert_eq!(base_url, "https://api.mistral.ai/v1");
+        assert_eq!(model, "mistral-medium-latest");
+        assert_eq!(api_key_env, "MISTRAL_API_KEY");
+        assert_eq!(*max_tokens, None);
+        assert_eq!(*temperature, None);
+        assert_eq!(reasoning_effort.as_deref(), Some("high"));
     }
 
     #[test]

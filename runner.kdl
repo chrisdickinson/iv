@@ -72,6 +72,20 @@ provider main {
 //     additional_model_request_fields #"{"thinking": {"type": "adaptive"}}"#
 // }
 
+// Mistral's chat completions API (La Plateforme). The key comes from the
+// environment (`api_key_env`, by default MISTRAL_API_KEY), never from this
+// file. `base_url`, `max_tokens`, `temperature` and `reasoning_effort` (e.g.
+// "none" or "high"; which values a model takes varies) are optional. A
+// reasoning model's signed thinking is replayed as it came.
+//
+// provider main {
+//     kind "mistral"
+//     capabilities "tools" "structured_output"
+//     model "mistral-medium-latest"
+//     path "mistral:medium"
+//     reasoning_effort "high"
+// }
+
 // An MCP server can implement an interface in place of the built-in one, in
 // every world (or one profile of one world, with `implement <profile>` in its
 // `world` block), spawned (`command "npx" "-y" "…"`, with optional `env

@@ -102,6 +102,9 @@ pub enum Native {
     /// Converse content blocks, in Converse's JSON shape. Reasoning is signed
     /// like Anthropic's thinking.
     Bedrock { content: Vec<Value> },
+    /// Chat completion content chunks. Thinking chunks carry signatures for
+    /// replay.
+    Mistral { content: Vec<Value> },
 }
 
 /// A tool as presented to the provider.
