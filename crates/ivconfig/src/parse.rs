@@ -15,7 +15,7 @@ use ivagent::{
 };
 use ivcore::schema::{Kind, Object};
 use ivcore::{Edge, OUT, Schema};
-use ivllm::{AnthropicConfig, SendReasoning};
+use ivllm::{AnthropicConfig, MistralConfig, SendReasoning};
 use kdl::{KdlDocument, KdlNode, KdlValue};
 use serde_json::{Map, Number, Value};
 
@@ -633,6 +633,17 @@ const KIND_KEYS: &[(&str, &[&str])] = &[
             "cache",
         ],
     ),
+    (
+        "mistral",
+        &[
+            "base_url",
+            "model",
+            "api_key_env",
+            "max_tokens",
+            "temperature",
+            "reasoning_effort",
+        ],
+    ),
 ];
 
 fn is_provider_key(key: &str) -> bool {
@@ -798,6 +809,18 @@ impl Source<'_> {
                     }
                 },
                 cache: self.child_bool(node, "cache")?.unwrap_or(false),
+            },
+            "mistral" => ProviderKind::Mistral {
+                base_url: self
+                    .child_string(node, "base_url")?
+                    .unwrap_or_else(|| MistralConfig::DEFAULT_BASE_URL.to_owned()),
+                model: self.required_string(node, "model")?,
+                api_key_env: self
+                    .child_string(node, "api_key_env")?
+                    .unwrap_or_else(|| MistralConfig::DEFAULT_API_KEY_ENV.to_owned()),
+                max_tokens: self.child_int(node, "max_tokens")?,
+                temperature: self.child_f32(node, "temperature")?,
+                reasoning_effort: self.child_string(node, "reasoning_effort")?,
             },
             _ => unreachable!("kinds are checked against `KIND_KEYS`"),
         };
