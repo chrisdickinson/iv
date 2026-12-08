@@ -41,6 +41,7 @@ interface fs {
     tool list_dir {
         description "Lists a workspace directory. Directories end in `/`."
         param path "string" description="A path relative to the workspace root; `.` is the root."
+        param limit "integer" optional=#true description="The most entries to list; at most 500."
         returns "object" {
             param entries "array" items="string"
             param truncated "boolean"
@@ -60,6 +61,7 @@ interface fs {
             """
         param pattern "string" description="A regular expression (Rust syntax), e.g. `fn \\w+_status`."
         param path "string" optional=#true description="A file or directory to search; defaults to the root."
+        param limit "integer" optional=#true description="The most matches to return; at most 200."
         returns "string"
     }
     tool write_file {
