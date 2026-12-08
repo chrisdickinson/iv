@@ -182,6 +182,10 @@ impl ActivationTree {
                     }
                 },
                 state: record.state,
+                caller: match &record.frame {
+                    Frame::Root { options, .. } => options.caller.clone(),
+                    Frame::Action { .. } => None,
+                },
             })
             .collect();
         records.sort_by_key(|record| record.seq);
@@ -203,6 +207,9 @@ pub struct RecordView {
     pub label: String,
     pub kind: &'static str,
     pub state: RecordState,
+    /// Who made the call, for Root Frames: e.g. `tui`, or `tool:<record>`
+    /// for a call a tool made from within another patch.
+    pub caller: Option<String>,
 }
 
 // MARK: Persistence
