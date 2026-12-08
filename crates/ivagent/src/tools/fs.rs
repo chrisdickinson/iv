@@ -43,7 +43,15 @@ pub fn provide(request: &Request<'_>) -> anyhow::Result<Vec<Provided>> {
     for &tool in request.tools {
         let (parameters, implementation): (Schema, Arc<dyn ToolImpl>) = match tool {
             "list_dir" => (
-                Schema::object([("path", string())]),
+                Schema::try_from(json!({
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "limit": {"type": "integer"},
+                    },
+                    "required": ["path"],
+                }))
+                .expect("the list_dir schema is valid"),
                 Arc::new(ListDir(substrate.clone())),
             ),
             "read_file" => (
@@ -65,6 +73,7 @@ pub fn provide(request: &Request<'_>) -> anyhow::Result<Vec<Provided>> {
                     "properties": {
                         "pattern": {"type": "string"},
                         "path": {"type": "string"},
+                        "limit": {"type": "integer"},
                     },
                     "required": ["pattern"],
                 }))
@@ -173,6 +182,15 @@ fn str_argument<'v>(arguments: &'v Value, name: &str) -> &'v str {
         .unwrap_or_default()
 }
 
+/// The `limit` argument, between 1 and `cap`; `cap` by default.
+fn limit_argument(arguments: &Value, cap: usize) -> usize {
+    arguments
+        .get("limit")
+        .and_then(Value::as_u64)
+        .and_then(|limit| usize::try_from(limit).ok())
+        .map_or(cap, |limit| limit.clamp(1, cap))
+}
+
 fn path_argument(arguments: &Value) -> &str {
     arguments.get("path").and_then(Value::as_str).unwrap_or(".")
 }
@@ -193,8 +211,9 @@ impl ToolImpl for ListDir {
             entries.push(name);
         }
         entries.sort();
-        let truncated = entries.len() > LIST_LIMIT;
-        entries.truncate(LIST_LIMIT);
+        let limit = limit_argument(&arguments, LIST_LIMIT);
+        let truncated = entries.len() > limit;
+        entries.truncate(limit);
         Ok(json!({"entries": entries, "truncated": truncated}))
     }
 }
@@ -251,24 +270,26 @@ impl ToolImpl for Search {
         let pattern = regex::Regex::new(str_argument(&arguments, "pattern"))?;
         let root = self.0.root().await?;
         let start = self.0.resolve(path_argument(&arguments)).await?;
+        let limit = limit_argument(&arguments, MATCH_LIMIT);
         // Walking and reading are blocking; keep them off the runtime.
-        let matches = tokio::task::spawn_blocking(move || search(&root, &start, &pattern)).await?;
+        let matches =
+            tokio::task::spawn_blocking(move || search(&root, &start, &pattern, limit)).await?;
         if matches.is_empty() {
             return Ok(Value::String("no matches".to_owned()));
         }
         let mut text = matches.join("\n");
-        if matches.len() == MATCH_LIMIT {
+        if matches.len() == limit {
             text.push_str(&format!(
-                "\n[stopped at {MATCH_LIMIT} matches; narrow the pattern or path]"
+                "\n[stopped at {limit} matches; narrow the pattern or path]"
             ));
         }
         Ok(Value::String(text))
     }
 }
 
-/// Returns up to `MATCH_LIMIT` lines under `start` matching `pattern`, as
+/// Returns up to `limit` lines under `start` matching `pattern`, as
 /// `path:line: text` with paths relative to `root`.
-fn search(root: &Path, start: &Path, pattern: &regex::Regex) -> Vec<String> {
+fn search(root: &Path, start: &Path, pattern: &regex::Regex, limit: usize) -> Vec<String> {
     let mut matches = Vec::new();
     let walk = ignore::WalkBuilder::new(start)
         .sort_by_file_path(Path::cmp)
@@ -296,7 +317,7 @@ fn search(root: &Path, start: &Path, pattern: &regex::Regex) -> Vec<String> {
                 index + 1,
                 line.trim()
             ));
-            if matches.len() == MATCH_LIMIT {
+            if matches.len() == limit {
                 return matches;
             }
         }
@@ -449,6 +470,27 @@ mod tests {
         assert_eq!(similar(&root, "kdl-4.0.0/src"), ["index/kdl-6.7.1/src"]);
         assert_eq!(similar(&root, "index/kdl-4.0.0"), ["index/kdl-6.7.1"]);
         assert!(similar(&root, "index/zstd-1.0.0").is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn test_limit_argument_clamps_to_cap() {
+        assert_eq!(limit_argument(&json!({}), 200), 200);
+        assert_eq!(limit_argument(&json!({"limit": 20}), 200), 20);
+        assert_eq!(limit_argument(&json!({"limit": 0}), 200), 1);
+        assert_eq!(limit_argument(&json!({"limit": 9000}), 200), 200);
+    }
+
+    #[test]
+    fn test_search_stops_at_limit() {
+        let root = std::env::temp_dir().join(format!("iv-fs-search-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "x\nx\nx\n").unwrap();
+        let pattern = regex::Regex::new("x").unwrap();
+        assert_eq!(
+            search(&root, &root, &pattern, 2),
+            ["a.txt:1: x", "a.txt:2: x"]
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
