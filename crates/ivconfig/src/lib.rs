@@ -1277,8 +1277,8 @@ patch p {{
         assert_eq!(intrinsic.name, SCRIPT);
         let args: ScriptArgs = serde_json::from_value(intrinsic.args.clone()).unwrap();
         assert_eq!(
-            (args.world.as_str(), args.profile.as_str()),
-            ("code", "time")
+            (args.world.as_deref(), args.profile.as_deref()),
+            (Some("code"), Some("time"))
         );
         assert!(
             args.source

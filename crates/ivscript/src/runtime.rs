@@ -1,14 +1,16 @@
 //! [`SCRIPT`](crate::SCRIPT) at runtime: an instance of the script's module
 //! per run, whose `iv` imports answer its input and its calls to the
-//! profile's tools, and take its result.
+//! profile's tools (or, as `iv:middleware`'s `next`, to the intercepted
+//! call), and take its result.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use indexmap::IndexMap;
+use ivagent::tools::patch::Agents;
 use ivagent::world::ToolImpl;
-use ivagent::{Attachment, CallError, ERROR, LinkContext, SUCCESS, Scope, ScriptArgs};
+use ivagent::{Attachment, CallError, ERROR, LinkContext, SUCCESS, Scope, ScriptArgs, middleware};
 use ivcore::{ActionContext, Behavior, Emission, Intrinsic, Schema, Signature};
 use serde_json::{Value, json};
 use wasmtime::{
@@ -42,6 +44,7 @@ struct Script {
     returns: Schema,
     attachment: Option<Arc<Attachment>>,
     tools: Arc<IndexMap<String, Tool>>,
+    agents: Arc<Agents>,
 }
 
 /// A run's state.
@@ -50,6 +53,7 @@ struct Guest {
     limits: StoreLimits,
     ctx: ActionContext,
     tools: Arc<IndexMap<String, Tool>>,
+    agents: Arc<Agents>,
     input: Vec<u8>,
     /// The answer to the script's last call, until it reads it.
     answer: Vec<u8>,
@@ -100,6 +104,7 @@ impl Intrinsic for Script {
                 limits: StoreLimitsBuilder::new().memory_size(MEMORY_LIMIT).build(),
                 ctx,
                 tools: self.tools.clone(),
+                agents: self.agents.clone(),
                 input: ascii_json(&input).into_bytes(),
                 answer: Vec::new(),
                 outcome: None,
@@ -157,28 +162,34 @@ impl Intrinsic for Script {
 /// linked world's profile's tools as `iv:world`.
 pub fn script(args: &Value, ctx: &LinkContext<'_>) -> anyhow::Result<Arc<dyn Intrinsic>> {
     let args: ScriptArgs = serde_json::from_value(args.clone())?;
-    let world = ctx
-        .worlds
-        .get(&args.world)
-        .ok_or_else(|| CallError::UnknownWorld(args.world.clone()))?;
-    let linked = world
-        .profiles
-        .get(&args.profile)
-        .ok_or_else(|| CallError::UnknownProfile {
-            world: args.world.clone(),
-            profile: args.profile.clone(),
-        })?;
+    let linked = match (&args.world, &args.profile) {
+        (Some(world), Some(profile)) => Some(
+            ctx.worlds
+                .get(world)
+                .ok_or_else(|| CallError::UnknownWorld(world.clone()))?
+                .profiles
+                .get(profile)
+                .ok_or_else(|| CallError::UnknownProfile {
+                    world: world.clone(),
+                    profile: profile.clone(),
+                })?,
+        ),
+        (None, None) => None,
+        _ => anyhow::bail!("a script names a world and a profile, or neither"),
+    };
     let mut tools = IndexMap::new();
-    for name in linked.selected() {
-        if let Some((spec, implementation)) = linked.tool(name) {
-            tools.insert(
-                name.to_owned(),
-                Tool {
-                    parameters: spec.parameters.schema.clone(),
-                    returns: spec.returns.clone(),
-                    implementation: implementation.clone(),
-                },
-            );
+    if let Some(linked) = linked {
+        for name in linked.selected() {
+            if let Some((spec, implementation)) = linked.tool(name) {
+                tools.insert(
+                    name.to_owned(),
+                    Tool {
+                        parameters: spec.parameters.schema.clone(),
+                        returns: spec.returns.clone(),
+                        implementation: implementation.clone(),
+                    },
+                );
+            }
         }
     }
     let toolchain = Toolchain::shared()?;
@@ -189,8 +200,9 @@ pub fn script(args: &Value, ctx: &LinkContext<'_>) -> anyhow::Result<Arc<dyn Int
         pre: linker(toolchain.guests())?.instantiate_pre(&module)?,
         input: args.input,
         returns: args.returns,
-        attachment: linked.attachment().cloned(),
+        attachment: linked.and_then(|linked| linked.attachment().cloned()),
         tools: Arc::new(tools),
+        agents: ctx.agents.clone(),
     }))
 }
 
@@ -217,8 +229,10 @@ fn linker(engine: &wasmtime::Engine) -> anyhow::Result<Linker<Guest>> {
             Box::new(async move {
                 let mut request = vec![0; len as usize];
                 memory(&mut caller)?.read(&caller, at as usize, &mut request)?;
-                let (ctx, tools) = (caller.data().ctx.clone(), caller.data().tools.clone());
-                let answer = match call(&ctx, &tools, &request).await {
+                let guest = caller.data();
+                let (ctx, tools, agents) =
+                    (guest.ctx.clone(), guest.tools.clone(), guest.agents.clone());
+                let answer = match call(&ctx, &tools, &agents, &request).await {
                     Ok(result) => format!("1{}", ascii_json(&result)),
                     Err(message) => format!("0{}", ascii_json(&Value::String(message))),
                 };
@@ -258,15 +272,25 @@ fn memory(caller: &mut Caller<'_, Guest>) -> wasmtime::Result<Memory> {
 }
 
 /// Answers a script's call: `{tool, args}` to the tool's result, checked
-/// against what its interface declares, or to an error's message.
+/// against what its interface declares, or to an error's message. Tool
+/// [`NEXT`](ivagent::NEXT) continues the intercepted call, with `args`, or
+/// the original arguments if they're `null`; the intercepted tool's stack
+/// checks what it takes and returns.
 async fn call(
     ctx: &ActionContext,
     tools: &IndexMap<String, Tool>,
+    agents: &Agents,
     request: &[u8],
 ) -> Result<Value, String> {
     let request: Value =
         serde_json::from_slice(request).map_err(|error| format!("a malformed call ({error})"))?;
     let name = request["tool"].as_str().unwrap_or_default();
+    if name == ivagent::NEXT {
+        let args = Some(request["args"].clone()).filter(|args| !args.is_null());
+        return middleware::next_call(agents, ctx, args)
+            .await
+            .map_err(|error| format!("{error:#}"));
+    }
     let tool = tools.get(name).ok_or_else(|| format!("no tool `{name}`"))?;
     let args = request["args"].clone();
     tool.parameters

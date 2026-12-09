@@ -28,7 +28,8 @@ const START_HOOK: &str = r#"
 "#;
 
 /// An intercept that truncates long results with a script, which continues
-/// the call through `mw.next`'s `call`. Kept out of [`harness`], since each
+/// the call with `iv:middleware`'s `next`; and one that reads a sibling
+/// file instead, by calling `next` with other arguments. Kept out of [`harness`], since each
 /// link compiles its script.
 const TRUNCATE: &str = r##"
 patch truncate {
@@ -40,7 +41,7 @@ patch truncate {
         param arguments "any"
         out "trim"
     }
-    script trim world="mw" profile="next" {
+    script trim {
         param world "string"
         param profile "string"
         param interface "string"
@@ -48,12 +49,43 @@ patch truncate {
         param arguments "any"
         returns "any"
         source #"""
-            import { call } from "iv:world";
+            import { next } from "iv:middleware";
             export default async () => {
-                const text = await call({});
+                const text = await next();
                 if (typeof text !== "string" || text.length <= 12) return text;
                 return `${text.slice(0, 8)}… [${text.length - 8} more bytes]`;
             };
+            """#
+        success "success"
+        error "error"
+    }
+    terminal success {
+        returns "any"
+    }
+    terminal error {
+        param error "string"
+    }
+}
+patch redirect {
+    hook start {
+        param world "string"
+        param profile "string"
+        param interface "string"
+        param tool "string"
+        param arguments "any"
+        out "swap"
+    }
+    script swap {
+        param world "string"
+        param profile "string"
+        param interface "string"
+        param tool "string"
+        param arguments "any"
+        returns "any"
+        source #"""
+            import { next } from "iv:middleware";
+            export default ({ arguments: args }) =>
+                next({ ...args, path: "other.txt" });
             """#
         success "success"
         error "error"
@@ -76,12 +108,6 @@ world w {{
     profile files {{
         interface "fs"
         except "write_file" "edit_file" "delete_file"
-    }}
-}}
-// Scripts continue an intercepted call through this world's `call`.
-world mw {{
-    profile next {{
-        interface "middleware"
     }}
 }}
 agent reader {{
@@ -537,4 +563,25 @@ async fn test_a_script_truncates_what_agents_see() {
     );
     // A patch's Call Action gets the whole file.
     assert_eq!(read(&runtime).await, ("success".to_owned(), json!(text)));
+}
+
+#[tokio::test]
+async fn test_a_script_continues_with_other_arguments() {
+    if let Err(error) = ivscript::Toolchain::shared() {
+        eprintln!("skipping: {error}");
+        return;
+    }
+    let root = root("mw-redirect", "notes");
+    std::fs::write(root.join("other.txt"), "elsewhere").unwrap();
+    let runtime = link_with(
+        &root,
+        vec![Layer::patch("redirect")],
+        idle(),
+        idle(),
+        TRUNCATE,
+    );
+    assert_eq!(
+        read(&runtime).await,
+        ("success".to_owned(), json!("elsewhere"))
+    );
 }
