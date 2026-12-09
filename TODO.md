@@ -86,18 +86,21 @@ the answer follows the arrow.
 
 ## Middleware
 
-- [x] Where it lives → the runner; link wraps declared tools, so Facilitators and Call Actions share a stack
-- [x] Ordering → phases (trace, review, transform), then listing order
-- [x] Typing → the stack's result must satisfy `returns`; model-facing text is shaped separately (`present`)
-- [ ] Export traces: an OTLP exporter (`tracing-opentelemetry`) in ivcli, and spans from the **Activation Log** for agents and patches
+- [x] Where it lives → the runner names intercepts; the patches they call are the image's
+- [x] Ordering → listing order, outermost first
+- [x] Disposition → none: the patch is the tool; `done` is the result, `error` a failure
+- [x] Typing → `done` must satisfy the tool's `returns`; `caller=` keeps model-only shaping (e.g. truncation) away from patches
+- [x] Recursion → an intercept skips calls from inside a call it started
+- [ ] Type an intercept pinned to one tool at link: its hook's `arguments` and `done` against that tool
+- [ ] `next.success` is `any`, so it can only feed `any` inputs; a projection node (or typing above) would let patches inspect results
+- [ ] Tracing: spans from the **Activation Log** (intercepts are root frames) and an OTLP exporter in ivcli, not a patch
   - [ ] Propagate `traceparent` to MCP servers in `_meta`
   - [ ] Provider spans (gen_ai conventions) around `complete`
-- [ ] Let an image require a stage, as it requires a provider slot (e.g. `review main`), so an unattended image won't link without review
+- [ ] Let an image require an intercept, as it requires a provider slot, so an unattended image won't link without review
 - [ ] Record a fingerprint of the runner's middleware on Root Frames, beside the image hash
-- [ ] Cache review verdicts (tool + arguments); record them in the log so resumed leaves don't re-ask
-- [ ] Summarization as a present-phase layer that calls an agent (needs an async `present`)
+- [ ] Cache approvals (tool + arguments); record them in the log so resumed leaves don't re-ask
 - [ ] Fold in other policy: Cached Action, budgets (turns, depth, tokens), retries, credential injection
-- [ ] Undeclared tools (a model's invented names): a dispatch phase in the Facilitator that repairs names before middleware
+- [ ] Undeclared tools (a model's invented names): a dispatch step in the Facilitator that repairs names before middleware
 
 ## Nits
 

@@ -1,277 +1,284 @@
-//! Middleware: runner layers between declared tools and their
-//! implementations, seen through Call Actions and Facilitators alike.
+//! Middleware: intercepts that call patches between declared tools and their
+//! implementations, seen through Call Actions and agents alike.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use indexmap::IndexMap;
 use iv_tests::{ScriptedProvider, scratch};
-use ivagent::middleware::{ALLOW, DENY};
-use ivagent::tools::patch::Agents;
 use ivagent::{
-    Agent, CALL, CallArgs, ERROR, Layer, LayerKind, LinkContext, Linked, LinkedWorld, MemoryStore,
-    Middleware, Next, Phase, ProviderPath, Proxy, REPLY, Registry, START, SUCCESS, Selector,
-    Services, Site, Stack, Truncate, Verdict, World,
+    Caller, Capability, Deployment, Layer, MemoryStore, Middleware, ProviderBinding, ProviderPath,
+    Registry, Runtime, START, Selector, Services, Site, ToolImpl, WorldConfig,
 };
-use ivconfig::Config;
-use ivcore::{
-    ActionContext, CallOptions, CallOutcome, Edge, IntrinsicRef, NodeSpec, Patch, PatchSpec, Schema,
-};
-use ivllm::{Message, ToolCall, ToolDefinition};
+use ivconfig::{Config, build};
+use ivcore::{ActionContext, CallOptions, CallOutcome};
+use ivllm::{Message, ToolCall};
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
-fn services() -> Services {
-    Services {
-        store: Arc::new(MemoryStore::default()),
-        events: broadcast::channel(16).0,
-        middleware: Arc::new([]),
-    }
-}
+/// The hook every intercepting patch here starts with.
+const START_HOOK: &str = r#"
+    hook start {
+        param world "string"
+        param profile "string"
+        param interface "string"
+        param tool "string"
+        param arguments "any"
+"#;
 
-/// Returns profile `files` of world `w`, a read-only `fs` rooted at `root`,
-/// wrapped in `layers`.
-fn files(root: &Path, layers: &[Layer], agents: &Arc<Agents>) -> Linked {
-    let config = Config::parse(
+fn harness() -> String {
+    format!(
         r#"
-world w {
-    profile files {
+provider main
+provider small
+world w {{
+    profile files {{
         interface "fs"
         except "write_file" "edit_file" "delete_file"
-    }
-}
-"#,
-        Path::new("iv.kdl"),
+    }}
+}}
+agent reader {{
+    provider "main"
+    using "w"
+    prompt "{{{{message}}}}"
+}}
+agent approver {{
+    provider "small"
+    world {{
+        profile files {{
+            interface "fs"
+            except "write_file" "edit_file" "delete_file"
+        }}
+    }}
+    prompt "May `{{{{tool}}}}` run?"
+    exit allow {{
+        description "Allows the call."
+    }}
+    exit deny {{
+        description "Denies the call."
+        param reason "string"
+    }}
+}}
+patch read {{
+    hook start {{
+        param path "string"
+        out "call"
+    }}
+    call call world="w" profile="files" tool="read_file" {{
+        success "done"
+        error "failed"
+    }}
+    terminal done {{
+        returns "string"
+    }}
+    terminal failed {{
+        param error "string"
+    }}
+}}
+patch pass {{
+    {START_HOOK}
+        out "next"
+    }}
+    next next {{
+        success "done"
+        error "error"
+    }}
+    terminal done {{
+        returns "any"
+    }}
+    terminal error {{
+        param error "string"
+    }}
+}}
+patch deny {{
+    {START_HOOK}
+        out "why"
+    }}
+    render why {{
+        field error "denied: {{{{tool}}}}"
+        out "error"
+    }}
+    terminal done {{
+        returns "any"
+    }}
+    terminal error {{
+        param error "string"
+    }}
+}}
+patch replace {{
+    {START_HOOK}
+        out "other"
+    }}
+    render other {{
+        field text "replaced"
+        out "done"
+    }}
+    terminal done {{
+        returns "any"
+    }}
+    terminal error {{
+        param error "string"
+    }}
+}}
+patch approve {{
+    {START_HOOK}
+        out "ask"
+    }}
+    render ask {{
+        field tool "{{{{tool}}}}"
+        out "approver"
+    }}
+    agent approver "approver" {{
+        allow "next"
+        deny "why"
+    }}
+    next next {{
+        success "done"
+        error "error"
+    }}
+    render why {{
+        field error "denied: {{{{reason}}}}"
+        out "error"
+    }}
+    terminal done {{
+        returns "any"
+    }}
+    terminal error {{
+        param error "string"
+    }}
+}}
+"#
     )
-    .unwrap();
-    let mut profile = config.worlds["w"]["files"].clone();
-    profile.config = json!({"root": root});
-    let mut linked = Registry::builtin()
-        .link_profile(&profile, Path::new("."))
-        .unwrap();
-    linked.wrap(&Stack::new(layers, agents), "w");
-    linked
-}
-
-fn no_agents() -> Arc<Agents> {
-    Arc::new(Agents::new(IndexMap::new()))
 }
 
 /// Returns a root holding `note.txt` with `text`.
-fn root(name: &str, text: &str) -> std::path::PathBuf {
+fn root(name: &str, text: &str) -> PathBuf {
     let root = scratch(name);
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("note.txt"), text).unwrap();
     root
 }
 
-/// Links `start → call → {success, error}`, calling `read_file` of
-/// `w.files`.
-fn call_patch(linked: Linked) -> Arc<Patch> {
-    let edge = |from: &str, output: &str, to: &str| Edge {
-        from: from.into(),
-        output: output.into(),
-        to: to.into(),
+/// Links the harness with `layers`, its worlds' `files` rooted at `root`,
+/// `main` and `small` scripted by the given providers.
+fn link(
+    root: &Path,
+    layers: Vec<Layer>,
+    main: Arc<ScriptedProvider>,
+    small: Arc<ScriptedProvider>,
+) -> Runtime {
+    let config = Config::parse(&harness(), Path::new("iv.kdl")).unwrap();
+    let binding = |provider: Arc<ScriptedProvider>| ProviderBinding {
+        provider,
+        path: ProviderPath::default(),
+        capabilities: [Capability::Tools, Capability::StructuredOutput]
+            .into_iter()
+            .collect(),
     };
-    let args = CallArgs {
-        world: "w".to_owned(),
-        profile: "files".to_owned(),
-        tool: "read_file".to_owned(),
-    };
-    let spec = PatchSpec {
-        name: "read".into(),
-        nodes: IndexMap::from([
-            (
-                "start".into(),
-                NodeSpec::Hook {
-                    schema: Schema::object([("path", Schema::string())]),
-                },
-            ),
-            (
-                "call".into(),
-                NodeSpec::Intrinsic(IntrinsicRef {
-                    name: CALL.to_owned(),
-                    args: serde_json::to_value(args).unwrap(),
-                }),
-            ),
-            (
-                SUCCESS.into(),
-                NodeSpec::Terminal {
-                    schema: Schema::any(),
-                },
-            ),
-            (
-                ERROR.into(),
-                NodeSpec::Terminal {
-                    schema: Schema::object([("error", Schema::string())]),
-                },
-            ),
-        ]),
-        edges: vec![
-            edge("start", "out", "call"),
-            edge("call", SUCCESS, SUCCESS),
-            edge("call", ERROR, ERROR),
-        ],
-    };
-    let worlds = IndexMap::from([(
-        "w".to_owned(),
-        LinkedWorld {
-            profiles: IndexMap::from([("files".to_owned(), linked)]),
-        },
-    )]);
-    let services = services();
-    let providers = IndexMap::new();
-    let agents = no_agents();
-    Registry::builtin()
-        .link_patch(
-            &spec,
-            &LinkContext {
-                services: &services,
-                providers: &providers,
-                worlds: &worlds,
-                agents: &agents,
-                image: None,
+    let providers = IndexMap::from([
+        ("main".to_owned(), binding(main)),
+        ("small".to_owned(), binding(small)),
+    ]);
+    let files = |world: &str| {
+        (
+            world.to_owned(),
+            WorldConfig {
+                profiles: IndexMap::from([("files".to_owned(), json!({"root": root}))]),
+                ..WorldConfig::default()
             },
         )
+    };
+    let worlds = IndexMap::from([files("w"), files("approver")]);
+    let services = Services {
+        store: Arc::new(MemoryStore::default()),
+        events: broadcast::channel(64).0,
+        middleware: layers.into(),
+    };
+    build(&config)
+        .unwrap()
+        .link(Deployment {
+            registry: &Registry::builtin(),
+            services: &services,
+            providers: &providers,
+            worlds: &worlds,
+            root,
+        })
         .unwrap()
 }
 
-async fn run(patch: &Arc<Patch>, input: Value) -> (String, Value) {
-    match ivcore::spawn(None)
-        .call(patch, START, input, CallOptions::default())
-        .unwrap()
-        .outcome()
-        .await
-    {
+fn idle() -> Arc<ScriptedProvider> {
+    Arc::new(ScriptedProvider::new([]))
+}
+
+/// Runs the `read` patch on `note.txt`.
+async fn read(runtime: &Runtime) -> (String, Value) {
+    outcome(
+        ivcore::spawn(None)
+            .call(
+                &runtime.patches["read"],
+                START,
+                json!({"path": "note.txt"}),
+                CallOptions::default(),
+            )
+            .unwrap()
+            .outcome()
+            .await,
+    )
+}
+
+fn outcome(outcome: CallOutcome) -> (String, Value) {
+    match outcome {
         CallOutcome::Returned { terminal, data } => (terminal.to_string(), data),
         other => panic!("{other:?}"),
     }
 }
 
-/// A proxy with a fixed verdict.
-struct Fixed(Verdict);
-
-#[async_trait]
-impl Proxy for Fixed {
-    async fn review(&self, _ctx: &ActionContext, _site: &Site, _arguments: &Value) -> Verdict {
-        self.0.clone()
-    }
-}
-
-#[tokio::test]
-async fn test_review_reaches_call_actions() {
-    let root = root("mw-deny", "secret");
-    let layers = [Layer::new(LayerKind::Proxy(Arc::new(Fixed(
-        Verdict::Deny("no reading".into()),
-    ))))];
-    let patch = call_patch(files(&root, &layers, &no_agents()));
-    let (terminal, data) = run(&patch, json!({"path": "note.txt"})).await;
-    assert_eq!(terminal, ERROR);
-    assert_eq!(data["error"], "denied: no reading");
-}
-
-#[tokio::test]
-async fn test_response_must_satisfy_the_declared_return() {
-    let root = root("mw-respond", "text");
-    let layers = [Layer::new(LayerKind::Proxy(Arc::new(Fixed(
-        Verdict::Respond(json!(42)),
-    ))))];
-    let patch = call_patch(files(&root, &layers, &no_agents()));
-    let (terminal, data) = run(&patch, json!({"path": "note.txt"})).await;
-    assert_eq!(terminal, ERROR);
-    assert!(
-        data["error"]
-            .as_str()
-            .unwrap()
-            .contains("returned a result its interface doesn't declare"),
-        "{data}"
-    );
-}
-
-#[tokio::test]
-async fn test_selectors_narrow_layers() {
-    let root = root("mw-select", "visible");
-    let mut layer = Layer::new(LayerKind::Proxy(Arc::new(Fixed(Verdict::Deny(
-        "elsewhere".into(),
-    )))));
-    layer.only.push(Selector {
-        world: Some("other".into()),
-        ..Selector::default()
-    });
-    let patch = call_patch(files(&root, &[layer], &no_agents()));
-    let (terminal, data) = run(&patch, json!({"path": "note.txt"})).await;
-    assert_eq!(terminal, SUCCESS);
-    assert_eq!(data, "visible");
-}
-
-/// Records when it runs.
-struct Record {
-    name: &'static str,
-    phase: Phase,
-    log: Arc<Mutex<Vec<&'static str>>>,
-}
-
-#[async_trait]
-impl Middleware for Record {
-    fn phase(&self) -> Phase {
-        self.phase
-    }
-
-    async fn invoke(
-        &self,
-        ctx: &ActionContext,
-        _site: &Site,
-        arguments: Value,
-        next: Next<'_>,
-    ) -> anyhow::Result<Value> {
-        self.log.lock().unwrap().push(self.name);
-        next.run(ctx, arguments).await
-    }
-}
-
-#[tokio::test]
-async fn test_layers_run_by_phase_then_listing() {
-    let root = root("mw-order", "x");
-    let log = Arc::new(Mutex::new(Vec::new()));
-    let layer = |name, phase| {
-        Layer::new(LayerKind::Custom(Arc::new(Record {
-            name,
-            phase,
-            log: log.clone(),
-        })))
-    };
-    let layers = [
-        layer("transform", Phase::Transform),
-        layer("review-1", Phase::Review),
-        layer("trace", Phase::Trace),
-        layer("review-2", Phase::Review),
-    ];
-    let patch = call_patch(files(&root, &layers, &no_agents()));
-    run(&patch, json!({"path": "note.txt"})).await;
-    assert_eq!(
-        *log.lock().unwrap(),
-        ["trace", "review-1", "review-2", "transform"]
-    );
-}
-
-fn read_call() -> Message {
+fn read_call(id: &str) -> Message {
     Message::Assistant {
         content: String::new(),
         reasoning: None,
         native: None,
         tool_calls: vec![ToolCall {
-            id: "call-1".to_owned(),
+            id: id.to_owned(),
             name: "read_file".to_owned(),
             arguments: json!({"path": "note.txt"}),
         }],
     }
 }
 
-/// Returns the content of the tool result the provider saw last.
+/// A provider for `reader` that reads `note.txt` once, then replies.
+fn reading() -> Arc<ScriptedProvider> {
+    Arc::new(ScriptedProvider::new([
+        read_call("call-1"),
+        Message::assistant("Read it."),
+    ]))
+}
+
+/// Runs `reader`, returning the tool result its provider saw.
+async fn read_with_agent(runtime: &Runtime, provider: &ScriptedProvider) -> String {
+    let (terminal, _) = outcome(
+        ivcore::spawn(None)
+            .call(
+                &runtime.agents["reader"],
+                START,
+                json!({"message": "read the note"}),
+                CallOptions::default(),
+            )
+            .unwrap()
+            .outcome()
+            .await,
+    );
+    assert_eq!(terminal, "reply");
+    tool_result(provider)
+}
+
+/// Returns the content of the first tool result in the last request
+/// `provider` saw.
 fn tool_result(provider: &ScriptedProvider) -> String {
-    let seen = provider.seen();
-    seen.last()
+    provider
+        .seen()
+        .last()
         .unwrap()
         .messages
         .iter()
@@ -282,102 +289,164 @@ fn tool_result(provider: &ScriptedProvider) -> String {
         .unwrap()
 }
 
-/// Runs an agent with `linked` as its world, calling `read_file` once.
-async fn read_with_agent(linked: &Linked) -> Arc<ScriptedProvider> {
-    let provider = Arc::new(ScriptedProvider::new([
-        read_call(),
-        Message::assistant("Read it."),
-    ]));
-    let patch = Agent {
-        name: "reader".to_owned(),
-        provider: provider.clone(),
-        system: String::new(),
-        prompt: "{{message}}".parse().unwrap(),
-        world: World {
-            profiles: vec![linked.instantiate(&ProviderPath::default()).unwrap()],
-        },
-        exits: Vec::new(),
-        max_turns: 4,
-    }
-    .build(services())
-    .unwrap();
-    let (terminal, _) = run(&patch, json!({"message": "read the note"})).await;
-    assert_eq!(terminal, REPLY);
-    provider
+#[tokio::test]
+async fn test_a_passing_intercept_is_invisible() {
+    let root = root("mw-pass", "hello");
+    let runtime = link(&root, vec![Layer::patch("pass")], idle(), idle());
+    assert_eq!(read(&runtime).await, ("done".to_owned(), json!("hello")));
 }
 
 #[tokio::test]
-async fn test_truncation_shapes_only_what_the_model_sees() {
-    let text = "a".repeat(40);
-    let root = root("mw-truncate", &text);
-    let layers = [Layer::new(LayerKind::Truncate(Truncate {
-        max_bytes: 20,
-        head: 5,
-        tail: 5,
-    }))];
-    let linked = files(&root, &layers, &no_agents());
-    let provider = read_with_agent(&linked).await;
+async fn test_an_intercept_can_decline_the_call() {
+    let root = root("mw-deny", "secret");
+    let reader = reading();
+    let runtime = link(&root, vec![Layer::patch("deny")], reader.clone(), idle());
     assert_eq!(
-        tool_result(&provider),
-        "aaaaa\n[… 30 bytes truncated …]\naaaaa"
+        read(&runtime).await,
+        ("failed".to_owned(), json!({"error": "denied: read_file"}))
     );
-    // A patch gets the whole, typed result.
-    let (terminal, data) = run(&call_patch(linked), json!({"path": "note.txt"})).await;
-    assert_eq!(terminal, SUCCESS);
-    assert_eq!(data, json!(text));
+    assert_eq!(
+        read_with_agent(&runtime, &reader).await,
+        "denied: read_file"
+    );
 }
 
 #[tokio::test]
-async fn test_an_agent_reviews_calls() {
-    let root = root("mw-agent", "secret");
-    let approver_provider = Arc::new(ScriptedProvider::new([
-        Message::assistant("Notes are private."),
+async fn test_a_replaced_result_must_satisfy_the_declared_return() {
+    let root = root("mw-replace", "text");
+    let runtime = link(&root, vec![Layer::patch("replace")], idle(), idle());
+    let (terminal, data) = read(&runtime).await;
+    assert_eq!(terminal, "failed");
+    assert!(
+        data["error"]
+            .as_str()
+            .unwrap()
+            .contains("returned a result its interface doesn't declare"),
+        "{data}"
+    );
+}
+
+#[tokio::test]
+async fn test_selectors_narrow_intercepts() {
+    let root = root("mw-select", "visible");
+    let elsewhere = Layer {
+        only: Selector {
+            world: Some("other".into()),
+            ..Selector::default()
+        },
+        ..Layer::patch("deny")
+    };
+    let runtime = link(&root, vec![elsewhere], idle(), idle());
+    assert_eq!(read(&runtime).await, ("done".to_owned(), json!("visible")));
+}
+
+#[tokio::test]
+async fn test_caller_splits_agents_from_patches() {
+    let root = root("mw-caller", "visible");
+    let patches_only = Layer {
+        only: Selector {
+            caller: Some(Caller::Patch),
+            ..Selector::default()
+        },
+        ..Layer::patch("deny")
+    };
+    let reader = reading();
+    let runtime = link(&root, vec![patches_only], reader.clone(), idle());
+    assert_eq!(read(&runtime).await.0, "failed");
+    assert_eq!(read_with_agent(&runtime, &reader).await, "visible");
+}
+
+#[tokio::test]
+async fn test_an_agent_approves_and_its_own_calls_pass() {
+    let root = root("mw-approve", "the note");
+    let reader = reading();
+    // The approver reads the file itself (its own call isn't sent back to
+    // it), then allows the reader's call.
+    let approver = Arc::new(ScriptedProvider::new([
+        read_call("look"),
+        Message::assistant("It's harmless."),
+        Message::assistant(r#"{"allow": {}}"#),
+    ]));
+    let runtime = link(
+        &root,
+        vec![Layer::patch("approve")],
+        reader.clone(),
+        approver.clone(),
+    );
+    assert_eq!(read_with_agent(&runtime, &reader).await, "the note");
+    let asked = &approver.seen()[0].messages;
+    assert!(
+        asked.iter().any(|message| matches!(
+            message,
+            Message::User { content, .. } if content == "May `read_file` run?"
+        )),
+        "{asked:?}"
+    );
+    assert_eq!(approver.seen()[1].messages.len(), 4);
+    assert!(
+        approver.seen()[1].messages.iter().any(
+            |message| matches!(message, Message::Tool { content, .. } if content == "the note")
+        ),
+        "the approver's own call went through"
+    );
+}
+
+#[tokio::test]
+async fn test_an_agent_can_decline() {
+    let root = root("mw-refuse", "the note");
+    let reader = reading();
+    let approver = Arc::new(ScriptedProvider::new([
+        Message::assistant("No."),
         Message::assistant(r#"{"deny": {"reason": "notes are private"}}"#),
     ]));
-    let approver = Agent {
-        name: "approver".to_owned(),
-        provider: approver_provider.clone(),
-        system: String::new(),
-        prompt: "May `{{tool}}` of `{{profile}}` in `{{world}}` run with {{arguments}}?"
-            .parse()
-            .unwrap(),
-        world: World::default(),
-        exits: vec![
-            ToolDefinition {
-                name: ALLOW.to_owned(),
-                description: "Allows the call.".to_owned(),
-                parameters: Schema::object(std::iter::empty::<(&str, Schema)>()),
-            },
-            ToolDefinition {
-                name: DENY.to_owned(),
-                description: "Denies the call.".to_owned(),
-                parameters: Schema::object([("reason", Schema::string())]),
-            },
-        ],
-        max_turns: 2,
-    }
-    .build(services())
-    .unwrap();
-    let agents = Arc::new(Agents::new(IndexMap::from([(
-        "approver".to_owned(),
-        approver.hook(&START.into()).unwrap().clone(),
-    )])));
-    agents.fill(IndexMap::from([("approver".to_owned(), approver)]));
-    let layers = [Layer::new(LayerKind::Review {
-        agent: "approver".into(),
-    })];
-    let provider = read_with_agent(&files(&root, &layers, &agents)).await;
-    assert_eq!(tool_result(&provider), "denied: notes are private");
-    let asked = &approver_provider.seen()[0].messages;
-    let prompt = asked
-        .iter()
-        .find_map(|message| match message {
-            Message::User { content, .. } => Some(content.clone()),
-            _ => None,
-        })
-        .unwrap();
-    assert_eq!(
-        prompt,
-        r#"May `read_file` of `files` in `w` run with {"path":"note.txt"}?"#
+    let runtime = link(
+        &root,
+        vec![Layer::patch("approve")],
+        reader.clone(),
+        approver,
     );
+    assert_eq!(
+        read_with_agent(&runtime, &reader).await,
+        "denied: notes are private"
+    );
+}
+
+/// Records when it runs.
+struct Record {
+    name: &'static str,
+    log: Arc<Mutex<Vec<&'static str>>>,
+}
+
+#[async_trait]
+impl Middleware for Record {
+    async fn invoke(
+        &self,
+        ctx: &ActionContext,
+        _site: &Site,
+        arguments: Value,
+        next: &Arc<dyn ToolImpl>,
+    ) -> anyhow::Result<Value> {
+        self.log.lock().unwrap().push(self.name);
+        next.invoke(ctx, arguments).await
+    }
+}
+
+#[tokio::test]
+async fn test_layers_wrap_in_listing_order() {
+    let root = root("mw-order", "x");
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let layer = |name| {
+        Layer::custom(Arc::new(Record {
+            name,
+            log: log.clone(),
+        }))
+    };
+    let runtime = link(
+        &root,
+        vec![layer("outer"), Layer::patch("pass"), layer("inner")],
+        idle(),
+        idle(),
+    );
+    read(&runtime).await;
+    assert_eq!(*log.lock().unwrap(), ["outer", "inner"]);
 }

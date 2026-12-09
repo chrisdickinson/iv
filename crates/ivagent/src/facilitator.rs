@@ -430,14 +430,9 @@ impl Facilitator {
         let Some(implementation) = self.binding.get(&call.name) else {
             return ToolResult::error(format!("tool `{}` has no implementation", call.name));
         };
-        // Review, tracing and the like are middleware, linked into the
-        // implementation; so is shaping what the model sees of the result.
+        // Intercepts are middleware, linked into the implementation.
         match implementation.invoke(ctx, call.arguments.clone()).await {
-            Ok(value) => {
-                let mut result = ToolResult::ok(value);
-                result.content = implementation.present(result.content);
-                result
-            }
+            Ok(value) => ToolResult::ok(value),
             Err(error) => ToolResult::error(format!("{error:#}")),
         }
     }

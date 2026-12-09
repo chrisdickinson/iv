@@ -178,3 +178,16 @@ interface nvim {
         returns "any"
     }
 }
+
+// Inside a patch an `intercept` calls, `call` continues the intercepted call:
+// to the next intercept, and finally the tool. Other callers get an error.
+interface middleware {
+    binding
+    config
+    instructions "`{{tool.call}}` continues the tool call you're handling, with the arguments you give it, and returns its result."
+    tool call {
+        description "Continues the intercepted tool call with `arguments` and returns its result."
+        param arguments "any" optional=#true description="Changed arguments to call the tool with; the original ones if omitted."
+        returns "any"
+    }
+}

@@ -29,7 +29,7 @@ use ivagent::mcp::oauth::Browser;
 use ivagent::mcp::{McpServer, Transport};
 use ivagent::{
     AgentSpec, CALL, CallArgs, Capability, Deployment, ExitSpec, Image, ImageAgent, ImageProfile,
-    Interface, LinkFailure, OBJECT, ObjectArgs, ProfileSpec, ProviderBinding, ProviderPath,
+    Interface, LinkFailure, NEXT, OBJECT, ObjectArgs, ProfileSpec, ProviderBinding, ProviderPath,
     Registry, Runtime, SCRIPT, START, ScriptArgs, Services, Slot, Template, Text, Trigger,
     TriggerError, TriggerSpec, WorldConfig,
 };
@@ -81,6 +81,8 @@ pub enum PatchNode {
     Render(ObjectArgs),
     /// Runs an agent, by name; its outputs are its exits.
     Agent(String),
+    /// Continues the call an intercepting patch is handling.
+    Next,
     Wait,
     Select,
 }
@@ -122,6 +124,7 @@ impl PatchConfig {
                         patch: agents[agent].patch(),
                         hook: START.into(),
                     },
+                    PatchNode::Next => intrinsic(NEXT, serde_json::json!({})),
                     PatchNode::Wait => NodeSpec::Wait,
                     PatchNode::Select => NodeSpec::Select,
                 };
@@ -665,8 +668,8 @@ mod tests {
     use std::sync::Arc;
 
     use ivagent::{
-        Capability, Image, ImageError, LayerKind, LinkProblem, MemoryStore, ProviderPath, Registry,
-        SCRIPT, ScriptArgs, Selector, Services, Truncate, World, tools,
+        Caller, Capability, Image, ImageError, LayerKind, LinkProblem, MemoryStore, ProviderPath,
+        Registry, SCRIPT, ScriptArgs, Selector, Services, World, tools,
     };
     use serde_json::{Value, json};
 
@@ -1347,7 +1350,7 @@ patch p {{
             (
                 r#"patch p { hook a; loop b }"#,
                 "line 11: patch `p` has unknown node kind `loop` (expected hook, terminal, \
-                 call, script, render, agent, wait or select)",
+                 call, next, script, render, agent, wait or select)",
             ),
         ];
         for (patch, expected) in cases {
@@ -3030,7 +3033,7 @@ agent z {
 
     // MARK: Middleware
 
-    const REVIEWED: &str = r#"
+    const INTERCEPTED: &str = r#"
 provider local
 world code {
     profile time
@@ -3039,20 +3042,38 @@ agent assistant {
     provider "local"
     using "code"
 }
-agent approver {
-    provider "local"
-    prompt "May `{{tool}}` of `{{profile}}` in `{{world}}` run with {{arguments}}?"
-    exit allow {
-        description "Allows the call."
+patch pass {
+    hook start {
+        param world "string"
+        param profile "string"
+        param interface "string"
+        param tool "string"
+        param arguments "any"
+        out "next"
     }
-    exit deny {
-        description "Denies the call."
-        param reason "string"
+    next next {
+        success "done"
+        error "error"
+    }
+    terminal done {
+        returns "any"
+    }
+    terminal error {
+        param error "string"
+    }
+}
+patch narrow {
+    hook start {
+        param path "string"
+        out "done"
+    }
+    terminal done {
+        param path "string"
     }
 }
 "#;
 
-    fn reviewed_runner(middleware: &str) -> RunnerConfig {
+    fn intercepted_runner(middleware: &str) -> RunnerConfig {
         RunnerConfig::parse(
             &format!(
                 r#"
@@ -3087,77 +3108,78 @@ provider local {{
     }
 
     #[test]
-    fn test_runner_parses_middleware_in_order() {
-        let runner = reviewed_runner(
+    fn test_runner_parses_intercepts_in_order() {
+        let runner = intercepted_runner(
             r#"
 middleware {
-    truncate {
-        max_bytes 100
-        only world="code"
-    }
-    review {
-        agent "approver"
-        only world="code" profile="time"
-        only tool="now"
-    }
-    trace
+    intercept world="code" interface="fs" invoke="approve"
+    intercept caller="agent" invoke="truncate"
+    intercept invoke="pass"
 }
 "#,
         );
-        let layers: Vec<_> = runner.middleware.iter().map(|layer| layer.name()).collect();
-        assert_eq!(layers, ["truncate", "review", "trace"]);
-        assert!(matches!(
-            &runner.middleware[0].kind,
-            LayerKind::Truncate(Truncate {
-                max_bytes: 100,
-                head: 12_000,
-                tail: 2_000
+        let patches: Vec<_> = runner
+            .middleware
+            .iter()
+            .map(|layer| match &layer.kind {
+                LayerKind::Patch(patch) => patch.as_str(),
+                LayerKind::Custom(_) => "custom",
             })
-        ));
-        assert_eq!(runner.middleware[1].only.len(), 2);
+            .collect();
+        assert_eq!(patches, ["approve", "truncate", "pass"]);
         assert_eq!(
-            runner.middleware[1].only[0],
+            runner.middleware[0].only,
             Selector {
                 world: Some("code".into()),
-                profile: Some("time".into()),
-                tool: None,
+                interface: Some("fs".into()),
+                ..Selector::default()
             }
         );
-        assert!(runner.middleware[2].only.is_empty());
+        assert_eq!(runner.middleware[1].only.caller, Some(Caller::Agent));
+        assert_eq!(runner.middleware[2].only, Selector::default());
     }
 
     #[test]
-    fn test_runner_rejects_unknown_middleware() {
-        let error = RunnerConfig::parse("middleware {\n    cache\n}\n", Path::new("runner.kdl"))
-            .unwrap_err();
+    fn test_runner_rejects_bad_intercepts() {
+        let error = |middleware: &str| {
+            RunnerConfig::parse(middleware, Path::new("runner.kdl"))
+                .unwrap_err()
+                .to_string()
+        };
         assert!(
-            error.to_string().contains("unknown middleware `cache`"),
-            "{error}"
+            error("middleware {\n    trace\n}\n").contains("unknown child `trace`"),
+            "bad child"
+        );
+        assert!(
+            error("middleware {\n    intercept world=\"w\"\n}\n").contains("needs `invoke=`"),
+            "no invoke"
+        );
+        assert!(
+            error("middleware {\n    intercept caller=\"robot\" invoke=\"p\"\n}\n")
+                .contains("not `robot`"),
+            "bad caller"
         );
     }
 
     #[test]
-    fn test_review_links_with_a_reviewing_agent() {
-        let runner =
-            reviewed_runner("middleware {\n    review {\n        agent \"approver\"\n    }\n}\n");
-        assert_eq!(link_problems(REVIEWED, &runner), Vec::<String>::new());
+    fn test_intercept_links_with_a_patch() {
+        let runner = intercepted_runner("middleware {\n    intercept invoke=\"pass\"\n}\n");
+        assert_eq!(link_problems(INTERCEPTED, &runner), Vec::<String>::new());
     }
 
     #[test]
-    fn test_review_requires_its_agent_and_exits() {
-        let runner = reviewed_runner(
-            "middleware {\n    review {\n        agent \"assistant\"\n    }\n    review {\n        agent \"nobody\"\n    }\n}\n",
+    fn test_intercept_requires_its_patch_shape() {
+        let runner = intercepted_runner(
+            "middleware {\n    intercept invoke=\"narrow\"\n    intercept invoke=\"nobody\"\n}\n",
         );
         assert_eq!(
-            link_problems(REVIEWED, &runner),
+            link_problems(INTERCEPTED, &runner),
             [
-                "middleware `review`: agent `assistant` can't take a review `{world, profile, \
-                 tool, arguments}` (at `$`: missing required property `message`)",
-                "middleware `review`: agent `assistant` has no `allow` exit",
-                "middleware `review`: agent `assistant` has no `deny` exit",
-                "middleware `review`: agent `assistant` would review its own calls: the layer \
-                 covers profile `time` of its world `code`",
-                "middleware `review`: agent `nobody` isn't in the image",
+                "intercept `narrow`: hook `start` can't take an intercepted call `{world, \
+                 profile, interface, tool, arguments}` (at `$`: missing required property \
+                 `path`)",
+                "intercept `narrow`: its terminals must be `done` and `error`; it has `done`",
+                "intercept `nobody`: the image has no such patch",
             ]
         );
     }

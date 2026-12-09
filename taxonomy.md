@@ -233,8 +233,9 @@ result, typed by what the interface declares the tool returns, and `error`,
 carrying `{error}` when the invocation fails or returns something its
 declaration doesn't allow. A failed invocation is therefore not a failure of
 the call, and a patch may handle it.
-No **Proxy** reviews the call: it was written into the patch, not chosen by a
-model. A remote profile attaches first, and an attach failure fails the call,
+The runner's **Middleware** applies to it as to a model's calls, unless an
+intercept selects only agents (`caller="agent"`). A remote profile attaches
+first, and an attach failure fails the call,
 as it would for a **Facilitator**.
 
 ---
@@ -328,9 +329,7 @@ Unknown tools, invalid arguments, denied calls, and failed invocations are all
 sent back as error results; none of them fails the Facilitator. A conversation
 that does not quiesce within a turn limit does fail it.
 
-Review, tracing, and the like reach it as **Middleware** linked into its
-world binding; it also lets middleware shape the text of each successful
-result before the model sees it.
+Intercepts reach it as **Middleware** linked into its world binding.
 
 ---
 
@@ -452,26 +451,32 @@ conversation.
 
 ## Middleware
 
-A layer the **Runner** puts between an image's declared tools and their
-implementations. Each is a catch-all over declared tools: it sees every
-invocation of every tool its selector covers (`only world=… profile=…
-tool=…`; with none, every tool), whatever the interface. **Link** wraps each
-profile's implementations in the layers covering them, so a Facilitator and
-a **Call Action** see the same stack.
+Patches the **Runner** puts between an image's declared tools and their
+implementations. An `intercept` selects invocations (`world=`, `profile=`,
+`interface=`, `tool=`, and `caller=`, "agent" or "patch"; unset matches
+anything) and `invoke=`s a patch of the image instead of the tool. **Link**
+wraps each profile's implementations in the intercepts covering them, so a
+Facilitator and a **Call Action** see the same stack; intercepts wrap in the
+order the runner lists them, outermost first.
 
-Layers run in phase order (trace, review, transform), then in the order the
-runner lists them, so tracing sees denials and review sees arguments before
-any transform. Layers are type-preserving: what the stack returns must
-satisfy the tool's declared `returns`, or the invocation fails, so a layer
-can't break a typed edge. A layer may also shape the text of a successful
-result before the model sees it (e.g. truncation); patches never see that
-text, so it needn't preserve the type.
+The patch's `start` hook receives `{world, profile, interface, tool,
+arguments}`. Its terminals are `done` and `error`: whatever reaches `done`
+is the tool's result, and reaching `error` (`{error}`) fails the invocation,
+as does exhaustion or a failed action. Inside, a `next` node continues the
+intercepted call, to the next intercept and finally the tool, with its
+input's `arguments`, or the original ones; an agent in the patch does the
+same with the `middleware` interface's `call` tool. So the patch may pass
+the call through, change its arguments, decline it, or change or replace
+its result, and none of that is visible to the caller. The continuation
+runs in the intercepted call's context.
 
-A review layer may name an agent of the image, which receives `{world,
-profile, tool, arguments}` (`arguments` as JSON text) and exits `allow` or
-`deny {reason}`. Each review is its own Root Frame. Link fails if the agent
-is missing, can't take that input, lacks either exit, or has a profile the
-layer covers, since it would review its own calls.
+Whatever reaches `done` must satisfy the tool's declared `returns`, or the
+invocation fails, so an intercept can't break a typed edge. An intercept
+doesn't apply to calls made from inside a call it started (Root Frames
+inherit this from the tool calls that start them), so an approving agent's
+own tools aren't sent back to it. Link fails if an intercept's patch is
+missing, its `start` hook can't take that input, or its terminals aren't
+exactly `done` and `error`.
 
 Middleware can't add tools to a World Spec: a tool the model can see is the
 definition's to declare.
@@ -541,16 +546,6 @@ An agent names a provider slot, not a provider. The **Image** records what
 each slot requires: tools, for an agent with any, and structured output, for
 an agent with exits. The **Runner** fills each slot with a provider, a
 provider path, and the capabilities it declares.
-
----
-
-## Proxy
-
-A review-phase **Middleware**.
-
-Invoked with the invocation's site (world, profile, tool) and its arguments.
-It may allow, disallow, or return its own result, which must satisfy the
-tool's declared `returns`.
 
 ---
 
@@ -731,8 +726,8 @@ Server-provided tool implementations.
 ## Tool Invocation
 
 A tool invocation may succeed, returning a value, or fail for a number of
-reasons, returning an error. A review **Middleware** may not have allowed
-it, or the tool implementation may have failed.
+reasons, returning an error. An intercepting **Middleware** may have
+declined it, or the tool implementation may have failed.
 
 ---
 

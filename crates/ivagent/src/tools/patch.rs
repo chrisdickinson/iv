@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 
 use crate::agent::START;
 use crate::interface::{Factory, Provided, Request};
+use crate::middleware::Pending;
 use crate::world::{Tool, ToolImpl, ToolProfile};
 
 /// How deep agents may call agents, counting the outermost call as 1.
@@ -109,16 +110,38 @@ fn single(
     }
 }
 
-/// A runtime's agents, for the tools that call them. Their entry hooks are
-/// known before linking; their patches are filled once every agent links.
+/// A runtime's agents and patches, for the tools and intercepts that call
+/// them. Agents' entry hooks are known before linking; the patches are
+/// filled once everything links.
 ///
 /// Agents that call each other hold this table and it holds them, so a
 /// runtime's patches live as long as the process: runtimes are linked once.
 pub struct Agents {
     hooks: IndexMap<String, Schema>,
     patches: OnceLock<IndexMap<String, Arc<Patch>>>,
-    /// The depth of each running agent call, by its root frame.
-    depths: Mutex<HashMap<RecordId, usize>>,
+    /// The image's named patches, which intercepts call.
+    named: OnceLock<IndexMap<String, Arc<Patch>>>,
+    /// What each running root frame inherited from the call that started
+    /// it, by its root frame.
+    frames: Mutex<HashMap<RecordId, Frame>>,
+}
+
+/// What a root frame inherits from the tool call that started it.
+#[derive(Clone)]
+pub(crate) struct Frame {
+    /// How many agents deep it runs, counting the outermost call as 1.
+    pub(crate) depth: usize,
+    /// The intercepted calls it's inside, innermost last.
+    pub(crate) intercepts: Vec<Arc<Pending>>,
+}
+
+impl Default for Frame {
+    fn default() -> Self {
+        Self {
+            depth: 1,
+            intercepts: Vec::new(),
+        }
+    }
 }
 
 impl Agents {
@@ -127,13 +150,19 @@ impl Agents {
         Self {
             hooks,
             patches: OnceLock::new(),
-            depths: Mutex::default(),
+            named: OnceLock::new(),
+            frames: Mutex::default(),
         }
     }
 
-    /// Fills the table. Later calls are ignored.
+    /// Fills the table of agents. Later calls are ignored.
     pub fn fill(&self, patches: IndexMap<String, Arc<Patch>>) {
         let _ = self.patches.set(patches);
+    }
+
+    /// Fills the table of named patches. Later calls are ignored.
+    pub fn fill_patches(&self, patches: IndexMap<String, Arc<Patch>>) {
+        let _ = self.named.set(patches);
     }
 
     fn patch(&self, agent: &str) -> anyhow::Result<&Arc<Patch>> {
@@ -143,10 +172,41 @@ impl Agents {
             .ok_or_else(|| anyhow::anyhow!("agent `{agent}` isn't linked"))
     }
 
-    fn depths(&self) -> std::sync::MutexGuard<'_, HashMap<RecordId, usize>> {
-        self.depths
+    pub(crate) fn named_patch(&self, name: &str) -> anyhow::Result<Arc<Patch>> {
+        self.named
+            .get()
+            .and_then(|patches| patches.get(name))
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("patch `{name}` isn't linked"))
+    }
+
+    fn frames(&self) -> std::sync::MutexGuard<'_, HashMap<RecordId, Frame>> {
+        self.frames
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Returns what the root frame `root` inherited.
+    pub(crate) fn frame(&self, root: RecordId) -> Frame {
+        self.frames().get(&root).cloned().unwrap_or_default()
+    }
+
+    /// Records what `root` inherits until the guard drops.
+    pub(crate) fn enter(&self, root: RecordId, frame: Frame) -> FrameGuard<'_> {
+        self.frames().insert(root, frame);
+        FrameGuard { agents: self, root }
+    }
+}
+
+/// Forgets what a root frame inherited when its call ends.
+pub(crate) struct FrameGuard<'a> {
+    agents: &'a Agents,
+    root: RecordId,
+}
+
+impl Drop for FrameGuard<'_> {
+    fn drop(&mut self) {
+        self.agents.frames().remove(&self.root);
     }
 }
 
@@ -163,15 +223,17 @@ struct PatchTool {
 #[async_trait]
 impl ToolImpl for PatchTool {
     async fn invoke(&self, ctx: &ActionContext, arguments: Value) -> anyhow::Result<Value> {
-        let (patch, depth) = match &self.target {
+        let (patch, frame) = match &self.target {
             Target::Patch(patch) => (patch, None),
             Target::Agent { agents, agent } => {
-                let depth = agents.depths().get(&ctx.root).copied().unwrap_or(1) + 1;
+                let mut frame = agents.frame(ctx.root);
+                frame.depth += 1;
                 anyhow::ensure!(
-                    depth <= MAX_DEPTH,
-                    "`{agent}` would run {depth} agents deep; the limit is {MAX_DEPTH}"
+                    frame.depth <= MAX_DEPTH,
+                    "`{agent}` would run {} agents deep; the limit is {MAX_DEPTH}",
+                    frame.depth
                 );
-                (agents.patch(agent)?, Some((agents, depth)))
+                (agents.patch(agent)?, Some((agents, frame)))
             }
         };
         let options = CallOptions {
@@ -181,20 +243,11 @@ impl ToolImpl for PatchTool {
         let call = ctx
             .harness
             .call(patch, self.hook.clone(), arguments, options)?;
-        let _depth = depth.map(|(agents, depth)| {
-            agents.depths().insert(call.root, depth);
-            Depth {
-                agents,
-                root: call.root,
-            }
-        });
+        let _frame = frame.map(|(agents, frame)| agents.enter(call.root, frame));
         // Root frames are independent of their callers. Propagate
         // cancellation ourselves, so an abandoned tool call does not leave
         // its patch running.
-        let guard = CancelOnDrop {
-            harness: &ctx.harness,
-            root: Some(call.root),
-        };
+        let guard = CancelOnDrop::new(&ctx.harness, call.root);
         let outcome = call.outcome().await;
         guard.disarm();
         match outcome {
@@ -211,25 +264,20 @@ impl ToolImpl for PatchTool {
     }
 }
 
-/// Forgets a call's depth when it ends.
-struct Depth<'a> {
-    agents: &'a Agents,
-    root: RecordId,
-}
-
-impl Drop for Depth<'_> {
-    fn drop(&mut self) {
-        self.agents.depths().remove(&self.root);
-    }
-}
-
-struct CancelOnDrop<'a> {
+pub(crate) struct CancelOnDrop<'a> {
     harness: &'a HarnessHandle,
     root: Option<RecordId>,
 }
 
-impl CancelOnDrop<'_> {
-    fn disarm(mut self) {
+impl<'a> CancelOnDrop<'a> {
+    pub(crate) fn new(harness: &'a HarnessHandle, root: RecordId) -> Self {
+        Self {
+            harness,
+            root: Some(root),
+        }
+    }
+
+    pub(crate) fn disarm(mut self) {
         self.root = None;
     }
 }

@@ -18,6 +18,7 @@ use crate::attach::Remote;
 use crate::call::{self, CALL};
 use crate::image::Capability;
 use crate::interface::{Factory, Linked, ProfileError, ProfileSpec};
+use crate::middleware::{self, MIDDLEWARE_INTERFACE, MiddlewareFactory, NEXT};
 use crate::object::{self, OBJECT};
 use crate::text::ProviderPath;
 use crate::tools;
@@ -126,6 +127,7 @@ impl Registry {
             .register_intrinsic(RENDER, agent::render)
             .register_intrinsic(FACILITATOR, agent::facilitator)
             .register_intrinsic(CALL, call::call)
+            .register_intrinsic(NEXT, middleware::next)
             .register_intrinsic(OBJECT, object::object);
         registry
     }
@@ -187,6 +189,15 @@ impl Registry {
         agents: &Arc<Agents>,
     ) -> Result<Linked, ProfileError> {
         let interface = &profile.interface.name;
+        if interface == MIDDLEWARE_INTERFACE && !self.remotes.contains_key(interface) {
+            return Linked::link(
+                &MiddlewareFactory {
+                    agents: agents.clone(),
+                },
+                profile,
+                base,
+            );
+        }
         match interface.strip_prefix(AGENT_INTERFACE) {
             Some(agent) if !self.remotes.contains_key(interface) => Linked::link(
                 &AgentFactory {
