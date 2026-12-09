@@ -110,8 +110,10 @@ provider main {
 // text`) or with keys, which pass the prompt's contents. The hook takes
 // `{text}`, or an object with one string property. `hook` defaults to the
 // patch's only hook, or an agent's `start`. `into` says where the result
-// goes: "input" (the prompt, in place of the text it took, or else at the
-// cursor), "send" (as your message), or "note" (the transcript; the default).
+// goes: "input" (the prompt, at the cursor), "replace" (the prompt, in place
+// of the text it took, unless that changed), "send" (as your message), or
+// "note" (the transcript; the default). Only a result through the patch's
+// first terminal is delivered; another (e.g. `failed`) shows as an error.
 // Keys need `ctrl-` or `alt-` (or are `f3` to `f24`), and can't be ones the
 // TUI uses; F1 lists triggers.
 //
@@ -119,8 +121,22 @@ provider main {
 //     patch "tidy"
 //     command "/tidy"
 //     keys "ctrl-alt-t"
-//     into "input"
+//     into "replace"
 // }
+
+// Dictation into the prompt, with iv-voice (`just voice` builds it; macOS 26
+// or later). It's spawned when first used: the first time, macOS asks to let
+// your terminal use the microphone.
+implement voice {
+    command "target/iv-voice"
+}
+
+trigger voice {
+    patch "voice"
+    command "/voice"
+    keys "alt-v"
+    into "input"
+}
 
 // An MCP server can implement an interface in place of the built-in one, in
 // every world (or one profile of one world, with `implement <profile>` in its

@@ -61,6 +61,28 @@ world code {
     agent "researcher"
 }
 
+// Dictation: iv-voice (utils/iv-voice, built with `just voice`) listens on
+// the microphone until you pause, and transcribes on the Mac. runner.kdl
+// implements it, and binds the `voice` patch below to Alt+V.
+// The tools of mcp `target/iv-voice`, from `ivcli import voice`; run it again to update them.
+interface voice {
+    tool transcribe {
+        description "Listens on the microphone until the speaker pauses, then returns what they said, transcribed on this Mac."
+        param max_seconds "number" optional=#true description="The most to record; 30 by default."
+        param silence_seconds "number" optional=#true description="How long a pause after speech ends the recording; 1.5 by default."
+        param locale "string" optional=#true description="The language spoken, e.g. en-US; the system's by default."
+        returns "object" {
+            param text "string" description="What was said."
+        }
+    }
+}
+
+world voice {
+    profile mic {
+        interface "voice"
+    }
+}
+
 // MARK: Agents
 // Agents call each other by name, so they may call each other in cycles,
 // themselves included.
@@ -181,3 +203,25 @@ agent researcher {
 //         param error "string"
 //     }
 // }
+
+// Dictates into the TUI's prompt: runner.kdl's `trigger voice` calls it,
+// with the prompt's text, which listening doesn't need.
+patch voice {
+    hook start {
+        param text "string"
+        out "options"
+    }
+    render options {
+        out "listen"
+    }
+    call listen world="voice" profile="mic" tool="transcribe" {
+        success "done"
+        error "failed"
+    }
+    terminal done {
+        param text "string"
+    }
+    terminal failed {
+        param error "string"
+    }
+}

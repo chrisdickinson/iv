@@ -34,8 +34,11 @@ pub struct TriggerSpec {
 /// Where a trigger's result goes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Delivery {
-    /// Into the prompt, at the cursor, to edit before sending.
+    /// Into the prompt, at the cursor, to edit before sending: dictation.
     Input,
+    /// In place of the prompt the trigger took, to edit before sending: a
+    /// rewrite. If the prompt changed meanwhile, at the cursor.
+    Replace,
     /// Sent as the user's message.
     Send,
     /// Shown in the transcript.
@@ -49,10 +52,11 @@ impl FromStr for Delivery {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "input" => Ok(Self::Input),
+            "replace" => Ok(Self::Replace),
             "send" => Ok(Self::Send),
             "note" => Ok(Self::Note),
             other => Err(format!(
-                "`into` must be \"input\", \"send\" or \"note\", not `{other}`"
+                "`into` must be \"input\", \"replace\", \"send\" or \"note\", not `{other}`"
             )),
         }
     }
@@ -341,6 +345,7 @@ mod tests {
         assert!("alt-alt-v".parse::<Keys>().is_err());
         assert!("hyper-v".parse::<Keys>().is_err());
         assert!("f99".parse::<Keys>().is_err());
+        assert_eq!("replace".parse(), Ok(Delivery::Replace));
     }
 
     #[test]
