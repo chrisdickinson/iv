@@ -651,13 +651,43 @@ fn is_provider_key(key: &str) -> bool {
 }
 
 impl Source<'_> {
-    /// Parses a list of capabilities, a slot's `requires` or a provider's
-    /// `capabilities`, in any mix of three forms: arguments for those without
-    /// a value (`capabilities "tools" "image"`), properties for those with one
-    /// (`context_size=32768`), and children (`capabilities { image;
-    /// context_size 32768 }`).
-    fn capabilities(&self, node: &KdlNode, owner: &str) -> Result<Vec<Capability>, ConfigError> {
+    /// Parses a list of capabilities, a slot's `capabilities` (what it
+    /// requires) or a runner's provider's (what it declares), in any mix of
+    /// three forms: arguments for those without a value (`capabilities "tools"
+    /// "image"`), properties for those with one (`context_size=32768`), and
+    /// children (`capabilities { image; context_size 32768 }`). A slot names
+    /// its least context size `context_size_request`; a provider declares its
+    /// window as `context_size`.
+    fn capabilities(
+        &self,
+        node: &KdlNode,
+        owner: &str,
+        slot: bool,
+    ) -> Result<Vec<Capability>, ConfigError> {
         let parse = |at: &KdlNode, name: &str, value: Option<&KdlValue>| {
+            let name = match (slot, name) {
+                (true, "context_size_request") => "context_size",
+                (true, "context_size") => {
+                    return Err(self.error(
+                        at,
+                        format!(
+                            "{owner}: a slot asks for a context size with \
+                             `context_size_request`; `context_size` is what a runner's provider \
+                             declares"
+                        ),
+                    ));
+                }
+                (false, "context_size_request") => {
+                    return Err(self.error(
+                        at,
+                        format!(
+                            "{owner}: `context_size_request` is a slot's, in iv.kdl; a provider \
+                             declares its window with `context_size`"
+                        ),
+                    ));
+                }
+                (_, name) => name,
+            };
             let value =
                 match value {
                     None => None,
@@ -707,9 +737,10 @@ impl Source<'_> {
         let mut requires = Vec::new();
         for child in node.iter_children() {
             match child.name().value() {
-                "requires" => {
+                // `requires` is the older spelling.
+                "capabilities" | "requires" => {
                     for capability in
-                        self.capabilities(child, &format!("provider slot `{name}`"))?
+                        self.capabilities(child, &format!("provider slot `{name}`"), true)?
                     {
                         requires.push(Requirement {
                             capability,
@@ -877,7 +908,7 @@ impl Source<'_> {
         let mut capabilities = IndexSet::new();
         if let Some(child) = self.child(node, "capabilities")? {
             let owner = format!("provider `{name}`");
-            for capability in self.capabilities(child, &owner)? {
+            for capability in self.capabilities(child, &owner, false)? {
                 if let Capability::ContextSize(_) = capability
                     && capabilities
                         .iter()
