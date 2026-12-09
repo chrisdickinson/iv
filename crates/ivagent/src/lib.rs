@@ -13,6 +13,7 @@ pub mod image;
 pub mod interface;
 pub mod link;
 pub mod mcp;
+pub mod middleware;
 pub mod object;
 pub mod script;
 pub mod store;
@@ -37,6 +38,7 @@ pub use interface::{
     ToolSpec,
 };
 pub use link::{IntrinsicFactory, LinkContext, LinkedWorld, ProviderBinding, Registry};
+pub use middleware::{Layer, LayerKind, Middleware, Next, Phase, Selector, Site, Stack, Truncate};
 pub use object::{OBJECT, ObjectArgs};
 pub use script::{SCRIPT, ScriptArgs};
 pub use store::{AgentEvent, ConversationStore, Entry, MemoryStore, NewConversation, Session};
@@ -50,5 +52,7 @@ pub use world::{AllowAll, Proxy, Tool, ToolImpl, ToolProfile, Verdict, World};
 pub struct Services {
     pub store: Arc<dyn ConversationStore>,
     pub events: broadcast::Sender<AgentEvent>,
-    pub proxy: Arc<dyn Proxy>,
+    /// The runner's middleware, in the order it lists them; linking wraps
+    /// each profile's tools in the layers covering them.
+    pub middleware: Arc<[Layer]>,
 }

@@ -10,8 +10,7 @@ use indexmap::IndexMap;
 use iv_tests::scratch;
 use ivagent::tools::patch::Agents;
 use ivagent::{
-    AllowAll, ERROR, LinkContext, LinkedWorld, MemoryStore, Registry, SCRIPT, SUCCESS, ScriptArgs,
-    Services,
+    ERROR, LinkContext, LinkedWorld, MemoryStore, Registry, SCRIPT, SUCCESS, ScriptArgs, Services,
 };
 use ivconfig::Config;
 use ivcore::{CallOptions, CallOutcome, Edge, IntrinsicRef, NodeSpec, PatchSpec, Schema};
@@ -112,7 +111,7 @@ fn link(
     let services = Services {
         store: Arc::new(MemoryStore::default()),
         events: broadcast::channel(1).0,
-        proxy: Arc::new(AllowAll),
+        middleware: Arc::new([]),
     };
     let providers = IndexMap::new();
     let agents = Arc::new(Agents::new(IndexMap::new()));

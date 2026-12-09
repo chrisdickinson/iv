@@ -9,9 +9,10 @@ use indexmap::{IndexMap, IndexSet};
 use ivagent::mcp::oauth::{Browser, OAuth, SystemBrowser};
 use ivagent::mcp::{Auth, McpServer, Transport};
 use ivagent::{
-    AGENT_INTERFACE, CallArgs, Capability, ERROR, ExitSpec, Image, Interface, ObjectArgs,
-    Parameters, ProfileSpec, ProviderPath, REPLY, Reason, Remote, Rename, Requirement, SUCCESS,
-    ScriptArgs, Selection, Slot, Template, Text, ToolSpec, WorldConfig,
+    AGENT_INTERFACE, CallArgs, Capability, ERROR, ExitSpec, Image, Interface, Layer, LayerKind,
+    ObjectArgs, Parameters, ProfileSpec, ProviderPath, REPLY, Reason, Remote, Rename, Requirement,
+    SUCCESS, ScriptArgs, Selection, Selector, Slot, Template, Text, ToolSpec, Truncate,
+    WorldConfig,
 };
 use ivagent::{Delivery, TriggerSpec};
 use ivcore::schema::{Kind, Object};
@@ -195,6 +196,7 @@ pub(crate) fn runner(text: &str, path: &Path) -> Result<RunnerConfig, ConfigErro
     let mut implementations = IndexMap::new();
     let mut worlds = IndexMap::new();
     let mut triggers = IndexMap::new();
+    let mut middleware = None;
     for node in doc.nodes() {
         match node.name().value() {
             "database_url" => database_url = Some(source.string(node)?),
@@ -202,6 +204,12 @@ pub(crate) fn runner(text: &str, path: &Path) -> Result<RunnerConfig, ConfigErro
                 let name = source.name(node)?;
                 let trigger = source.trigger(node, &name)?;
                 source.insert(&mut triggers, node, "trigger", name, trigger)?;
+            }
+            "middleware" => {
+                if middleware.is_some() {
+                    return Err(source.error(node, "`middleware` appears more than once"));
+                }
+                middleware = Some(source.middleware(node)?);
             }
             "profile" => {
                 let name = source.name(node)?;
@@ -253,6 +261,7 @@ pub(crate) fn runner(text: &str, path: &Path) -> Result<RunnerConfig, ConfigErro
         implementations,
         triggers,
         browser: Arc::new(SystemBrowser::default()),
+        middleware: middleware.unwrap_or_default(),
         worlds: RunnerWorlds {
             path: path.to_owned(),
             text: text.into(),
@@ -1445,6 +1454,95 @@ impl Source<'_> {
             }
         }
         Ok(world)
+    }
+}
+
+// MARK: Middleware
+
+impl Source<'_> {
+    /// Parses `middleware { <layer>… }`: each layer may narrow the tools it
+    /// covers with `only world=… profile=… tool=…` children.
+    fn middleware(&self, node: &KdlNode) -> Result<Vec<Layer>, ConfigError> {
+        if !node.entries().is_empty() {
+            return Err(self.error(
+                node,
+                "`middleware` takes no arguments; its layers go in children",
+            ));
+        }
+        node.iter_children()
+            .map(|child| {
+                let kind = match child.name().value() {
+                    "trace" => LayerKind::Trace,
+                    "review" => LayerKind::Review {
+                        agent: self.required_string(child, "agent")?,
+                    },
+                    "truncate" => {
+                        let default = Truncate::default();
+                        LayerKind::Truncate(Truncate {
+                            max_bytes: self
+                                .child_int(child, "max_bytes")?
+                                .unwrap_or(default.max_bytes),
+                            head: self.child_int(child, "head")?.unwrap_or(default.head),
+                            tail: self.child_int(child, "tail")?.unwrap_or(default.tail),
+                        })
+                    }
+                    other => {
+                        return Err(self.error(
+                            child,
+                            format!(
+                                "unknown middleware `{other}` (expected `trace`, `review`, or \
+                                 `truncate`)"
+                            ),
+                        ));
+                    }
+                };
+                let allowed: &[&str] = match kind {
+                    LayerKind::Review { .. } => &["agent", "only"],
+                    LayerKind::Truncate(_) => &["max_bytes", "head", "tail", "only"],
+                    _ => &["only"],
+                };
+                let mut only = Vec::new();
+                for grandchild in child.iter_children() {
+                    match grandchild.name().value() {
+                        "only" => only.push(self.selector(grandchild)?),
+                        key if allowed.contains(&key) => {}
+                        key => {
+                            return Err(self.error(
+                                grandchild,
+                                format!("`{}` has unknown child `{key}`", child.name().value()),
+                            ));
+                        }
+                    }
+                }
+                Ok(Layer { only, kind })
+            })
+            .collect()
+    }
+
+    fn selector(&self, node: &KdlNode) -> Result<Selector, ConfigError> {
+        let (args, props) = self.entries(node, &["world", "profile", "tool"])?;
+        if !args.is_empty() || props.is_empty() {
+            return Err(self.error(
+                node,
+                "`only` takes properties: `world=`, `profile=`, and/or `tool=`",
+            ));
+        }
+        let get = |key: &str| -> Result<Option<String>, ConfigError> {
+            props
+                .get(key)
+                .map(|value| {
+                    value
+                        .as_string()
+                        .map(str::to_owned)
+                        .ok_or_else(|| self.error(node, format!("`only {key}=` must be a string")))
+                })
+                .transpose()
+        };
+        Ok(Selector {
+            world: get("world")?,
+            profile: get("profile")?,
+            tool: get("tool")?,
+        })
     }
 }
 

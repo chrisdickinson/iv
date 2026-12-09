@@ -160,3 +160,24 @@ trigger voice {
 //     mcp "https://mcp.example.com/issues"
 //     auth "oauth"
 // }
+
+// Middleware: layers between iv.kdl's declared tools and their
+// implementations, in every world. They run by phase (trace, review,
+// transform), then in the order listed; `only` narrows a layer to some
+// worlds, profiles or tools (any `only` matching). Whatever a layer returns
+// must still satisfy the tool's declared `returns`. `review` asks an agent of
+// the image, which takes `{world, profile, tool, arguments}` and exits
+// `allow` or `deny {reason}`; `truncate` clips only what the model sees.
+//
+// middleware {
+//     trace
+//     review {
+//         agent "approver"
+//         only world="code" profile="cargo"
+//     }
+//     truncate {
+//         max_bytes 16000
+//         head 12000
+//         tail 2000
+//     }
+// }

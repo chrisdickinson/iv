@@ -24,6 +24,7 @@ use crate::agent::{AgentSpec, START};
 use crate::attach::Remote;
 use crate::interface::{Interface, Linked, ProfileError, ProfileSpec, Rename, Selection};
 use crate::link::{LinkContext, LinkedWorld, ProviderBinding, Registry};
+use crate::middleware::{ALLOW, DENY, Layer, LayerKind, Site, Stack, review_input};
 use crate::text::ProviderPath;
 use crate::tools::patch::Agents;
 
@@ -406,6 +407,11 @@ pub enum LinkProblem {
     Agent { agent: String, source: LinkError },
     #[error("patch `{patch}`: {source}")]
     Patch { patch: String, source: LinkError },
+    #[error("middleware `{layer}`: {message}")]
+    Middleware {
+        layer: &'static str,
+        message: String,
+    },
 }
 
 fn missing(capability: &Capability) -> &'static str {
@@ -466,6 +472,8 @@ impl Image {
                 .map(|(name, agent)| (name.clone(), agent.hook()))
                 .collect(),
         ));
+        problems.extend(self.check_middleware(&deployment.services.middleware));
+        let stack = Stack::new(&deployment.services.middleware, &agents);
         let mut worlds = IndexMap::new();
         let mut failed_worlds = HashSet::new();
         for (world, world_profiles) in &self.worlds {
@@ -492,7 +500,8 @@ impl Image {
                     }),
                 };
                 match linked {
-                    Ok(linked) => {
+                    Ok(mut linked) => {
+                        linked.wrap(&stack, world);
                         profiles.insert(profile.clone(), linked);
                     }
                     Err(problem) => {
@@ -562,6 +571,58 @@ impl Image {
             patches,
             default_agent: self.default_agent.clone(),
         })
+    }
+
+    /// Returns a problem for each review layer whose agent the image lacks,
+    /// can't take a review, lacks an `allow` or `deny` exit, or has tools
+    /// the layer would review: that agent would review its own calls.
+    fn check_middleware(&self, layers: &[Layer]) -> Vec<LinkProblem> {
+        let mut problems = Vec::new();
+        for layer in layers {
+            let LayerKind::Review { agent: name } = &layer.kind else {
+                continue;
+            };
+            let mut problem = |message: String| {
+                problems.push(LinkProblem::Middleware {
+                    layer: layer.name(),
+                    message,
+                });
+            };
+            let Some(agent) = self.agents.get(name) else {
+                problem(format!("agent `{name}` isn't in the image"));
+                continue;
+            };
+            let sample = Site {
+                world: String::new(),
+                profile: String::new(),
+                interface: String::new(),
+                tool: String::new(),
+            };
+            if let Err(error) = agent.hook().validate(&review_input(&sample, &json!({}))) {
+                problem(format!(
+                    "agent `{name}` can't take a review `{{world, profile, tool, arguments}}` \
+                     ({error})"
+                ));
+            }
+            for exit in [ALLOW, DENY] {
+                if !matches!(agent.patch.nodes.get(exit), Some(NodeSpec::Terminal { .. })) {
+                    problem(format!("agent `{name}` has no `{exit}` exit"));
+                }
+            }
+            if let Some(world) = &agent.world
+                && let Some(profile) = self.worlds.get(world).and_then(|profiles| {
+                    profiles
+                        .keys()
+                        .find(|profile| layer.covers_profile(world, profile))
+                })
+            {
+                problem(format!(
+                    "agent `{name}` would review its own calls: the layer covers profile \
+                     `{profile}` of its world `{world}`"
+                ));
+            }
+        }
+        problems
     }
 
     /// Returns a problem for each world the runner configures that the

@@ -8,8 +8,7 @@ use iv_tests::scratch;
 use ivagent::mcp::{McpServer, Transport};
 use ivagent::tools::patch::Agents;
 use ivagent::{
-    AllowAll, CALL, CallArgs, ERROR, LinkContext, LinkedWorld, MemoryStore, Registry, SUCCESS,
-    Services,
+    CALL, CallArgs, ERROR, LinkContext, LinkedWorld, MemoryStore, Registry, SUCCESS, Services,
 };
 use ivconfig::Config;
 use ivcore::{CallOptions, CallOutcome, Edge, IntrinsicRef, NodeSpec, PatchSpec, Schema};
@@ -98,7 +97,7 @@ fn services() -> Services {
     Services {
         store: Arc::new(MemoryStore::default()),
         events: broadcast::channel(1).0,
-        proxy: Arc::new(AllowAll),
+        middleware: Arc::new([]),
     }
 }
 

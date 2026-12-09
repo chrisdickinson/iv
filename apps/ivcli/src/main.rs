@@ -8,8 +8,8 @@ use clap::{Parser, Subcommand};
 use ivagent::mcp::McpServer;
 use ivagent::mcp::oauth::SystemBrowser;
 use ivagent::{
-    AgentEvent, AllowAll, ConversationStore, Deployment, Image, MemoryStore, Registry, Remote,
-    START, Scope, Services,
+    AgentEvent, ConversationStore, Deployment, Image, MemoryStore, Registry, Remote, START, Scope,
+    Services,
 };
 use ivconfig::{Config, RunnerConfig};
 use ivcore::{CallOptions, SessionId, TreeStore};
@@ -200,7 +200,7 @@ async fn main() -> anyhow::Result<()> {
     let services = Services {
         store: store.clone(),
         events: events.clone(),
-        proxy: Arc::new(AllowAll),
+        middleware: runner.middleware.clone().into(),
     };
     let providers = runner.providers()?;
     let worlds = runner.world_config(&image)?;

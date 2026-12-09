@@ -6,8 +6,7 @@ use std::sync::Arc;
 use indexmap::IndexMap;
 use iv_tests::{ScriptedProvider, scratch};
 use ivagent::{
-    AllowAll, Capability, Deployment, MemoryStore, ProviderBinding, ProviderPath, Registry, START,
-    Services,
+    Capability, Deployment, MemoryStore, ProviderBinding, ProviderPath, Registry, START, Services,
 };
 use ivconfig::{Config, build};
 use ivcore::{CallOptions, CallOutcome};
@@ -36,7 +35,7 @@ async fn call(capabilities: &[Capability], provider: Arc<ScriptedProvider>) -> C
     let services = Services {
         store: Arc::new(MemoryStore::default()),
         events: broadcast::channel(64).0,
-        proxy: Arc::new(AllowAll),
+        middleware: Arc::new([]),
     };
     let runtime = build(&config)
         .unwrap()
