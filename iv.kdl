@@ -251,17 +251,12 @@ agent researcher {
 //     }
 // }
 //
-// A script can continue the call too, through a world with a `middleware`
-// profile, and so inspect or change the result. This one shortens long
-// results; runner.kdl's `intercept caller="agent" interface="fs"
+// A script can continue the call too, with `next` from `iv:middleware`:
+// `next(args)` calls the intercepted tool with `args`, `next()` with the
+// original arguments. This one shortens long results; runner.kdl's `intercept caller="agent" interface="fs"
 // invoke="truncate"` would apply it to what models read, while patches still
 // get whole files.
 //
-// world mw {
-//     profile next {
-//         interface "middleware"
-//     }
-// }
 // patch truncate {
 //     hook start {
 //         param world "string"
@@ -271,7 +266,7 @@ agent researcher {
 //         param arguments "any"
 //         out "trim"
 //     }
-//     script trim world="mw" profile="next" {
+//     script trim {
 //         param world "string"
 //         param profile "string"
 //         param interface "string"
@@ -279,9 +274,9 @@ agent researcher {
 //         param arguments "any"
 //         returns "any"
 //         source #"""
-//             import { call } from "iv:world";
+//             import { next } from "iv:middleware";
 //             export default async () => {
-//                 const text = await call({});
+//                 const text = await next();
 //                 if (typeof text !== "string" || text.length <= 16000) return text;
 //                 return `${text.slice(0, 12000)}… [${text.length - 12000} more bytes]`;
 //             };

@@ -343,16 +343,24 @@ async fn continue_call(
     ctx: &ActionContext,
     input: &Value,
 ) -> anyhow::Result<Value> {
+    next_call(agents, ctx, input.get("arguments").cloned()).await
+}
+
+/// Continues the call intercepted by the innermost patch around `ctx`, in
+/// the intercepted call's context, with `arguments`, or the original
+/// arguments if `None`. A script's `next`, from `iv:middleware`.
+pub async fn next_call(
+    agents: &Agents,
+    ctx: &ActionContext,
+    arguments: Option<Value>,
+) -> anyhow::Result<Value> {
     let pending = agents
         .frame(ctx.root)
         .intercepts
         .last()
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("not inside an intercepted call"))?;
-    let arguments = input
-        .get("arguments")
-        .cloned()
-        .unwrap_or_else(|| pending.arguments.clone());
+    let arguments = arguments.unwrap_or_else(|| pending.arguments.clone());
     pending.next.invoke(&pending.ctx, arguments).await
 }
 

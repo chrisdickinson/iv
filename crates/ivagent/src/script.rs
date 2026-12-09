@@ -10,15 +10,19 @@ use serde::{Deserialize, Serialize};
 pub const SCRIPT: &str = "iv:script";
 
 /// The arguments of [`SCRIPT`]: the script's source, the profile of a world
-/// whose tools it imports from `iv:world`, and its input and return types.
+/// whose tools it imports from `iv:world` (both or neither), and its input
+/// and return types. Inside an intercepting patch, it may also import
+/// `next` from `iv:middleware` to continue the intercepted call.
 ///
 /// The source is an ES module whose default export takes the input and
 /// returns, or resolves to, the result. A result leaves on `success`; a
 /// throw, or a result its type rejects, leaves on `error` as `{error}`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ScriptArgs {
-    pub world: String,
-    pub profile: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub world: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
     pub source: String,
     pub input: Schema,
     pub returns: Schema,

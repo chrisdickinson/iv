@@ -2176,28 +2176,45 @@ impl Source<'_> {
                 }
                 "script" => {
                     let props = self.entries_named(child, &["world", "profile"], &owner)?;
-                    let prop = |key: &str| {
+                    let prop = |key: &str| -> Result<Option<String>, ConfigError> {
                         props
                             .get(key)
-                            .and_then(|value| value.as_string())
-                            .map(str::to_owned)
-                            .ok_or_else(|| {
-                                self.error(child, format!("{owner} needs `{key}=`, a string"))
+                            .map(|value| {
+                                value.as_string().map(str::to_owned).ok_or_else(|| {
+                                    self.error(child, format!("{owner}: `{key}=` is a string"))
+                                })
                             })
+                            .transpose()
                     };
                     let (world, profile) = (prop("world")?, prop("profile")?);
-                    worlds
-                        .get(&world)
-                        .ok_or_else(|| {
-                            self.error(child, format!("{owner} names unknown world `{world}`"))
-                        })?
-                        .get(&profile)
-                        .ok_or_else(|| {
-                            self.error(
+                    match (&world, &profile) {
+                        (Some(world), Some(profile)) => {
+                            worlds
+                                .get(world)
+                                .ok_or_else(|| {
+                                    self.error(
+                                        child,
+                                        format!("{owner} names unknown world `{world}`"),
+                                    )
+                                })?
+                                .get(profile)
+                                .ok_or_else(|| {
+                                    self.error(
+                                        child,
+                                        format!(
+                                            "{owner}: world `{world}` has no profile `{profile}`"
+                                        ),
+                                    )
+                                })?;
+                        }
+                        (None, None) => {}
+                        _ => {
+                            return Err(self.error(
                                 child,
-                                format!("{owner}: world `{world}` has no profile `{profile}`"),
-                            )
-                        })?;
+                                format!("{owner} needs `world=` and `profile=` together"),
+                            ));
+                        }
+                    }
                     let parameters = self.params(child, &owner)?;
                     if !parameters.descriptions.is_empty() {
                         return Err(self.error(

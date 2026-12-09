@@ -111,7 +111,8 @@ impl Toolchain {
         let wasm = self.build_c(&c, Build::SCRIPT, &key)?;
         std::fs::create_dir_all(self.scripts_dir())?;
         // Written whole, then moved, so a reader never sees part of it.
-        let partial = cached.with_extension(format!("{}.partial", std::process::id()));
+        let partial =
+            cached.with_extension(format!("{}-{}.partial", std::process::id(), next_work()));
         std::fs::write(&partial, &wasm)?;
         std::fs::rename(&partial, &cached)?;
         Ok(wasm)
@@ -121,11 +122,11 @@ impl Toolchain {
     /// for `key`.
     pub fn build_c(&self, c: &str, build: Build, key: &str) -> anyhow::Result<Vec<u8>> {
         let c = patch_c(c, build.arena)?;
-        let work = self
-            .dir()
-            .join("cache")
-            .join("work")
-            .join(format!("{key}-{}", std::process::id()));
+        let work = self.dir().join("cache").join("work").join(format!(
+            "{key}-{}-{}",
+            std::process::id(),
+            next_work()
+        ));
         std::fs::create_dir_all(&work)?;
         let result = (|| {
             std::fs::write(work.join("main.c"), c)?;
@@ -182,9 +183,23 @@ impl Toolchain {
     }
 }
 
+/// Returns a number no other build in this process has, so concurrent
+/// builds of one script work apart.
+fn next_work() -> u64 {
+    static WORK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    WORK.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `iv:middleware`: `next(args)` continues the call the script's patch
+/// intercepted, with `args`, or the original arguments if none.
+const MIDDLEWARE: &str = concat!(
+    "import { call as __iv_call } from \"iv:host\";\n",
+    "export const next = args => __iv_call(\"iv:next\", args === undefined ? null : args);\n",
+);
+
 /// Returns the module map Porffor's compiler reads: the script, with its
-/// default export bound to a name the entry runs, and `iv:host` and
-/// `iv:world`.
+/// default export bound to a name the entry runs, and `iv:host`,
+/// `iv:world` and `iv:middleware`.
 fn modules(source: &str, tools: &[&str]) -> Result<Value, CompileError> {
     const DEFAULT: &str = "export default";
     let at = source.find(DEFAULT).ok_or(CompileError::NoDefaultExport)?;
@@ -210,6 +225,7 @@ fn modules(source: &str, tools: &[&str]) -> Result<Value, CompileError> {
             ENTRY: entry,
             format!("{RUNTIME_ROOT}/node/iv:host.js"): HOST,
             format!("{RUNTIME_ROOT}/node/iv:world.js"): world,
+            format!("{RUNTIME_ROOT}/node/iv:middleware.js"): MIDDLEWARE,
         },
     }))
 }

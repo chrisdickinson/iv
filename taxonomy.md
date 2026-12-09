@@ -465,7 +465,8 @@ is the tool's result, and reaching `error` (`{error}`) fails the invocation,
 as does exhaustion or a failed action. Inside, a `next` node continues the
 intercepted call, to the next intercept and finally the tool, with its
 input's `arguments`, or the original ones; an agent in the patch does the
-same with the `middleware` interface's `call` tool. So the patch may pass
+same with the `middleware` interface's `call` tool, and a `script` with
+`next(args)` (or `next()`) from `iv:middleware`. So the patch may pass
 the call through, change its arguments, decline it, or change or replace
 its result, and none of that is visible to the caller. The continuation
 runs in the intercepted call's context.

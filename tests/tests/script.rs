@@ -66,8 +66,8 @@ fn spec(source: &str) -> PatchSpec {
     };
     let input = Schema::object([("path", Schema::string())]);
     let args = ScriptArgs {
-        world: "w".to_owned(),
-        profile: "files".to_owned(),
+        world: Some("w".to_owned()),
+        profile: Some("files".to_owned()),
         source: source.to_owned(),
         input: input.clone(),
         returns: Schema::any(),

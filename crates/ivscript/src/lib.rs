@@ -19,6 +19,19 @@
 //! };
 //! ```
 //!
+//! A script in a patch that intercepts tools (see `ivagent::middleware`) may
+//! continue the intercepted call with `next` from `iv:middleware`: `next(args)`
+//! calls it with `args`, `next()` with its original arguments. Such a script
+//! needn't name a world.
+//!
+//! ```js
+//! import { next } from "iv:middleware";
+//! export default async ({ arguments: args }) => {
+//!     const text = await next({ ...args, path: args.path.trim() });
+//!     return text.length > 16000 ? text.slice(0, 16000) : text;
+//! };
+//! ```
+//!
 //! Scripts have no Node APIs: Porffor compiles them without its Node
 //! runtime.
 
