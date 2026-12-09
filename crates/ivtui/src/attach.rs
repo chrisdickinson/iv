@@ -194,27 +194,25 @@ async fn read_clipboard() -> anyhow::Result<Option<Vec<u8>>> {
     decode_hex(hex).map(Some)
 }
 
-/// Linux and the BSDs: `wl-paste` under Wayland, else `xclip`.
+/// Linux and the BSDs: `wl-paste` under Wayland, else `xclip`. Each lists
+/// the clipboard's types, then reads the first image type providers take.
 #[cfg(not(target_os = "macos"))]
 async fn read_clipboard() -> anyhow::Result<Option<Vec<u8>>> {
-    let (program, list, read): (&str, &[&str], fn(&str) -> Vec<String>) =
-        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-            ("wl-paste", &["--list-types"], |kind| {
-                vec!["--no-newline".into(), "--type".into(), kind.into()]
-            })
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let program = if wayland { "wl-paste" } else { "xclip" };
+    let args = |kind: &str| -> Vec<String> {
+        let args: &[&str] = if wayland {
+            match kind {
+                "TARGETS" => &["--list-types"],
+                _ => &["--no-newline", "--type", kind],
+            }
         } else {
-            (
-                "xclip",
-                &["-selection", "clipboard", "-t", "TARGETS", "-o"],
-                |kind| {
-                    ["-selection", "clipboard", "-t", kind, "-o"]
-                        .map(str::to_owned)
-                        .to_vec()
-                },
-            )
+            &["-selection", "clipboard", "-t", kind, "-o"]
         };
+        args.iter().map(|arg| (*arg).to_owned()).collect()
+    };
     let types = Command::new(program)
-        .args(list)
+        .args(args("TARGETS"))
         .output()
         .await
         .with_context(|| format!("running {program}; install it to paste images"))?;
@@ -226,7 +224,7 @@ async fn read_clipboard() -> anyhow::Result<Option<Vec<u8>>> {
         return Ok(None);
     };
     let output = Command::new(program)
-        .args(read(kind))
+        .args(args(kind))
         .output()
         .await
         .with_context(|| format!("running {program}"))?;
