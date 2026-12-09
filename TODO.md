@@ -91,8 +91,8 @@ the answer follows the arrow.
 - [x] Disposition → none: the patch is the tool; `success` is the result, `error` a failure
 - [x] Typing → `success` must satisfy the tool's `returns`; `caller=` keeps model-only shaping (e.g. truncation) away from patches
 - [x] Recursion → an intercept skips calls from inside a call it started
-- [ ] Type an intercept pinned to one tool at link: its hook's `arguments` and `success` against that tool
-- [ ] `next.success` is `any`, so it can only feed `any` inputs; a projection node (or typing above) would let patches inspect results
+- [x] Typing `next` → runtime only: `next.success` is `any`; the tool's `returns` is checked when the patch reaches `success`. Typed per-tool linking was rejected: only a patch pinned to very specific tools could use it
+- [ ] Let a `script` continue the call (likely the main way to inspect or change results): `import { next } from "iv:middleware"`, or a `middleware`-interface profile it already reaches through `iv:world`
 - [ ] Tracing: spans from the **Activation Log** (intercepts are root frames) and an OTLP exporter in ivcli, not a patch
   - [ ] Propagate `traceparent` to MCP servers in `_meta`
   - [ ] Provider spans (gen_ai conventions) around `complete`
