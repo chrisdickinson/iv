@@ -1,8 +1,10 @@
 // iv-voice: dictation on this Mac, as an MCP server.
 //
-// `iv-voice` speaks MCP over stdio and offers one tool, `transcribe`: it
-// listens on the default microphone until you stop talking, then returns
-// what you said, transcribed on-device by SpeechAnalyzer.
+// `iv-voice` speaks MCP over stdio. Its tool `transcribe` listens on the
+// default microphone until you stop talking, then returns what you said,
+// transcribed on-device by SpeechAnalyzer. `stop` ends a recording now, and
+// it's transcribed; a cancelled `transcribe` (`notifications/cancelled`)
+// stops recording and returns nothing.
 //
 // `iv-voice listen` does the same once and prints the text; `iv-voice file
 // <path>` transcribes an audio file. Logs go to stderr; stdout carries only
@@ -100,9 +102,9 @@ func microphoneAccess() async -> Bool {
     }
 }
 
-/// Records from the default microphone until a pause after speech, or a
-/// limit, and returns the transcript.
-func listen(_ options: Listening) async throws -> String {
+/// Records from the default microphone until a pause after speech, a limit,
+/// or `gate` is finished, and returns the transcript.
+func listen(_ options: Listening, gate: Gate = Gate()) async throws -> String {
     guard await microphoneAccess() else { throw VoiceError.microphoneDenied }
     let transcriber = try await transcriber(for: options.locale)
     let engine = AVAudioEngine()
@@ -116,14 +118,12 @@ func listen(_ options: Listening) async throws -> String {
     else { throw VoiceError.noFormat }
 
     let (stream, feed) = AsyncStream<AnalyzerInput>.makeStream()
-    let gate = Gate(options: options, rate: natural.sampleRate)
+    gate.start(options: options, rate: natural.sampleRate, feed: feed)
     input.installTap(onBus: 0, bufferSize: 4096, format: natural) { buffer, _ in
         if let converted = convert(buffer, with: converter, to: format) {
             feed.yield(AnalyzerInput(buffer: converted))
         }
-        if gate.hear(buffer) {
-            feed.finish()
-        }
+        gate.hear(buffer)
     }
     engine.prepare()
     try engine.start()
@@ -159,32 +159,56 @@ func convert(
     return status == .error || out.frameLength == 0 ? nil : out
 }
 
-/// Decides when to stop listening, from the audio's level: after a pause
-/// that follows speech, or at the limits.
+/// Decides when to stop listening, and ends the audio: after a pause that
+/// follows speech, at the limits, or when told to finish.
 final class Gate: @unchecked Sendable {
     /// Louder than this, in dBFS, is speech.
     static let threshold: Float = -45
 
-    let options: Listening
-    let rate: Double
     private let lock = NSLock()
+    private var options = Listening()
+    private var rate = 1.0
+    private var feed: AsyncStream<AnalyzerInput>.Continuation?
     private var heard = 0.0
     private var quiet = 0.0
     private var spoke = false
     private var done = false
 
-    init(options: Listening, rate: Double) {
+    /// Begins listening to audio at `rate` that `feed` carries.
+    func start(
+        options: Listening, rate: Double, feed: AsyncStream<AnalyzerInput>.Continuation
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
         self.options = options
         self.rate = rate
+        self.feed = feed
+        if done { feed.finish() }
     }
 
-    /// Takes the next buffer; returns true once, when listening should end.
-    func hear(_ buffer: AVAudioPCMBuffer) -> Bool {
-        let seconds = Double(buffer.frameLength) / rate
+    /// Ends listening now, e.g. when the speaker says they're done.
+    func finish() {
+        lock.lock()
+        defer { lock.unlock() }
+        if done { return }
+        done = true
+        feed?.finish()
+        log(String(format: "finished after %.1fs", heard))
+    }
+
+    var finished: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return done
+    }
+
+    /// Takes the next buffer, and ends listening if it's time.
+    func hear(_ buffer: AVAudioPCMBuffer) {
         let loud = level(buffer) > Gate.threshold
         lock.lock()
         defer { lock.unlock() }
-        if done { return false }
+        if done { return }
+        let seconds = Double(buffer.frameLength) / rate
         heard += seconds
         if loud {
             spoke = true
@@ -192,15 +216,14 @@ final class Gate: @unchecked Sendable {
         } else {
             quiet += seconds
         }
-        let stop =
-            heard >= options.maxSeconds
+        if heard >= options.maxSeconds
             || (spoke && quiet >= options.silenceSeconds)
             || (!spoke && heard >= options.waitSeconds)
-        if stop {
+        {
             done = true
+            feed?.finish()
             log(String(format: "stopped after %.1fs (speech: %@)", heard, spoke ? "yes" : "no"))
         }
-        return stop
     }
 
     /// The buffer's RMS level in dBFS.
@@ -250,9 +273,72 @@ nonisolated(unsafe) let transcribeTool: [String: Any] = [
     ],
 ]
 
+nonisolated(unsafe) let stopTool: [String: Any] = [
+    "name": "stop",
+    "description":
+        "Ends the recording `transcribe` is making now; that call returns what was said.",
+    "inputSchema": ["type": "object", "properties": [:]],
+    "outputSchema": [
+        "type": "object",
+        "properties": [
+            "stopped": [
+                "type": "boolean", "description": "Whether a recording was being made.",
+            ]
+        ],
+        "required": ["stopped"],
+        "additionalProperties": false,
+    ],
+]
+
+/// The recordings `transcribe` calls are making, by request id.
+final class Recordings: @unchecked Sendable {
+    private let lock = NSLock()
+    private var gates: [String: Gate] = [:]
+    private var cancelled: Set<String> = []
+
+    func begin(_ id: String) -> Gate {
+        let gate = Gate()
+        lock.lock()
+        defer { lock.unlock() }
+        gates[id] = gate
+        return gate
+    }
+
+    /// Forgets `id`'s recording; returns whether it was cancelled.
+    func end(_ id: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        gates[id] = nil
+        return cancelled.remove(id) != nil
+    }
+
+    /// Finishes every recording; returns whether there were any.
+    func finishAll() -> Bool {
+        lock.lock()
+        let all = Array(gates.values)
+        lock.unlock()
+        all.forEach { $0.finish() }
+        return !all.isEmpty
+    }
+
+    /// Stops `id`'s recording, and marks it so it isn't answered.
+    func cancel(_ id: String) {
+        lock.lock()
+        let gate = gates[id]
+        if gate != nil { cancelled.insert(id) }
+        lock.unlock()
+        gate?.finish()
+    }
+}
+
+let recordings = Recordings()
+let output = NSLock()
+
 func send(_ message: [String: Any]) {
     guard var data = try? JSONSerialization.data(withJSONObject: message) else { return }
     data.append(0x0A)
+    output.lock()
+    defer { output.unlock() }
     FileHandle.standardOutput.write(data)
 }
 
@@ -268,10 +354,27 @@ func listening(from arguments: [String: Any]) -> Listening {
     return options
 }
 
-/// Answers one request, or nothing for a notification.
+/// The string form of a JSON-RPC id, a number or a string.
+func key(_ id: Any?) -> String? {
+    switch id {
+    case let id as String: "s:\(id)"
+    case let id as NSNumber: "n:\(id.int64Value)"
+    default: nil
+    }
+}
+
+/// Answers one request, or nothing for a notification (or a cancelled call).
 func handle(_ message: [String: Any]) async -> [String: Any]? {
-    guard let id = message["id"] else { return nil }
     let method = message["method"] as? String ?? ""
+    guard let id = message["id"] else {
+        if method == "notifications/cancelled",
+            let params = message["params"] as? [String: Any],
+            let request = key(params["requestId"])
+        {
+            recordings.cancel(request)
+        }
+        return nil
+    }
     let params = message["params"] as? [String: Any] ?? [:]
     func result(_ value: [String: Any]) -> [String: Any] {
         ["jsonrpc": "2.0", "id": id, "result": value]
@@ -286,22 +389,41 @@ func handle(_ message: [String: Any]) async -> [String: Any]? {
     case "ping":
         return result([:])
     case "tools/list":
-        return result(["tools": [transcribeTool]])
+        return result(["tools": [transcribeTool, stopTool]])
+    case "tools/call" where params["name"] as? String == "stop":
+        let stopped = recordings.finishAll()
+        return result([
+            "content": [["type": "text", "text": stopped ? "stopped" : "not recording"]],
+            "structuredContent": ["stopped": stopped],
+        ])
     case "tools/call" where params["name"] as? String == "transcribe":
         let arguments = params["arguments"] as? [String: Any] ?? [:]
+        let request = key(id) ?? UUID().uuidString
+        let gate = recordings.begin(request)
         do {
-            // For testing without a microphone: transcribe a file instead.
-            let file = ProcessInfo.processInfo.environment["IV_VOICE_FILE"]
             let options = listening(from: arguments)
-            let text =
-                if let file { try await transcribeFile(file, locale: options.locale) } else {
-                    try await listen(options)
+            let text: String
+            if let file = ProcessInfo.processInfo.environment["IV_VOICE_FILE"] {
+                // For testing without a microphone: "record" until finished or
+                // `waitSeconds` pass, then transcribe a file instead.
+                let until = Date().addingTimeInterval(options.waitSeconds)
+                while !gate.finished && Date() < until {
+                    try await Task.sleep(for: .milliseconds(50))
                 }
+                text = try await transcribeFile(file, locale: options.locale)
+            } else {
+                text = try await listen(options, gate: gate)
+            }
+            if recordings.end(request) {
+                log("cancelled")
+                return nil
+            }
             return result([
                 "content": [["type": "text", "text": text]],
                 "structuredContent": ["text": text],
             ])
         } catch {
+            if recordings.end(request) { return nil }
             return result([
                 "content": [["type": "text", "text": "\(error)"]],
                 "isError": true,
@@ -315,17 +437,24 @@ func handle(_ message: [String: Any]) async -> [String: Any]? {
     }
 }
 
+/// Reads requests until stdin closes, answering each as it finishes, so
+/// `stop` and cancellations reach a recording in progress.
 func serve() async {
-    while let line = readLine(strippingNewline: true) {
-        guard
-            !line.isEmpty,
-            let data = line.data(using: .utf8),
-            let message = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else { continue }
-        if let reply = await handle(message) {
-            send(reply)
+    await Task.detached {
+        while let line = readLine(strippingNewline: true) {
+            guard
+                !line.isEmpty,
+                let data = line.data(using: .utf8),
+                let message = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            else { continue }
+            nonisolated(unsafe) let request = message
+            Task.detached {
+                if let reply = await handle(request) {
+                    send(reply)
+                }
+            }
         }
-    }
+    }.value
 }
 
 // MARK: Main

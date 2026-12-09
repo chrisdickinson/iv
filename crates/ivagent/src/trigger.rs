@@ -29,6 +29,10 @@ pub struct TriggerSpec {
     pub command: Option<String>,
     pub keys: Option<Keys>,
     pub delivery: Delivery,
+    /// An agent or patch to call, through its only hook or `start`, when
+    /// the trigger fires again while its call is running: to tell it to
+    /// finish, e.g. to stop listening and transcribe.
+    pub finish: Option<String>,
 }
 
 /// Where a trigger's result goes.
@@ -159,25 +163,35 @@ impl fmt::Display for Keys {
     }
 }
 
-/// A trigger bound to the patch it calls.
+/// A trigger bound to the patches it calls.
 #[derive(Clone, Debug)]
 pub struct Trigger {
     pub name: String,
-    pub patch: Arc<Patch>,
-    pub hook: NodeId,
+    pub target: Target,
+    /// Called when the trigger fires while its call is running.
+    pub finish: Option<Target>,
     pub command: Option<String>,
     pub keys: Option<Keys>,
     pub delivery: Delivery,
+}
+
+/// A patch a trigger calls, and the hook it enters through.
+#[derive(Clone, Debug)]
+pub struct Target {
+    pub patch: Arc<Patch>,
+    pub hook: NodeId,
     /// The hook input's property that takes the text.
     field: String,
 }
 
-impl Trigger {
+impl Target {
     /// The hook's input for `text`.
     pub fn input(&self, text: &str) -> Value {
         json!({ self.field.as_str(): text })
     }
+}
 
+impl Trigger {
     /// The text of a result: a string, an object's only string, or JSON.
     pub fn text(data: &Value) -> String {
         let only = match data {
@@ -257,20 +271,36 @@ impl Runtime {
         if spec.command.is_none() && spec.keys.is_none() {
             return Err(TriggerError::Unbound(name.to_owned()));
         }
-        let (patch, agent) = match self.agents.get(&spec.target) {
+        Ok(Trigger {
+            name: name.to_owned(),
+            target: self.target(name, &spec.target, spec.hook.as_deref())?,
+            finish: spec
+                .finish
+                .as_deref()
+                .map(|finish| self.target(name, finish, None))
+                .transpose()?,
+            command: spec.command.clone(),
+            keys: spec.keys,
+            delivery: spec.delivery,
+        })
+    }
+
+    /// Resolves `target`, an agent or patch, and `hook` for trigger `name`.
+    fn target(&self, name: &str, target: &str, hook: Option<&str>) -> Result<Target, TriggerError> {
+        let (patch, agent) = match self.agents.get(target) {
             Some(patch) => (patch, true),
             None => (
                 self.patches
-                    .get(&spec.target)
+                    .get(target)
                     .ok_or_else(|| TriggerError::UnknownTarget {
                         trigger: name.to_owned(),
-                        target: spec.target.clone(),
+                        target: target.to_owned(),
                     })?,
                 false,
             ),
         };
-        let hook: NodeId = match &spec.hook {
-            Some(hook) => hook.as_str().into(),
+        let hook: NodeId = match hook {
+            Some(hook) => hook.into(),
             None if agent => crate::START.into(),
             None => {
                 let hooks: Vec<&NodeId> = patch.hooks().map(|(hook, _)| hook).collect();
@@ -279,7 +309,7 @@ impl Runtime {
                     _ => {
                         return Err(TriggerError::AmbiguousHook {
                             trigger: name.to_owned(),
-                            target: spec.target.clone(),
+                            target: target.to_owned(),
                             count: hooks.len(),
                         });
                     }
@@ -288,7 +318,7 @@ impl Runtime {
         };
         let schema = patch.hook(&hook).ok_or_else(|| TriggerError::UnknownHook {
             trigger: name.to_owned(),
-            target: spec.target.clone(),
+            target: target.to_owned(),
             hook: hook.to_string(),
         })?;
         let field = text_field(schema).ok_or_else(|| TriggerError::Input {
@@ -296,13 +326,9 @@ impl Runtime {
             hook: hook.to_string(),
             schema: schema.brief().to_string(),
         })?;
-        Ok(Trigger {
-            name: name.to_owned(),
+        Ok(Target {
             patch: patch.clone(),
             hook,
-            command: spec.command.clone(),
-            keys: spec.keys,
-            delivery: spec.delivery,
             field,
         })
     }

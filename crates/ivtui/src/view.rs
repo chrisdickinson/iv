@@ -169,6 +169,29 @@ impl App {
         if self.running.is_some() && self.watch.is_none() {
             right.push(Span::raw("· Esc cancels ").yellow());
         }
+        // Triggers' calls, e.g. dictation: what finishes and cancels them.
+        let mut fired: Vec<&str> = Vec::new();
+        for call in self.triggered.values().filter(|call| !call.finish) {
+            let trigger = &self.triggers[call.index];
+            if !fired.contains(&trigger.name.as_str()) {
+                fired.push(&trigger.name);
+            }
+        }
+        if let Some(&last) = fired.last() {
+            let trigger = self.triggers.iter().find(|t| t.name == last);
+            let finish = trigger
+                .filter(|t| t.finish.is_some())
+                .and_then(|t| t.keys)
+                .map(|keys| format!("{keys} finishes · "))
+                .unwrap_or_default();
+            let esc = if self.running.is_none() && self.watch.is_none() {
+                "Esc cancels "
+            } else {
+                ""
+            };
+            right
+                .push(Span::raw(format!(" {spinner} {} · {finish}{esc}", fired.join(", "))).cyan());
+        }
         if !self.mouse {
             right.push(Span::raw(" mouse off · F2 ").magenta());
         }

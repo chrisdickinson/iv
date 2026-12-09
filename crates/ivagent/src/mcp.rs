@@ -535,14 +535,23 @@ impl Stdio {
     ) -> anyhow::Result<Response> {
         let (sender, receiver) = oneshot::channel();
         self.pending.lock().expect("unpoisoned").insert(id, sender);
+        // Dropped unanswered, e.g. when the call is cancelled or times out,
+        // it tells the server to stop: a tool may be holding a resource,
+        // such as the microphone.
+        let mut abandon = Abandon {
+            id: Some(id),
+            stdin: self.stdin.clone(),
+            pending: self.pending.clone(),
+        };
         self.send(message).await?;
-        match tokio::time::timeout(timeout, receiver).await {
+        let response = tokio::time::timeout(timeout, receiver).await;
+        if let Ok(Ok(_)) = response {
+            abandon.id = None;
+        }
+        match response {
             Ok(Ok(response)) => Ok(response),
             Ok(Err(_)) => anyhow::bail!("the server exited"),
-            Err(_) => {
-                self.pending.lock().expect("unpoisoned").remove(&id);
-                anyhow::bail!("no response within {}s", timeout.as_secs())
-            }
+            Err(_) => anyhow::bail!("no response within {}s", timeout.as_secs()),
         }
     }
 
@@ -550,6 +559,32 @@ impl Stdio {
         write(&self.stdin, message)
             .await
             .context("writing to the server")
+    }
+}
+
+/// A request in flight. Dropped before its response, it forgets the request
+/// and sends the server `notifications/cancelled` for it.
+struct Abandon {
+    id: Option<u64>,
+    stdin: Arc<Mutex<ChildStdin>>,
+    pending: Pending,
+}
+
+impl Drop for Abandon {
+    fn drop(&mut self) {
+        let Some(id) = self.id else { return };
+        self.pending.lock().expect("unpoisoned").remove(&id);
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let stdin = self.stdin.clone();
+        let message = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": {"requestId": id, "reason": "cancelled"},
+        });
+        // The server may have exited; there's no one left to tell.
+        runtime.spawn(async move { drop(write(&stdin, &message).await) });
     }
 }
 

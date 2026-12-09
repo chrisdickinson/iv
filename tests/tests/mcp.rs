@@ -119,6 +119,41 @@ profile echo {
 }
 
 #[tokio::test]
+async fn test_abandoned_calls_are_cancelled_on_the_server() {
+    let log = std::env::temp_dir().join(format!("mock-mcp-{}.log", std::process::id()));
+    let _ = std::fs::remove_file(&log);
+    let server = McpServer::new(Transport::Stdio {
+        command: env!("CARGO_BIN_EXE_mock-mcp").to_owned(),
+        args: Vec::new(),
+        env: IndexMap::from([("MOCK_MCP_LOG".to_owned(), log.display().to_string())]),
+        dir: PathBuf::from("."),
+    });
+    let connection = server.connect(&Scope::Runner).await.unwrap();
+    let call = connection.call("hang", json!({}));
+    // Dropped unanswered, as a cancelled Root Frame drops its tool call.
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), call)
+            .await
+            .is_err()
+    );
+    let mut seen = String::new();
+    for _ in 0..50 {
+        seen = std::fs::read_to_string(&log).unwrap_or_default();
+        if seen.contains("notifications/cancelled") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let _ = std::fs::remove_file(&log);
+    let cancelled = seen
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|message| message["method"] == "notifications/cancelled")
+        .unwrap_or_else(|| panic!("no cancellation in {seen:?}"));
+    assert!(cancelled["params"]["requestId"].is_u64(), "{cancelled}");
+}
+
+#[tokio::test]
 async fn test_unsatisfied_remote_fails_the_root_call() {
     let provider = Arc::new(ScriptedProvider::new([]));
     let config = Config::parse(

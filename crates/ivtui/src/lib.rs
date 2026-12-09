@@ -110,7 +110,7 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
         focused: true,
         tick: 0,
         triggers,
-        triggered: HashMap::new(),
+        triggered: IndexMap::new(),
     };
     for trigger in shadowed {
         let keys = trigger
@@ -207,9 +207,19 @@ struct App {
     focused: bool,
     tick: usize,
     triggers: Vec<Trigger>,
-    /// Root Frames that triggers started: the trigger each came from, and
-    /// the prompt it took, if it took the prompt.
-    triggered: HashMap<RecordId, (usize, Option<String>)>,
+    /// Root Frames that triggers started, oldest first.
+    triggered: IndexMap<RecordId, Fired>,
+}
+
+/// A trigger's call in flight.
+#[derive(Clone, Debug)]
+struct Fired {
+    /// The trigger it came from.
+    index: usize,
+    /// The prompt it took, if it took the prompt.
+    prompt: Option<String>,
+    /// Whether it's the trigger's `finish`, whose result is the call's own.
+    finish: bool,
 }
 
 type Outcomes = mpsc::UnboundedSender<(RecordId, CallOutcome)>;
@@ -379,6 +389,9 @@ impl App {
                     self.unwatch();
                 } else if let Some(root) = self.running {
                     self.harness.cancel(root);
+                } else if let Some((&root, _)) = self.triggered.last() {
+                    // E.g. dictation begun by accident: nothing is delivered.
+                    self.harness.cancel(root);
                 }
             }
             KeyCode::Tab | KeyCode::BackTab => self.cycle_menu(key.code == KeyCode::Tab),
@@ -488,8 +501,8 @@ impl App {
         outcome: CallOutcome,
         outcomes: &Outcomes,
     ) -> anyhow::Result<()> {
-        if let Some((index, prompt)) = self.triggered.remove(&root) {
-            return self.deliver(index, prompt, outcome, outcomes).await;
+        if let Some(fired) = self.triggered.shift_remove(&root) {
+            return self.deliver(fired, outcome, outcomes).await;
         }
         if self.running == Some(root) {
             self.running = None;
@@ -516,7 +529,9 @@ impl App {
     // MARK: Triggers
 
     /// Calls trigger `index`'s patch with `text`, apart from the session.
-    /// `prompt` is the prompt's contents, if `text` is them.
+    /// `prompt` is the prompt's contents, if `text` is them. Fired again
+    /// while its call runs, a trigger with `finish` calls that instead, to
+    /// tell the call to finish.
     fn fire(
         &mut self,
         index: usize,
@@ -525,18 +540,30 @@ impl App {
         outcomes: &Outcomes,
     ) -> anyhow::Result<()> {
         let trigger = &self.triggers[index];
+        let running = self
+            .triggered
+            .values()
+            .any(|fired| fired.index == index && !fired.finish);
+        let (target, finish) = match &trigger.finish {
+            Some(finish) if running => (finish, true),
+            _ => (&trigger.target, false),
+        };
         let options = CallOptions {
             session: None,
             caller: Some(format!("trigger:{}", trigger.name)),
         };
         let call = self.harness.call(
-            &trigger.patch,
-            trigger.hook.clone(),
-            trigger.input(text),
+            &target.patch,
+            target.hook.clone(),
+            target.input(text),
             options,
         )?;
-        self.triggered
-            .insert(call.root, (index, prompt.filter(|p| !p.is_empty())));
+        let fired = Fired {
+            index,
+            prompt: prompt.filter(|p| !p.is_empty() && !finish),
+            finish,
+        };
+        self.triggered.insert(call.root, fired);
         let outcomes = outcomes.clone();
         tokio::spawn(async move {
             let root = call.root;
@@ -551,16 +578,24 @@ impl App {
     /// e.g. `failed`, is shown as an error.
     async fn deliver(
         &mut self,
-        index: usize,
-        prompt: Option<String>,
+        fired: Fired,
         outcome: CallOutcome,
         outcomes: &Outcomes,
     ) -> anyhow::Result<()> {
+        let Fired {
+            index,
+            prompt,
+            finish,
+        } = fired;
         let trigger = &self.triggers[index];
         let name = trigger.name.clone();
+        let target = match (&trigger.finish, finish) {
+            (Some(finish), true) => finish,
+            _ => &trigger.target,
+        };
         let data = match outcome {
             CallOutcome::Returned { terminal, data } => {
-                let first = trigger.patch.terminals().next().map(|(id, _)| id.as_str());
+                let first = target.patch.terminals().next().map(|(id, _)| id.as_str());
                 if terminal.as_str() != REPLY
                     && first.is_some_and(|first| first != terminal.as_str())
                 {
@@ -569,6 +604,10 @@ impl App {
                         format!("`{name}` exited through `{terminal}`: {text}"),
                         true,
                     );
+                    return Ok(());
+                }
+                // The call it finished delivers.
+                if finish {
                     return Ok(());
                 }
                 data
@@ -581,7 +620,7 @@ impl App {
                 return Ok(());
             }
             CallOutcome::Cancelled => {
-                self.note(format!("`{name}` was cancelled"), true);
+                self.note(format!("`{name}` was cancelled"), false);
                 return Ok(());
             }
             CallOutcome::Failed { action, error } => {
