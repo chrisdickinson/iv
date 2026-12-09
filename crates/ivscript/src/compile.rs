@@ -193,13 +193,14 @@ fn modules(source: &str, tools: &[&str]) -> Result<Value, CompileError> {
         &source[..at],
         &source[at + DEFAULT.len()..]
     );
-    let mut world = String::from("import { call } from \"iv:host\";\n");
+    // Aliased, so a tool may be named `call`.
+    let mut world = String::from("import { call as __iv_call } from \"iv:host\";\n");
     for tool in tools {
         if !is_identifier(tool) {
             return Err(CompileError::ToolName((*tool).to_owned()));
         }
         world.push_str(&format!(
-            "export const {tool} = args => call({}, args);\n",
+            "export const {tool} = args => __iv_call({}, args);\n",
             Value::from(*tool)
         ));
     }
@@ -387,7 +388,9 @@ mod tests {
         let world = modules["modules"]["/@porffor-runtime/node/iv:world.js"]
             .as_str()
             .unwrap();
-        assert!(world.contains(r#"export const read_file = args => call("read_file", args);"#));
+        assert!(
+            world.contains(r#"export const read_file = args => __iv_call("read_file", args);"#)
+        );
     }
 
     #[test]

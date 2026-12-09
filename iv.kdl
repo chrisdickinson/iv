@@ -250,6 +250,52 @@ agent researcher {
 //         param error "string"
 //     }
 // }
+//
+// A script can continue the call too, through a world with a `middleware`
+// profile, and so inspect or change the result. This one shortens long
+// results; runner.kdl's `intercept caller="agent" interface="fs"
+// invoke="truncate"` would apply it to what models read, while patches still
+// get whole files.
+//
+// world mw {
+//     profile next {
+//         interface "middleware"
+//     }
+// }
+// patch truncate {
+//     hook start {
+//         param world "string"
+//         param profile "string"
+//         param interface "string"
+//         param tool "string"
+//         param arguments "any"
+//         out "trim"
+//     }
+//     script trim world="mw" profile="next" {
+//         param world "string"
+//         param profile "string"
+//         param interface "string"
+//         param tool "string"
+//         param arguments "any"
+//         returns "any"
+//         source #"""
+//             import { call } from "iv:world";
+//             export default async () => {
+//                 const text = await call({});
+//                 if (typeof text !== "string" || text.length <= 16000) return text;
+//                 return `${text.slice(0, 12000)}… [${text.length - 12000} more bytes]`;
+//             };
+//             """#
+//         success "success"
+//         error "error"
+//     }
+//     terminal success {
+//         returns "any"
+//     }
+//     terminal error {
+//         param error "string"
+//     }
+// }
 
 // Dictates into the TUI's prompt: runner.kdl's `trigger voice` calls it,
 // with the prompt's text, which listening doesn't need.
