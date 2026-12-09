@@ -88,10 +88,10 @@ the answer follows the arrow.
 
 - [x] Where it lives → the runner names intercepts; the patches they call are the image's
 - [x] Ordering → listing order, outermost first
-- [x] Disposition → none: the patch is the tool; `done` is the result, `error` a failure
-- [x] Typing → `done` must satisfy the tool's `returns`; `caller=` keeps model-only shaping (e.g. truncation) away from patches
+- [x] Disposition → none: the patch is the tool; `success` is the result, `error` a failure
+- [x] Typing → `success` must satisfy the tool's `returns`; `caller=` keeps model-only shaping (e.g. truncation) away from patches
 - [x] Recursion → an intercept skips calls from inside a call it started
-- [ ] Type an intercept pinned to one tool at link: its hook's `arguments` and `done` against that tool
+- [ ] Type an intercept pinned to one tool at link: its hook's `arguments` and `success` against that tool
 - [ ] `next.success` is `any`, so it can only feed `any` inputs; a projection node (or typing above) would let patches inspect results
 - [ ] Tracing: spans from the **Activation Log** (intercepts are root frames) and an OTLP exporter in ivcli, not a patch
   - [ ] Propagate `traceparent` to MCP servers in `_meta`

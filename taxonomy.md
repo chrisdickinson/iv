@@ -460,7 +460,7 @@ Facilitator and a **Call Action** see the same stack; intercepts wrap in the
 order the runner lists them, outermost first.
 
 The patch's `start` hook receives `{world, profile, interface, tool,
-arguments}`. Its terminals are `done` and `error`: whatever reaches `done`
+arguments}`. Its terminals are `success` and `error`, like a **Call Action**'s outputs: whatever reaches `success`
 is the tool's result, and reaching `error` (`{error}`) fails the invocation,
 as does exhaustion or a failed action. Inside, a `next` node continues the
 intercepted call, to the next intercept and finally the tool, with its
@@ -470,13 +470,13 @@ the call through, change its arguments, decline it, or change or replace
 its result, and none of that is visible to the caller. The continuation
 runs in the intercepted call's context.
 
-Whatever reaches `done` must satisfy the tool's declared `returns`, or the
+Whatever reaches `success` must satisfy the tool's declared `returns`, or the
 invocation fails, so an intercept can't break a typed edge. An intercept
 doesn't apply to calls made from inside a call it started (Root Frames
 inherit this from the tool calls that start them), so an approving agent's
 own tools aren't sent back to it. Link fails if an intercept's patch is
 missing, its `start` hook can't take that input, or its terminals aren't
-exactly `done` and `error`.
+exactly `success` and `error`.
 
 Middleware can't add tools to a World Spec: a tool the model can see is the
 definition's to declare.
