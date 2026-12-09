@@ -67,7 +67,6 @@ fn spec(source: &str) -> PatchSpec {
     let input = Schema::object([("path", Schema::string())]);
     let args = ScriptArgs {
         world: Some("w".to_owned()),
-        profile: Some("files".to_owned()),
         source: source.to_owned(),
         input: input.clone(),
         returns: Schema::any(),
@@ -150,7 +149,7 @@ async fn test_script_calls_tools_and_returns_to_success() {
     let patch = link(
         &spec(
             r#"
-import { read_file } from "iv:world";
+import { read_file } from "iv:w/files";
 export default async ({ path }) => {
     const text = await read_file({ path });
     const lines = text.split("\n");
@@ -179,7 +178,7 @@ async fn test_script_routes_a_failed_call_to_error() {
     let patch = link(
         &spec(
             r#"
-import { read_file } from "iv:world";
+import { read_file } from "iv:w/files";
 export default ({ path }) => read_file({ path });
 "#,
         ),

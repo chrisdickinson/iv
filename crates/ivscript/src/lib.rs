@@ -1,5 +1,5 @@
 //! Patch nodes written in JavaScript: [`SCRIPT`] compiles a node's source to
-//! Wasm when it links, with the tools of a world's profile as imports, and
+//! Wasm when it links, with the tools of a world's profiles as imports, and
 //! runs it under Wasmtime.
 //!
 //! The toolchain is hermetic: Porffor's compiler, which turns JavaScript into
@@ -8,11 +8,12 @@
 //! the toolchain's directory; see [`Toolchain`].
 //!
 //! A script is an ES module. Its default export takes the node's input and
-//! returns, or resolves to, its result; it imports the profile's tools,
-//! each a function from arguments to result, from `iv:world`:
+//! returns, or resolves to, its result. A script node names a world, whose
+//! profiles' tools, each a function from arguments to result, it may import
+//! from `iv:<world>/<profile>`:
 //!
 //! ```js
-//! import { read_file } from "iv:world";
+//! import { read_file } from "iv:code/workspace";
 //! export default async ({ path }) => {
 //!     const text = await read_file({ path });
 //!     return { lines: text.split("\n").length };
@@ -21,7 +22,7 @@
 //!
 //! A script in a patch that intercepts tools (see `ivagent::middleware`) may
 //! continue the intercepted call with `next` from `iv:middleware`: `next(args)`
-//! calls it with `args`, `next()` with its original arguments; `call()`
+//! calls it with `args`, `next()` with its original arguments; `invocation()`
 //! returns the call, `{world, profile, interface, tool, arguments}`, as the
 //! patch's `start` hook got it. Such a script needn't name a world.
 //!
@@ -40,7 +41,7 @@ mod compile;
 mod runtime;
 mod toolchain;
 
-pub use compile::{Build, CompileError};
+pub use compile::{Build, CompileError, World};
 pub use ivagent::{SCRIPT, ScriptArgs};
 pub use runtime::script;
 pub use toolchain::{TOOLCHAIN_ENV, Toolchain, ToolchainError};

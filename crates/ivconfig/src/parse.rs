@@ -2175,45 +2175,30 @@ impl Source<'_> {
                     (PatchNode::Call(args), outputs)
                 }
                 "script" => {
-                    let props = self.entries_named(child, &["world", "profile"], &owner)?;
-                    let prop = |key: &str| -> Result<Option<String>, ConfigError> {
-                        props
-                            .get(key)
-                            .map(|value| {
-                                value.as_string().map(str::to_owned).ok_or_else(|| {
-                                    self.error(child, format!("{owner}: `{key}=` is a string"))
-                                })
+                    if child.entry("profile").is_some() {
+                        return Err(self.error(
+                            child,
+                            format!(
+                                "{owner} takes no `profile=`: it imports a profile's tools from \
+                                 `iv:<world>/<profile>`"
+                            ),
+                        ));
+                    }
+                    let props = self.entries_named(child, &["world"], &owner)?;
+                    let world = props
+                        .get("world")
+                        .map(|value| {
+                            value.as_string().map(str::to_owned).ok_or_else(|| {
+                                self.error(child, format!("{owner}: `world=` is a string"))
                             })
-                            .transpose()
-                    };
-                    let (world, profile) = (prop("world")?, prop("profile")?);
-                    match (&world, &profile) {
-                        (Some(world), Some(profile)) => {
-                            worlds
-                                .get(world)
-                                .ok_or_else(|| {
-                                    self.error(
-                                        child,
-                                        format!("{owner} names unknown world `{world}`"),
-                                    )
-                                })?
-                                .get(profile)
-                                .ok_or_else(|| {
-                                    self.error(
-                                        child,
-                                        format!(
-                                            "{owner}: world `{world}` has no profile `{profile}`"
-                                        ),
-                                    )
-                                })?;
-                        }
-                        (None, None) => {}
-                        _ => {
-                            return Err(self.error(
-                                child,
-                                format!("{owner} needs `world=` and `profile=` together"),
-                            ));
-                        }
+                        })
+                        .transpose()?;
+                    if let Some(world) = &world
+                        && !worlds.contains_key(world)
+                    {
+                        return Err(
+                            self.error(child, format!("{owner} names unknown world `{world}`"))
+                        );
                     }
                     let parameters = self.params(child, &owner)?;
                     if !parameters.descriptions.is_empty() {
@@ -2244,7 +2229,6 @@ impl Source<'_> {
                         })?;
                     let args = ScriptArgs {
                         world,
-                        profile,
                         source,
                         input: parameters.schema,
                         returns,

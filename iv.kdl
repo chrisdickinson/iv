@@ -178,7 +178,8 @@ agent researcher {
 //
 // A `script` node runs JavaScript, compiled to Wasm when the image links
 // (build the toolchain once with `just script-toolchain`). Its default export
-// takes the input, and the profile's tools are imports from `iv:world`. What
+// takes the input, and its world's tools are imports from
+// `iv:<world>/<profile>`, a module per profile. What
 // it returns leaves on `success`, checked against `returns`; what it throws,
 // on `error`:
 //
@@ -187,13 +188,13 @@ agent researcher {
 //         param path "string"
 //         out "count"
 //     }
-//     script count world="code" profile="workspace" {
+//     script count world="code" {
 //         param path "string"
 //         returns "object" {
 //             param lines "integer"
 //         }
 //         source #"""
-//             import { read_file } from "iv:world";
+//             import { read_file } from "iv:code/workspace";
 //             export default async ({ path }) => {
 //                 const text = await read_file({ path });
 //                 return { lines: text.split("\n").length };
@@ -253,7 +254,7 @@ agent researcher {
 //
 // A script can continue the call too, with `next` from `iv:middleware`:
 // `next(args)` calls the intercepted tool with `args`, `next()` with the
-// original arguments, and `call()` returns the call as `start` got it. This one shortens long results; runner.kdl's `intercept caller="agent" interface="fs"
+// original arguments, and `invocation()` returns the call as `start` got it. This one shortens long results; runner.kdl's `intercept caller="agent" interface="fs"
 // invoke="truncate"` would apply it to what models read, while patches still
 // get whole files.
 //

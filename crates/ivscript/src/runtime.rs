@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use indexmap::IndexMap;
 use ivagent::tools::patch::Agents;
 use ivagent::world::ToolImpl;
-use ivagent::{Attachment, CallError, ERROR, LinkContext, SUCCESS, Scope, ScriptArgs, middleware};
+use ivagent::{CallError, ERROR, LinkContext, SUCCESS, ScriptArgs, middleware};
 use ivcore::{ActionContext, Behavior, Emission, Intrinsic, Schema, Signature};
 use serde_json::{Value, json};
 use wasmtime::{
@@ -20,11 +20,11 @@ use wasmtime_wasi::p1::WasiP1Ctx;
 use wasmtime_wasi::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
 use wasmtime_wasi::{I32Exit, WasiCtxBuilder, p1};
 
-use crate::compile::ascii_json;
+use crate::compile::{World, ascii_json, call_name};
 use crate::toolchain::{EPOCH, Toolchain};
 
-/// The host call answering `iv:middleware`'s `call()`.
-const INTERCEPTED: &str = "iv:intercepted";
+/// The host call answering `iv:middleware`'s `invocation()`.
+const INVOCATION: &str = "iv:invocation";
 
 /// How long a run may take.
 const TIME_LIMIT: Duration = Duration::from_secs(60);
@@ -45,7 +45,6 @@ struct Script {
     pre: InstancePre<Guest>,
     input: Schema,
     returns: Schema,
-    attachment: Option<Arc<Attachment>>,
     tools: Arc<IndexMap<String, Tool>>,
     agents: Arc<Agents>,
 }
@@ -89,9 +88,6 @@ impl Intrinsic for Script {
     }
 
     async fn run(&self, ctx: ActionContext, input: Value) -> anyhow::Result<Vec<Emission>> {
-        if let Some(attachment) = &self.attachment {
-            attachment.attach(&Scope::of(&ctx)).await?;
-        }
         let engine = self.pre.module().engine();
         let log = MemoryOutputPipe::new(LOG_CAPACITY);
         let wasi = WasiCtxBuilder::new()
@@ -161,49 +157,43 @@ impl Intrinsic for Script {
     }
 }
 
-/// Constructs [`SCRIPT`](crate::SCRIPT): compiles the script, with the
-/// linked world's profile's tools as `iv:world`.
+/// Constructs [`SCRIPT`](crate::SCRIPT): compiles the script, with each of
+/// its world's profiles' tools as `iv:<world>/<profile>`.
 pub fn script(args: &Value, ctx: &LinkContext<'_>) -> anyhow::Result<Arc<dyn Intrinsic>> {
     let args: ScriptArgs = serde_json::from_value(args.clone())?;
-    let linked = match (&args.world, &args.profile) {
-        (Some(world), Some(profile)) => Some(
-            ctx.worlds
-                .get(world)
-                .ok_or_else(|| CallError::UnknownWorld(world.clone()))?
-                .profiles
-                .get(profile)
-                .ok_or_else(|| CallError::UnknownProfile {
-                    world: world.clone(),
-                    profile: profile.clone(),
-                })?,
-        ),
-        (None, None) => None,
-        _ => anyhow::bail!("a script names a world and a profile, or neither"),
-    };
     let mut tools = IndexMap::new();
-    if let Some(linked) = linked {
-        for name in linked.selected() {
-            if let Some((spec, implementation)) = linked.tool(name) {
-                tools.insert(
-                    name.to_owned(),
-                    Tool {
-                        parameters: spec.parameters.schema.clone(),
-                        returns: spec.returns.clone(),
-                        implementation: implementation.clone(),
-                    },
-                );
+    let mut world = World::default();
+    if let Some(name) = &args.world {
+        let linked = ctx
+            .worlds
+            .get(name)
+            .ok_or_else(|| CallError::UnknownWorld(name.clone()))?;
+        world.name = name;
+        for (profile, linked) in &linked.profiles {
+            let mut names = Vec::new();
+            for name in linked.selected() {
+                if let Some((spec, implementation)) = linked.tool(name) {
+                    names.push(name);
+                    tools.insert(
+                        call_name(profile, name),
+                        Tool {
+                            parameters: spec.parameters.schema.clone(),
+                            returns: spec.returns.clone(),
+                            implementation: implementation.clone(),
+                        },
+                    );
+                }
             }
+            world.profiles.push((profile, names));
         }
     }
     let toolchain = Toolchain::shared()?;
-    let names: Vec<&str> = tools.keys().map(String::as_str).collect();
-    let wasm = toolchain.compile(&args.source, &names)?;
+    let wasm = toolchain.compile(&args.source, &world)?;
     let module = Module::new(toolchain.guests(), &wasm).map_err(anyhow::Error::from)?;
     Ok(Arc::new(Script {
         pre: linker(toolchain.guests())?.instantiate_pre(&module)?,
         input: args.input,
         returns: args.returns,
-        attachment: linked.and_then(|linked| linked.attachment().cloned()),
         tools: Arc::new(tools),
         agents: ctx.agents.clone(),
     }))
@@ -288,7 +278,7 @@ async fn call(
     let request: Value =
         serde_json::from_slice(request).map_err(|error| format!("a malformed call ({error})"))?;
     let name = request["tool"].as_str().unwrap_or_default();
-    if name == INTERCEPTED {
+    if name == INVOCATION {
         return middleware::intercepted(agents, ctx).map_err(|error| format!("{error:#}"));
     }
     if name == ivagent::NEXT {
