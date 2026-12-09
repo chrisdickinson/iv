@@ -627,8 +627,8 @@ mod tests {
     use std::sync::Arc;
 
     use ivagent::{
-        AllowAll, Image, ImageError, LinkProblem, MemoryStore, ProviderPath, Registry, SCRIPT,
-        ScriptArgs, Services, World, tools,
+        AllowAll, Capability, Image, ImageError, LinkProblem, MemoryStore, ProviderPath, Registry,
+        SCRIPT, ScriptArgs, Services, World, tools,
     };
     use serde_json::{Value, json};
 
@@ -1967,13 +1967,50 @@ provider b {
     }
 
     #[test]
+    fn test_slots_request_a_context_size_and_providers_declare_one() {
+        let config = Config::parse(
+            "provider main {\n    capabilities \"image\" context_size_request=8192\n}\n",
+            Path::new("iv.kdl"),
+        )
+        .unwrap();
+        let requires: Vec<Capability> = config.slots["main"]
+            .requires
+            .iter()
+            .map(|requirement| requirement.capability)
+            .collect();
+        assert_eq!(requires, [Capability::Image, Capability::ContextSize(8192)]);
+
+        let error = Config::parse(
+            "provider main {\n    capabilities context_size=8192\n}\n",
+            Path::new("iv.kdl"),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("with `context_size_request`"),
+            "{error}"
+        );
+        let error = RunnerConfig::parse(
+            "provider p {\n    kind \"openai\"\n    base_url \"u\"\n    model \"m\"\n    \
+             capabilities context_size_request=8192\n}\n",
+            Path::new("runner.kdl"),
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("declares its window with `context_size`"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn test_link_checks_image_and_context_size() {
         let config = Config::parse(
             r#"
 provider main {
-    requires {
+    capabilities {
         image
-        context_size 32768
+        context_size_request 32768
     }
 }
 agent a {
@@ -2013,8 +2050,8 @@ agent a {
             problems,
             [
                 "provider slot `main`:\n  the slot requires `image`; the provider doesn't declare it",
-                "provider slot `main`:\n  the slot requires `context_size 32768`; the provider \
-                 doesn't declare a context_size that large",
+                "provider slot `main`:\n  the slot requires `context_size_request 32768`; the \
+                 provider doesn't declare a `context_size` that large",
             ]
         );
 
@@ -2025,7 +2062,7 @@ agent a {
             &Registry::builtin(),
         )
         .unwrap();
-        assert!(runtime.capabilities["a"].contains(&ivagent::Capability::Image));
+        assert!(runtime.capabilities["a"].contains(&Capability::Image));
     }
 
     #[test]

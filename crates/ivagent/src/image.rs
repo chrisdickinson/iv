@@ -155,7 +155,12 @@ impl fmt::Display for Requirement {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let capability = self.capability;
         match &self.reason {
-            Reason::Declared => write!(f, "the slot requires `{capability}`"),
+            Reason::Declared => match capability {
+                Capability::ContextSize(size) => {
+                    write!(f, "the slot requires `context_size_request {size}`")
+                }
+                _ => write!(f, "the slot requires `{capability}`"),
+            },
             Reason::Tools { agent } => {
                 write!(f, "agent `{agent}` has tools and requires `{capability}`")
             }
@@ -405,7 +410,7 @@ pub enum LinkProblem {
 
 fn missing(capability: &Capability) -> &'static str {
     match capability {
-        Capability::ContextSize(_) => "the provider doesn't declare a context_size that large",
+        Capability::ContextSize(_) => "the provider doesn't declare a `context_size` that large",
         _ => "the provider doesn't declare it",
     }
 }
