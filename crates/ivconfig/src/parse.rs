@@ -13,9 +13,10 @@ use ivagent::{
     Parameters, ProfileSpec, ProviderPath, REPLY, Reason, Remote, Rename, Requirement, SUCCESS,
     ScriptArgs, Selection, Slot, Template, Text, ToolSpec, WorldConfig,
 };
+use ivagent::{Delivery, TriggerSpec};
 use ivcore::schema::{Kind, Object};
 use ivcore::{Edge, OUT, Schema};
-use ivllm::{AnthropicConfig, MistralConfig, SendReasoning};
+use ivllm::{AnthropicConfig, AppleConfig, MistralConfig, SendReasoning};
 use kdl::{KdlDocument, KdlNode, KdlValue};
 use serde_json::{Map, Number, Value};
 
@@ -193,9 +194,15 @@ pub(crate) fn runner(text: &str, path: &Path) -> Result<RunnerConfig, ConfigErro
     let mut providers = IndexMap::new();
     let mut implementations = IndexMap::new();
     let mut worlds = IndexMap::new();
+    let mut triggers = IndexMap::new();
     for node in doc.nodes() {
         match node.name().value() {
             "database_url" => database_url = Some(source.string(node)?),
+            "trigger" => {
+                let name = source.name(node)?;
+                let trigger = source.trigger(node, &name)?;
+                source.insert(&mut triggers, node, "trigger", name, trigger)?;
+            }
             "profile" => {
                 let name = source.name(node)?;
                 return Err(source.error(
@@ -244,6 +251,7 @@ pub(crate) fn runner(text: &str, path: &Path) -> Result<RunnerConfig, ConfigErro
         root: root.unwrap_or_default(),
         providers,
         implementations,
+        triggers,
         browser: Arc::new(SystemBrowser::default()),
         worlds: RunnerWorlds {
             path: path.to_owned(),
@@ -633,6 +641,7 @@ const KIND_KEYS: &[(&str, &[&str])] = &[
             "cache",
         ],
     ),
+    ("apple", &["command", "socket", "max_tokens", "temperature"]),
     (
         "mistral",
         &[
@@ -903,6 +912,14 @@ impl Source<'_> {
                 temperature: self.child_f32(node, "temperature")?,
                 reasoning_effort: self.child_string(node, "reasoning_effort")?,
             },
+            "apple" => ProviderKind::Apple {
+                command: self
+                    .child_string(node, "command")?
+                    .unwrap_or_else(|| AppleConfig::DEFAULT_COMMAND.to_owned()),
+                socket: self.child_string(node, "socket")?.map(PathBuf::from),
+                max_tokens: self.child_int(node, "max_tokens")?,
+                temperature: self.child_f32(node, "temperature")?,
+            },
             _ => unreachable!("kinds are checked against `KIND_KEYS`"),
         };
         let mut capabilities = IndexSet::new();
@@ -925,6 +942,59 @@ impl Source<'_> {
             path,
             capabilities,
             kind,
+        })
+    }
+}
+
+// MARK: Triggers
+
+impl Source<'_> {
+    /// Parses a runner's `trigger`: a command or keys that call a patch.
+    fn trigger(&self, node: &KdlNode, name: &str) -> Result<TriggerSpec, ConfigError> {
+        for child in node.iter_children() {
+            let key = child.name().value();
+            if !["patch", "hook", "command", "keys", "into"].contains(&key) {
+                return Err(self.error(
+                    child,
+                    format!("trigger `{name}` has unknown child node `{key}`"),
+                ));
+            }
+        }
+        let command = match self.child(node, "command")? {
+            None => None,
+            Some(child) => {
+                let command = self.string(child)?;
+                let command = command.strip_prefix('/').unwrap_or(&command);
+                if command.is_empty() || command.contains(char::is_whitespace) {
+                    return Err(self.error(
+                        child,
+                        format!("trigger `{name}`: `command` must be one word, e.g. \"/voice\""),
+                    ));
+                }
+                Some(command.to_owned())
+            }
+        };
+        let keys = match self.child(node, "keys")? {
+            None => None,
+            Some(child) => Some(
+                self.string(child)?
+                    .parse()
+                    .map_err(|error| self.error(child, format!("trigger `{name}`: {error}")))?,
+            ),
+        };
+        let delivery = match self.child(node, "into")? {
+            None => Delivery::default(),
+            Some(child) => self
+                .string(child)?
+                .parse()
+                .map_err(|error| self.error(child, format!("trigger `{name}`: {error}")))?,
+        };
+        Ok(TriggerSpec {
+            target: self.required_string(node, "patch")?,
+            hook: self.child_string(node, "hook")?,
+            command,
+            keys,
+            delivery,
         })
     }
 }

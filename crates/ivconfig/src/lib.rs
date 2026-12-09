@@ -30,12 +30,13 @@ use ivagent::mcp::{McpServer, Transport};
 use ivagent::{
     AgentSpec, CALL, CallArgs, Capability, Deployment, ExitSpec, Image, ImageAgent, ImageProfile,
     Interface, LinkFailure, OBJECT, ObjectArgs, ProfileSpec, ProviderBinding, ProviderPath,
-    Registry, Runtime, SCRIPT, START, ScriptArgs, Services, Slot, Template, Text, WorldConfig,
+    Registry, Runtime, SCRIPT, START, ScriptArgs, Services, Slot, Template, Text, Trigger,
+    TriggerError, TriggerSpec, WorldConfig,
 };
 use ivcore::{Edge, IntrinsicRef, NodeSpec, PatchSpec, Schema};
 use ivllm::{
-    Anthropic, AnthropicConfig, Bedrock, BedrockConfig, Mistral, MistralConfig, OpenAiCompatible,
-    OpenAiConfig, Provider, SendReasoning,
+    Anthropic, AnthropicConfig, Apple, AppleConfig, Bedrock, BedrockConfig, Mistral, MistralConfig,
+    OpenAiCompatible, OpenAiConfig, Provider, SendReasoning,
 };
 
 mod import;
@@ -167,6 +168,9 @@ pub struct RunnerConfig {
     /// MCP servers by the interface each implements, in place of any
     /// built-in implementation.
     pub implementations: IndexMap<String, Transport>,
+    /// Commands and keys that call patches, by name; see
+    /// [`RunnerConfig::triggers`].
+    pub triggers: IndexMap<String, TriggerSpec>,
     /// Shows MCP servers' OAuth authorization URLs.
     pub browser: Arc<dyn Browser>,
     /// Configuration by world and profile; see
@@ -226,6 +230,15 @@ pub enum ProviderKind {
         /// Whether requests mark cache points.
         cache: bool,
     },
+    /// Apple's on-device model, through `fm serve`.
+    Apple {
+        /// The `fm` program, spawned on first use.
+        command: String,
+        /// An `fm serve --socket` already running, in place of spawning.
+        socket: Option<PathBuf>,
+        max_tokens: Option<u32>,
+        temperature: Option<f32>,
+    },
     /// Mistral's chat completions API.
     Mistral {
         base_url: String,
@@ -270,6 +283,8 @@ pub enum ConfigError {
     MissingKey { provider: String, var: String },
     #[error(transparent)]
     Link(#[from] LinkFailure),
+    #[error(transparent)]
+    Trigger(#[from] TriggerError),
 }
 
 impl Config {
@@ -363,6 +378,12 @@ impl RunnerConfig {
         image: &Image,
     ) -> Result<IndexMap<String, WorldConfig>, ConfigError> {
         self.worlds.config(image, &self.root, &self.browser)
+    }
+
+    /// Binds the runner's triggers to the patches `runtime` linked, checking
+    /// each hook takes text.
+    pub fn triggers(&self, runtime: &Runtime) -> Result<Vec<Trigger>, ConfigError> {
+        Ok(runtime.triggers(&self.triggers)?)
     }
 
     /// Builds each provider, reading API keys from the environment.
@@ -591,6 +612,20 @@ fn build_provider(name: &str, kind: &ProviderKind) -> Result<Arc<dyn Provider>, 
                 effort: effort.clone(),
                 additional_model_request_fields: additional_model_request_fields.clone(),
                 cache: *cache,
+            },
+        ))),
+        ProviderKind::Apple {
+            command,
+            socket,
+            max_tokens,
+            temperature,
+        } => Ok(Arc::new(Apple::new(
+            name,
+            AppleConfig {
+                command: command.clone(),
+                socket: socket.clone(),
+                max_tokens: *max_tokens,
+                temperature: *temperature,
             },
         ))),
         ProviderKind::Mistral {
@@ -2212,6 +2247,99 @@ agent x {
         assert_eq!(*max_tokens, 16_000);
         assert_eq!(*effort, None);
         assert!(*fallbacks);
+    }
+
+    #[test]
+    fn test_triggers_bind_hooks_that_take_text() {
+        let config = Config::parse(
+            r#"
+provider local
+agent ask {
+    provider "local"
+    system "Be brief."
+    prompt "{{message}}"
+}
+agent pair {
+    provider "local"
+    system "Be brief."
+    prompt "{{a}} {{b}}"
+}
+"#,
+            Path::new("iv.kdl"),
+        )
+        .unwrap();
+        let runner = |triggers: &str| {
+            RunnerConfig::parse(
+                &format!("provider local {{\n    kind \"apple\"\n}}\n{triggers}"),
+                Path::new("runner.kdl"),
+            )
+        };
+        let services = Services {
+            store: Arc::new(MemoryStore::default()),
+            events: tokio::sync::broadcast::channel(1).0,
+            proxy: Arc::new(AllowAll),
+        };
+        let link = |triggers: &str| {
+            let runner = runner(triggers)?;
+            let runtime = assemble(&config, &runner, &services, &Registry::builtin())?;
+            runner.triggers(&runtime)
+        };
+        let triggers = link(
+            "trigger ask {\n    patch \"ask\"\n    command \"/ask\"\n    keys \"alt-a\"\n    \
+             into \"send\"\n}\n",
+        )
+        .unwrap();
+        let [ask] = triggers.as_slice() else {
+            panic!("{triggers:?}")
+        };
+        assert_eq!(ask.command.as_deref(), Some("ask"));
+        assert_eq!(ask.delivery, ivagent::Delivery::Send);
+        assert_eq!(ask.input("hi"), json!({"message": "hi"}));
+
+        let error = link("trigger p {\n    patch \"pair\"\n    command \"pair\"\n}\n").unwrap_err();
+        assert!(
+            error.to_string().contains("a trigger passes text"),
+            "{error}"
+        );
+        let error = link(
+            "trigger a {\n    patch \"ask\"\n    keys \"alt-a\"\n}\n\
+             trigger b {\n    patch \"ask\"\n    keys \"alt-a\"\n}\n",
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("both bind Alt+A"), "{error}");
+        assert!(runner("trigger a {\n    patch \"ask\"\n    keys \"v\"\n}\n").is_err());
+        assert!(runner("trigger a {\n    patch \"ask\"\n    into \"stdout\"\n}\n").is_err());
+        let error = link("trigger a {\n    patch \"ask\"\n}\n").unwrap_err();
+        assert!(error.to_string().contains("nothing can fire it"), "{error}");
+    }
+
+    #[test]
+    fn test_apple_provider_defaults() {
+        let runner = RunnerConfig::parse(
+            "provider local {\n    kind \"apple\"\n    capabilities \"tools\" \
+             \"structured_output\"\n}\n",
+            Path::new("runner.kdl"),
+        )
+        .unwrap();
+        let ProviderKind::Apple {
+            command,
+            socket,
+            max_tokens,
+            temperature,
+        } = &runner.providers["local"].kind
+        else {
+            panic!("{:?}", runner.providers["local"].kind);
+        };
+        assert_eq!(command, "fm");
+        assert_eq!(*socket, None);
+        assert_eq!((*max_tokens, *temperature), (None, None));
+        assert!(
+            RunnerConfig::parse(
+                "provider local {\n    kind \"apple\"\n    model \"system\"\n}\n",
+                Path::new("runner.kdl"),
+            )
+            .is_err()
+        );
     }
 
     #[test]

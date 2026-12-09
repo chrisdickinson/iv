@@ -221,6 +221,7 @@ async fn main() -> anyhow::Result<()> {
             unreachable!("handled before connecting")
         }
         Command::Tui { agent } => {
+            let triggers = runner.triggers(&runtime)?;
             let agent = agent.unwrap_or(runtime.default_agent);
             anyhow::ensure!(
                 runtime.agents.contains_key(&agent),
@@ -233,6 +234,7 @@ async fn main() -> anyhow::Result<()> {
                 agents: runtime.agents,
                 agent,
                 capabilities: runtime.capabilities,
+                triggers,
             })
             .await;
             harness.flush().await;

@@ -91,6 +91,37 @@ provider main {
 //     reasoning_effort "high"
 // }
 
+// Apple's on-device model (macOS 27, Apple Intelligence on), through `fm
+// serve`, which iv starts on first use and stops on exit. Accept its terms
+// once with `sudo fm license`; `fm available` says why it isn't ready. The
+// server constrains replies to a schema but ignores tools, so iv emulates
+// them with one: a step is a call to one tool or the reply. The context is
+// small (4,096 tokens on most Macs, input and output together), so it suits
+// narrow agents more than a main one; declare yours as `context_size`.
+// `command` (default "fm"), `socket` (an `fm serve --socket` already
+// running), `max_tokens` and `temperature` are optional.
+//
+// provider local {
+//     kind "apple"
+//     capabilities "tools" "structured_output" "image" context_size=4096
+// }
+
+// A trigger calls an agent or patch from the TUI: as a command (`/tidy some
+// text`) or with keys, which pass the prompt's contents. The hook takes
+// `{text}`, or an object with one string property. `hook` defaults to the
+// patch's only hook, or an agent's `start`. `into` says where the result
+// goes: "input" (the prompt, in place of the text it took, or else at the
+// cursor), "send" (as your message), or "note" (the transcript; the default).
+// Keys need `ctrl-` or `alt-` (or are `f3` to `f24`), and can't be ones the
+// TUI uses; F1 lists triggers.
+//
+// trigger tidy {
+//     patch "tidy"
+//     command "/tidy"
+//     keys "ctrl-alt-t"
+//     into "input"
+// }
+
 // An MCP server can implement an interface in place of the built-in one, in
 // every world (or one profile of one world, with `implement <profile>` in its
 // `world` block), spawned (`command "npx" "-y" "…"`, with optional `env
