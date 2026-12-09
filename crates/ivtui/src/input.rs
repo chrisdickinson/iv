@@ -201,10 +201,7 @@ impl Input {
             KeyCode::Char('c') if alt => self.recase(|word| {
                 let mut chars = word.chars();
                 chars.next().map_or_else(String::new, |first| {
-                    first
-                        .to_uppercase()
-                        .chain(chars.flat_map(char::to_lowercase))
-                        .collect()
+                    first.to_uppercase().chain(chars.flat_map(char::to_lowercase)).collect()
                 })
             }),
             _ => {
@@ -311,11 +308,7 @@ impl Input {
     /// line's end, and moves past them.
     fn transpose(&mut self) {
         let at = self.cursor;
-        let end = if at == self.line_end() {
-            at
-        } else {
-            self.next(at)
-        };
+        let end = if at == self.line_end() { at } else { self.next(at) };
         let mid = self.prev(end);
         let start = self.prev(mid);
         if start == mid || start < self.line_start() {
@@ -780,10 +773,7 @@ mod tests {
         // Ctrl+/ arrives as Ctrl+7 from most terminals.
         input.handle(ctrl('7'));
         assert_eq!(shown(&input), "|");
-        assert!(
-            input.handle(ctrl('_')),
-            "undo with nothing to undo is still a key"
-        );
+        assert!(input.handle(ctrl('_')), "undo with nothing to undo is still a key");
         input.paste("pasted");
         input.clear();
         input.handle(ctrl('_'));
@@ -795,11 +785,7 @@ mod tests {
     #[test]
     fn reverse_search_finds_older_matches_and_restores_on_cancel() {
         let mut input = input("dra|ft");
-        input.set_history(vec![
-            "cargo test".into(),
-            "git log".into(),
-            "cargo check".into(),
-        ]);
+        input.set_history(vec!["cargo test".into(), "git log".into(), "cargo check".into()]);
         let typed = |input: &mut Input, text: &str| {
             for ch in text.chars() {
                 assert!(input.handle(plain(KeyCode::Char(ch))));
@@ -813,10 +799,7 @@ mod tests {
         // Nothing older: the match stays, marked failed.
         input.handle(ctrl('r'));
         assert_eq!(shown(&input), "|cargo test");
-        assert_eq!(
-            input.search_prompt().unwrap(),
-            "failed reverse-i-search: cargo"
-        );
+        assert_eq!(input.search_prompt().unwrap(), "failed reverse-i-search: cargo");
         input.handle(ctrl('g'));
         assert_eq!(shown(&input), "dra|ft");
         assert!(!input.searching());
