@@ -16,6 +16,10 @@ pub enum Message {
     },
     User {
         content: String,
+        /// Images that go with the text, after it. The text may refer to
+        /// them by position, e.g. `[image #1]`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<Image>,
     },
     Assistant {
         #[serde(default)]
@@ -50,6 +54,7 @@ impl Message {
     pub fn user(content: impl Into<String>) -> Self {
         Message::User {
             content: content.into(),
+            images: Vec::new(),
         }
     }
 
@@ -77,6 +82,44 @@ impl Message {
             Message::Assistant { tool_calls, .. } => tool_calls,
             _ => &[],
         }
+    }
+}
+
+/// An image in a user message: its bytes, base64-encoded, and their media
+/// type.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Image {
+    /// `image/png`, `image/jpeg`, `image/gif` or `image/webp`: the types every
+    /// provider with image input takes.
+    pub media_type: String,
+    /// Standard base64, padded.
+    pub data: String,
+}
+
+impl Image {
+    /// The media types providers take.
+    pub const MEDIA_TYPES: &[&str] = &["image/png", "image/jpeg", "image/gif", "image/webp"];
+
+    /// Returns the image as a `data:` URL, as OpenAI-style APIs take it.
+    pub fn data_url(&self) -> String {
+        format!("data:{};base64,{}", self.media_type, self.data)
+    }
+
+    /// Returns the media type's subtype, e.g. `png`.
+    pub fn format(&self) -> &str {
+        self.media_type
+            .strip_prefix("image/")
+            .unwrap_or(&self.media_type)
+    }
+}
+
+/// Elides the data, which may be megabytes.
+impl fmt::Debug for Image {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Image")
+            .field("media_type", &self.media_type)
+            .field("data", &format_args!("<{} bytes base64>", self.data.len()))
+            .finish()
     }
 }
 

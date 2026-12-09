@@ -651,16 +651,66 @@ fn is_provider_key(key: &str) -> bool {
 }
 
 impl Source<'_> {
+    /// Parses a list of capabilities, a slot's `requires` or a provider's
+    /// `capabilities`, in any mix of three forms: arguments for those without
+    /// a value (`capabilities "tools" "image"`), properties for those with one
+    /// (`context_size=32768`), and children (`capabilities { image;
+    /// context_size 32768 }`).
+    fn capabilities(&self, node: &KdlNode, owner: &str) -> Result<Vec<Capability>, ConfigError> {
+        let parse = |at: &KdlNode, name: &str, value: Option<&KdlValue>| {
+            let value =
+                match value {
+                    None => None,
+                    Some(value) => Some(value.as_integer().ok_or_else(|| {
+                        self.error(at, format!("{owner}: `{name}` takes a number"))
+                    })?),
+                };
+            Capability::parse(name, value)
+                .map_err(|error| self.error(at, format!("{owner}: {error}")))
+        };
+        let mut capabilities = Vec::new();
+        for entry in node.entries() {
+            capabilities.push(match entry.name() {
+                Some(key) => parse(node, key.value(), Some(entry.value()))?,
+                None => {
+                    let name = entry.value().as_string().ok_or_else(|| {
+                        self.error(
+                            node,
+                            format!("{owner}: capabilities are named with strings"),
+                        )
+                    })?;
+                    parse(node, name, None)?
+                }
+            });
+        }
+        for child in node.iter_children() {
+            let value = match child.entries() {
+                [] => None,
+                [entry] if entry.name().is_none() => Some(entry.value()),
+                _ => {
+                    return Err(self.error(
+                        child,
+                        format!(
+                            "{owner}: `{}` takes at most one value",
+                            child.name().value()
+                        ),
+                    ));
+                }
+            };
+            capabilities.push(parse(child, child.name().value(), value)?);
+        }
+        Ok(capabilities)
+    }
+
     /// Parses a provider requirement slot in `iv.kdl`.
     fn slot(&self, node: &KdlNode, name: &str) -> Result<Slot, ConfigError> {
         let mut requires = Vec::new();
         for child in node.iter_children() {
             match child.name().value() {
                 "requires" => {
-                    for capability in self.strings(child)? {
-                        let capability: Capability = capability.parse().map_err(|error| {
-                            self.error(child, format!("provider slot `{name}`: {error}"))
-                        })?;
+                    for capability in
+                        self.capabilities(child, &format!("provider slot `{name}`"))?
+                    {
                         requires.push(Requirement {
                             capability,
                             reason: Reason::Declared,
@@ -826,12 +876,18 @@ impl Source<'_> {
         };
         let mut capabilities = IndexSet::new();
         if let Some(child) = self.child(node, "capabilities")? {
-            for capability in self.strings(child)? {
-                capabilities.insert(
-                    capability.parse().map_err(|error| {
-                        self.error(child, format!("provider `{name}`: {error}"))
-                    })?,
-                );
+            let owner = format!("provider `{name}`");
+            for capability in self.capabilities(child, &owner)? {
+                if let Capability::ContextSize(_) = capability
+                    && capabilities
+                        .iter()
+                        .any(|have| matches!(have, Capability::ContextSize(_)))
+                {
+                    return Err(
+                        self.error(child, format!("{owner}: `context_size` is declared twice"))
+                    );
+                }
+                capabilities.insert(capability);
             }
         }
         Ok(ProviderConfig {

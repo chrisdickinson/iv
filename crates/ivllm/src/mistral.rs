@@ -271,7 +271,21 @@ fn wire_id(id: &str) -> String {
 fn wire_message(message: &Message) -> Value {
     match message {
         Message::System { content } => json!({"role": "system", "content": content}),
-        Message::User { content } => json!({"role": "user", "content": content}),
+        Message::User { content, images } if images.is_empty() => {
+            json!({"role": "user", "content": content})
+        }
+        // Mistral's image chunks take the URL bare.
+        Message::User { content, images } => {
+            let chunks = (!content.is_empty())
+                .then(|| json!({"type": "text", "text": content}))
+                .into_iter()
+                .chain(
+                    images
+                        .iter()
+                        .map(|image| json!({"type": "image_url", "image_url": image.data_url()})),
+                );
+            json!({"role": "user", "content": chunks.collect::<Vec<_>>()})
+        }
         Message::Assistant {
             content,
             tool_calls,
@@ -563,5 +577,26 @@ mod tests {
             second.finish, second.usage, second.message
         );
         assert_eq!(second.finish, FinishReason::Stop);
+    }
+
+    fn with_image() -> Message {
+        Message::User {
+            content: "What's this? [image #1]".to_owned(),
+            images: vec![crate::message::Image {
+                media_type: "image/png".to_owned(),
+                data: "iVBORw==".to_owned(),
+            }],
+        }
+    }
+
+    #[test]
+    fn test_images_follow_the_text_as_bare_data_urls() {
+        assert_eq!(
+            wire_message(&with_image()),
+            json!({"role": "user", "content": [
+                {"type": "text", "text": "What's this? [image #1]"},
+                {"type": "image_url", "image_url": "data:image/png;base64,iVBORw=="},
+            ]})
+        );
     }
 }

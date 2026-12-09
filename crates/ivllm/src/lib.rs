@@ -9,7 +9,9 @@ pub mod provider;
 
 pub use anthropic::{Anthropic, AnthropicConfig};
 pub use bedrock::{Bedrock, BedrockConfig};
-pub use message::{ConversationId, ConversationStatus, Message, Native, ToolCall, ToolDefinition};
+pub use message::{
+    ConversationId, ConversationStatus, Image, Message, Native, ToolCall, ToolDefinition,
+};
 pub use mistral::{Mistral, MistralConfig};
 pub use openai::{OpenAiCompatible, OpenAiConfig, SendReasoning};
 pub use provider::{FinishReason, Provider, ProviderError, Request, Response, ToolChoice, Usage};

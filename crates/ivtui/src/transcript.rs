@@ -145,13 +145,24 @@ impl Item {
                 Message::System { content } => {
                     lines.extend(content.lines().map(|line| Line::from(line).dark_gray()));
                 }
-                Message::User { content } => {
+                Message::User { content, images } => {
                     let mut rows = content.lines();
                     lines.push(Line::from(vec![
                         Span::raw("› ").cyan().bold(),
                         Span::raw(rows.next().unwrap_or_default()),
                     ]));
                     lines.extend(rows.map(|row| Line::from(format!("  {row}"))));
+                    if !images.is_empty() {
+                        let attached = images
+                            .iter()
+                            .enumerate()
+                            .map(|(index, image)| {
+                                format!("[image #{}: {}]", index + 1, image.format())
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        lines.push(Line::from(format!("  {attached}")).dark_gray());
+                    }
                 }
                 Message::Assistant {
                     content,
@@ -161,7 +172,10 @@ impl Item {
                 } => {
                     // Another agent's turn, e.g. in a session that changed
                     // agents, is named.
-                    if before.and_then(Item::turn).is_some_and(|other| other != agent) {
+                    if before
+                        .and_then(Item::turn)
+                        .is_some_and(|other| other != agent)
+                    {
                         lines.push(Line::from(agent.as_str()).green().bold());
                     }
                     if let Some(reasoning) = reasoning {

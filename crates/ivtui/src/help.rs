@@ -41,6 +41,7 @@ pub(crate) const BINDINGS: &[Binding] = &[
     bind("Alt+Enter", "new line", Message),
     bind("↑/↓ ^P/^N", "history", Message),
     bind("^R", "search history", Message),
+    bind("^V", "attach the clipboard's image", Message),
     bind("Home/End", "scroll to top/bottom, if empty", Message),
     bind("?", "this help, if empty", Message),
     bind("type", "filter", Menu),

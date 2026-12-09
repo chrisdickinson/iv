@@ -6,11 +6,12 @@ use std::time::Instant;
 
 use anyhow::Context;
 use async_trait::async_trait;
+use ivcore::schema::Kind;
 use ivcore::{
     ActionContext, Behavior, Emission, Intrinsic, RecordId, Schema, SessionId, Signature,
 };
 use ivllm::{
-    ConversationId, ConversationStatus, FinishReason, Message, Provider, Request, Response,
+    ConversationId, ConversationStatus, FinishReason, Image, Message, Provider, Request, Response,
     ToolCall, ToolChoice, ToolDefinition,
 };
 use serde_json::{Value, json};
@@ -23,6 +24,19 @@ use crate::world::{Verdict, World, WorldBinding, WorldSpec};
 
 /// The output of an agent without an exit requirement.
 pub const REPLY: &str = "reply";
+
+/// The key of the images an agent's input may carry beside its prompt's
+/// variables, each `{"media_type": "image/png", "data": "<base64>"}`. They
+/// follow the prompt in its user message.
+pub const IMAGES: &str = "images";
+
+/// An image in an agent's input.
+pub fn image_schema() -> Schema {
+    Schema::object([
+        ("media_type", Schema::string()),
+        ("data", Schema::string().describe("Standard base64.")),
+    ])
+}
 
 /// How many times the model may fail to satisfy an exit requirement.
 const EXIT_ATTEMPTS: usize = 3;
@@ -44,6 +58,8 @@ pub struct Facilitator {
     /// Accepts `{"<exit>": <arguments>}` for each exit.
     pub(crate) conclusion: Schema,
     pub(crate) max_turns: usize,
+    /// Whether the provider takes images in user messages.
+    pub(crate) images: bool,
     pub(crate) services: Services,
 }
 
@@ -56,6 +72,8 @@ pub struct FacilitatorParts<'a> {
     pub world: &'a World,
     pub exits: Vec<ToolDefinition>,
     pub max_turns: usize,
+    /// Whether the provider takes images, so a prompt may carry them.
+    pub images: bool,
 }
 
 impl Facilitator {
@@ -96,13 +114,24 @@ impl Facilitator {
             conclusion,
             exits: parts.exits,
             max_turns: parts.max_turns,
+            images: parts.images,
             services,
         })
     }
 
-    /// Returns the schema of a facilitator's input: a rendered prompt.
+    /// Returns the schema of a facilitator's input: a rendered prompt, and
+    /// any images that go with it.
     pub fn input_schema() -> Schema {
-        Schema::object([("prompt", Schema::string())])
+        let Kind::Object(mut object) = Schema::object([
+            ("prompt", Schema::string()),
+            (IMAGES, Schema::array(image_schema())),
+        ])
+        .kind
+        else {
+            unreachable!("`Schema::object` builds an object")
+        };
+        object.required.shift_remove(IMAGES);
+        Kind::Object(object).into()
     }
 
     /// Returns the schema of the `reply` output.
@@ -140,6 +169,7 @@ impl Intrinsic for Facilitator {
             .get("prompt")
             .and_then(Value::as_str)
             .context("facilitator input has no `prompt`")?;
+        let images = self.images(&input)?;
         let scope = Scope::of(&ctx);
         self.binding
             .attach(&scope)
@@ -156,7 +186,12 @@ impl Intrinsic for Facilitator {
             services: &self.services,
             conversation: Some(transcript.id),
         };
-        transcript.push(Message::user(prompt)).await?;
+        transcript
+            .push(Message::User {
+                content: prompt.to_owned(),
+                images,
+            })
+            .await?;
         self.converse(&ctx, &mut transcript).await?;
 
         if self.exits.is_empty() {
@@ -182,6 +217,33 @@ impl Intrinsic for Facilitator {
 }
 
 impl Facilitator {
+    /// Returns the images the input carries, failing before the
+    /// conversation starts if the provider doesn't take them.
+    fn images(&self, input: &Value) -> anyhow::Result<Vec<Image>> {
+        let Some(images) = input.get(IMAGES) else {
+            return Ok(Vec::new());
+        };
+        let images: Vec<Image> =
+            serde_json::from_value(images.clone()).context("facilitator input has bad `images`")?;
+        if !images.is_empty() && !self.images {
+            anyhow::bail!(
+                "agent `{}`'s provider doesn't declare `image`, so its prompt can't carry images",
+                self.agent
+            );
+        }
+        if let Some(image) = images
+            .iter()
+            .find(|image| !Image::MEDIA_TYPES.contains(&image.media_type.as_str()))
+        {
+            anyhow::bail!(
+                "images must be one of {}, not `{}`",
+                Image::MEDIA_TYPES.join(", "),
+                image.media_type
+            );
+        }
+        Ok(images)
+    }
+
     /// Resumes the session's inactive conversation, or starts a new one.
     async fn open(&self, ctx: &ActionContext) -> anyhow::Result<Transcript<'_>> {
         let store = &self.services.store;

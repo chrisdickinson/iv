@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::Services;
-use crate::facilitator::{Facilitator, FacilitatorParts, REPLY};
+use crate::facilitator::{Facilitator, FacilitatorParts, IMAGES, REPLY};
 use crate::image::{Capability, Reason, Requirement};
 use crate::interface::{Interface, ProfileError, ToolSpec};
 use crate::link::LinkContext;
@@ -84,6 +84,7 @@ impl Agent {
                 world: &self.world,
                 exits: self.exits,
                 max_turns: self.max_turns,
+                images: true,
             },
             services,
         )?;
@@ -118,7 +119,11 @@ impl Intrinsic for Render {
 
     async fn run(&self, _ctx: ActionContext, input: Value) -> anyhow::Result<Vec<Emission>> {
         let prompt = self.0.render(&input)?;
-        Ok(vec![Emission::new(OUT, json!({"prompt": prompt}))])
+        let mut output = json!({"prompt": prompt});
+        if let Some(images) = input.get(IMAGES) {
+            output[IMAGES] = images.clone();
+        }
+        Ok(vec![Emission::new(OUT, output)])
     }
 }
 
@@ -370,6 +375,7 @@ pub(crate) fn facilitator(
             world: &world,
             exits,
             max_turns: args.max_turns,
+            images: binding.capabilities.contains(&Capability::Image),
         },
         ctx.services.clone(),
     )?;

@@ -1901,6 +1901,134 @@ provider main {
     }
 
     #[test]
+    fn test_capabilities_take_arguments_properties_and_children() {
+        let runner = RunnerConfig::parse(
+            r#"
+provider a {
+    kind "openai"
+    base_url "http://localhost:1234/v1"
+    model "m"
+    capabilities "tools" context_size=8192
+}
+provider b {
+    kind "openai"
+    base_url "http://localhost:1234/v1"
+    model "m"
+    capabilities {
+        tools
+        image
+        context_size 32768
+    }
+}
+"#,
+            Path::new("runner.kdl"),
+        )
+        .unwrap();
+        let declared = |name: &str| -> Vec<String> {
+            runner.providers[name]
+                .capabilities
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        };
+        assert_eq!(declared("a"), ["tools", "context_size 8192"]);
+        assert_eq!(declared("b"), ["tools", "image", "context_size 32768"]);
+
+        for (capabilities, message) in [
+            ("{ image 3 }", "provider `p`: `image` takes no value"),
+            (
+                "{ context_size }",
+                "provider `p`: `context_size` needs a value, e.g. `context_size 32768`",
+            ),
+            (
+                "context_size=0",
+                "provider `p`: `context_size` must be a positive number of tokens, not `0`",
+            ),
+            (
+                "{ vision }",
+                "provider `p`: unknown capability `vision`; expected `tools`, \
+              `structured_output`, `image` or `context_size <tokens>`",
+            ),
+            (
+                "context_size=1 { context_size 2 }",
+                "provider `p`: `context_size` is declared twice",
+            ),
+        ] {
+            let error = RunnerConfig::parse(
+                &format!(
+                    "provider p {{\n    kind \"openai\"\n    base_url \"u\"\n    model \"m\"\n    \
+                     capabilities {capabilities}\n}}\n"
+                ),
+                Path::new("runner.kdl"),
+            )
+            .unwrap_err();
+            assert!(error.to_string().ends_with(message), "{error}");
+        }
+    }
+
+    #[test]
+    fn test_link_checks_image_and_context_size() {
+        let config = Config::parse(
+            r#"
+provider main {
+    requires {
+        image
+        context_size 32768
+    }
+}
+agent a {
+    provider "main"
+}
+"#,
+            Path::new("iv.kdl"),
+        )
+        .unwrap();
+        let services = Services {
+            store: Arc::new(MemoryStore::default()),
+            events: tokio::sync::broadcast::channel(1).0,
+            proxy: Arc::new(AllowAll),
+        };
+        let runner = |capabilities: &str| {
+            RunnerConfig::parse(
+                &format!(
+                    "provider main {{\n    kind \"openai\"\n    base_url \"u\"\n    model \"m\"\n    \
+                     capabilities {capabilities}\n}}\n"
+                ),
+                Path::new("runner.kdl"),
+            )
+            .unwrap()
+        };
+        let error = assemble(
+            &config,
+            &runner("context_size=8192"),
+            &services,
+            &Registry::builtin(),
+        )
+        .unwrap_err();
+        let ConfigError::Link(failure) = error else {
+            panic!("{error:?}");
+        };
+        let problems: Vec<String> = failure.problems.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            problems,
+            [
+                "provider slot `main`:\n  the slot requires `image`; the provider doesn't declare it",
+                "provider slot `main`:\n  the slot requires `context_size 32768`; the provider \
+                 doesn't declare a context_size that large",
+            ]
+        );
+
+        let runtime = assemble(
+            &config,
+            &runner(r#""image" context_size=65536"#),
+            &services,
+            &Registry::builtin(),
+        )
+        .unwrap();
+        assert!(runtime.capabilities["a"].contains(&ivagent::Capability::Image));
+    }
+
+    #[test]
     fn test_linked_patches_record_their_image() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../iv.kdl");
         let config = Config::load(&path).unwrap();

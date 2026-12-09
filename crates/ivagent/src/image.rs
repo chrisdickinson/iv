@@ -13,7 +13,7 @@ use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use ivcore::{ImageHash, LinkError, NodeSpec, Patch, PatchSpec, Schema};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -33,6 +33,11 @@ pub const FORMAT: u32 = 4;
 // MARK: Provider slots
 
 /// Something a provider can do that an agent may require.
+///
+/// A runner declares its provider's; a slot requires some, and linking
+/// checks that the slot's provider declares each. Every kind of provider can
+/// send what each capability needs; whether the model behind it handles it
+/// is the runner's to declare.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Capability {
@@ -41,37 +46,84 @@ pub enum Capability {
     /// Constrains a reply to JSON a schema accepts, as an agent's
     /// conclusion is.
     StructuredOutput,
+    /// Accepts images in user messages.
+    Image,
+    /// A context window of this many tokens: the size a provider declares,
+    /// or the least a slot requires.
+    ContextSize(u32),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum CapabilityError {
-    #[error("unknown capability `{0}`; expected `tools` or `structured_output`")]
+    #[error(
+        "unknown capability `{0}`; expected `tools`, `structured_output`, `image` or \
+         `context_size <tokens>`"
+    )]
     Unknown(String),
     #[error(
         "`tool_choice` is retired: exits conclude with structured output; declare `structured_output`"
     )]
     Retired,
+    #[error("`{0}` takes no value")]
+    Unvalued(String),
+    #[error("`{0}` needs a value, e.g. `{0} 32768`")]
+    Valued(String),
+    #[error("`context_size` must be a positive number of tokens, not `{0}`")]
+    Size(String),
+}
+
+impl Capability {
+    /// Parses a capability from its name and, for one that takes it, a
+    /// value: `image`, or `context_size 32768`.
+    pub fn parse(name: &str, value: Option<i128>) -> Result<Self, CapabilityError> {
+        let flag = |capability| match value {
+            None => Ok(capability),
+            Some(_) => Err(CapabilityError::Unvalued(name.to_owned())),
+        };
+        match name {
+            "tools" => flag(Self::Tools),
+            "structured_output" => flag(Self::StructuredOutput),
+            "image" => flag(Self::Image),
+            "context_size" => {
+                let value = value.ok_or_else(|| CapabilityError::Valued(name.to_owned()))?;
+                match u32::try_from(value) {
+                    Ok(size) if size > 0 => Ok(Self::ContextSize(size)),
+                    _ => Err(CapabilityError::Size(value.to_string())),
+                }
+            }
+            "tool_choice" => Err(CapabilityError::Retired),
+            other => Err(CapabilityError::Unknown(other.to_owned())),
+        }
+    }
+
+    /// Whether a provider that declares `declared` meets this as a
+    /// requirement: it declares the capability, or, for a context size, a
+    /// window at least as large.
+    pub fn met_by<'a>(self, declared: impl IntoIterator<Item = &'a Capability>) -> bool {
+        declared.into_iter().any(|have| match (self, *have) {
+            (Self::ContextSize(need), Self::ContextSize(size)) => size >= need,
+            (need, have) => need == have,
+        })
+    }
 }
 
 impl FromStr for Capability {
     type Err = CapabilityError;
 
+    /// Parses a capability without a value.
     fn from_str(source: &str) -> Result<Self, Self::Err> {
-        match source {
-            "tools" => Ok(Self::Tools),
-            "structured_output" => Ok(Self::StructuredOutput),
-            "tool_choice" => Err(CapabilityError::Retired),
-            other => Err(CapabilityError::Unknown(other.to_owned())),
-        }
+        Self::parse(source, None)
     }
 }
 
 impl fmt::Display for Capability {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Tools => "tools",
-            Self::StructuredOutput => "structured_output",
-        })
+        match self {
+            Self::Tools => f.write_str("tools"),
+            Self::StructuredOutput => f.write_str("structured_output"),
+            Self::Image => f.write_str("image"),
+            Self::ContextSize(size) => write!(f, "context_size {size}"),
+        }
     }
 }
 
@@ -291,6 +343,8 @@ pub struct Runtime {
     pub image: ImageHash,
     /// In the image's order.
     pub agents: IndexMap<String, Arc<Patch>>,
+    /// What each agent's provider declares, by agent.
+    pub capabilities: IndexMap<String, IndexSet<Capability>>,
     /// In the image's order.
     pub patches: IndexMap<String, Arc<Patch>>,
     pub default_agent: String,
@@ -325,7 +379,7 @@ impl fmt::Display for LinkFailure {
 pub enum LinkProblem {
     #[error("provider slot `{slot}`: the runner doesn't fill it")]
     Unfilled { slot: String },
-    #[error("provider slot `{slot}`{}:\n  {requirement}; the provider doesn't declare it", path_suffix(.path))]
+    #[error("provider slot `{slot}`{}:\n  {requirement}; {}", path_suffix(.path), missing(&.requirement.capability))]
     Capability {
         slot: String,
         path: ProviderPath,
@@ -347,6 +401,13 @@ pub enum LinkProblem {
     Agent { agent: String, source: LinkError },
     #[error("patch `{patch}`: {source}")]
     Patch { patch: String, source: LinkError },
+}
+
+fn missing(capability: &Capability) -> &'static str {
+    match capability {
+        Capability::ContextSize(_) => "the provider doesn't declare a context_size that large",
+        _ => "the provider doesn't declare it",
+    }
 }
 
 fn path_suffix(path: &ProviderPath) -> String {
@@ -377,7 +438,7 @@ impl Image {
                 continue;
             };
             for requirement in &spec.requires {
-                if !binding.capabilities.contains(&requirement.capability) {
+                if !requirement.capability.met_by(&binding.capabilities) {
                     problems.push(LinkProblem::Capability {
                         slot: slot.clone(),
                         path: binding.path.clone(),
@@ -481,9 +542,18 @@ impl Image {
             return Err(LinkFailure { image, problems });
         }
         agents.fill(linked.clone());
+        let capabilities = linked
+            .keys()
+            .map(|name| {
+                let slot = &self.agents[name].slot;
+                let declared = deployment.providers[slot].capabilities.clone();
+                (name.clone(), declared)
+            })
+            .collect();
         Ok(Runtime {
             image,
             agents: linked,
+            capabilities,
             patches,
             default_agent: self.default_agent.clone(),
         })

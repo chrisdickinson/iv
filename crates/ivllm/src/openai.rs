@@ -223,7 +223,18 @@ fn parse_arguments(raw: String) -> Value {
 fn wire_message(message: &Message, reasoning: bool) -> Value {
     match message {
         Message::System { content } => json!({"role": "system", "content": content}),
-        Message::User { content } => json!({"role": "user", "content": content}),
+        Message::User { content, images } if images.is_empty() => {
+            json!({"role": "user", "content": content})
+        }
+        Message::User { content, images } => {
+            let parts = (!content.is_empty())
+                .then(|| json!({"type": "text", "text": content}))
+                .into_iter()
+                .chain(images.iter().map(
+                    |image| json!({"type": "image_url", "image_url": {"url": image.data_url()}}),
+                ));
+            json!({"role": "user", "content": parts.collect::<Vec<_>>()})
+        }
         Message::Assistant {
             content,
             reasoning: thought,
@@ -382,6 +393,31 @@ mod tests {
         assert_eq!(
             sent(SendReasoning::Always),
             [None, earlier, None, None, this]
+        );
+    }
+
+    fn with_image() -> Message {
+        Message::User {
+            content: "What's this? [image #1]".to_owned(),
+            images: vec![crate::message::Image {
+                media_type: "image/png".to_owned(),
+                data: "iVBORw==".to_owned(),
+            }],
+        }
+    }
+
+    #[test]
+    fn test_images_follow_the_text_as_data_urls() {
+        assert_eq!(
+            wire_message(&with_image(), false),
+            json!({"role": "user", "content": [
+                {"type": "text", "text": "What's this? [image #1]"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw=="}},
+            ]})
+        );
+        assert_eq!(
+            wire_message(&Message::user("hi"), false),
+            json!({"role": "user", "content": "hi"})
         );
     }
 }
