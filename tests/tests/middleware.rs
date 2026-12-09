@@ -66,13 +66,13 @@ patch read {{
         out "call"
     }}
     call call world="w" profile="files" tool="read_file" {{
-        success "done"
-        error "failed"
+        success "success"
+        error "error"
     }}
-    terminal done {{
+    terminal success {{
         returns "string"
     }}
-    terminal failed {{
+    terminal error {{
         param error "string"
     }}
 }}
@@ -81,10 +81,10 @@ patch pass {{
         out "next"
     }}
     next next {{
-        success "done"
+        success "success"
         error "error"
     }}
-    terminal done {{
+    terminal success {{
         returns "any"
     }}
     terminal error {{
@@ -99,7 +99,7 @@ patch deny {{
         field error "denied: {{{{tool}}}}"
         out "error"
     }}
-    terminal done {{
+    terminal success {{
         returns "any"
     }}
     terminal error {{
@@ -112,9 +112,9 @@ patch replace {{
     }}
     render other {{
         field text "replaced"
-        out "done"
+        out "success"
     }}
-    terminal done {{
+    terminal success {{
         returns "any"
     }}
     terminal error {{
@@ -134,14 +134,14 @@ patch approve {{
         deny "why"
     }}
     next next {{
-        success "done"
+        success "success"
         error "error"
     }}
     render why {{
         field error "denied: {{{{reason}}}}"
         out "error"
     }}
-    terminal done {{
+    terminal success {{
         returns "any"
     }}
     terminal error {{
@@ -293,7 +293,7 @@ fn tool_result(provider: &ScriptedProvider) -> String {
 async fn test_a_passing_intercept_is_invisible() {
     let root = root("mw-pass", "hello");
     let runtime = link(&root, vec![Layer::patch("pass")], idle(), idle());
-    assert_eq!(read(&runtime).await, ("done".to_owned(), json!("hello")));
+    assert_eq!(read(&runtime).await, ("success".to_owned(), json!("hello")));
 }
 
 #[tokio::test]
@@ -303,7 +303,7 @@ async fn test_an_intercept_can_decline_the_call() {
     let runtime = link(&root, vec![Layer::patch("deny")], reader.clone(), idle());
     assert_eq!(
         read(&runtime).await,
-        ("failed".to_owned(), json!({"error": "denied: read_file"}))
+        ("error".to_owned(), json!({"error": "denied: read_file"}))
     );
     assert_eq!(
         read_with_agent(&runtime, &reader).await,
@@ -316,7 +316,7 @@ async fn test_a_replaced_result_must_satisfy_the_declared_return() {
     let root = root("mw-replace", "text");
     let runtime = link(&root, vec![Layer::patch("replace")], idle(), idle());
     let (terminal, data) = read(&runtime).await;
-    assert_eq!(terminal, "failed");
+    assert_eq!(terminal, "error");
     assert!(
         data["error"]
             .as_str()
@@ -337,7 +337,10 @@ async fn test_selectors_narrow_intercepts() {
         ..Layer::patch("deny")
     };
     let runtime = link(&root, vec![elsewhere], idle(), idle());
-    assert_eq!(read(&runtime).await, ("done".to_owned(), json!("visible")));
+    assert_eq!(
+        read(&runtime).await,
+        ("success".to_owned(), json!("visible"))
+    );
 }
 
 #[tokio::test]
@@ -352,7 +355,7 @@ async fn test_caller_splits_agents_from_patches() {
     };
     let reader = reading();
     let runtime = link(&root, vec![patches_only], reader.clone(), idle());
-    assert_eq!(read(&runtime).await.0, "failed");
+    assert_eq!(read(&runtime).await.0, "error");
     assert_eq!(read_with_agent(&runtime, &reader).await, "visible");
 }
 

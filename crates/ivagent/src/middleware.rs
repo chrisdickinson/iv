@@ -4,7 +4,7 @@
 //! An `intercept` names a patch of the image and the tools it covers. Each
 //! covered invocation calls the patch instead of the tool: its `start` hook
 //! receives `{world, profile, interface, tool, arguments}`, and whatever
-//! reaches its `done` terminal is the tool's result; reaching `error`
+//! reaches its `success` terminal is the tool's result; reaching `error`
 //! (`{error}`) fails the invocation. Inside, the patch continues to the
 //! intercepted destination (the next intercept, and finally the tool) with
 //! an [`NEXT`] node, or, from an agent, the `middleware` interface's `call`
@@ -38,8 +38,6 @@ use crate::world::ToolImpl;
 pub const NEXT: &str = "iv:next";
 /// The interface whose `call` tool continues an intercepted call, for agents.
 pub const MIDDLEWARE_INTERFACE: &str = "middleware";
-/// The terminal whose data is an intercepted call's result.
-pub const DONE: &str = "done";
 
 /// Where an invocation is going.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -316,7 +314,7 @@ impl Middleware for PatchIntercept {
         let outcome = call.outcome().await;
         guard.disarm();
         match outcome {
-            CallOutcome::Returned { terminal, data } if terminal.as_str() == DONE => Ok(data),
+            CallOutcome::Returned { terminal, data } if terminal.as_str() == SUCCESS => Ok(data),
             CallOutcome::Returned { data, .. } => anyhow::bail!(
                 "{}",
                 data.get("error")

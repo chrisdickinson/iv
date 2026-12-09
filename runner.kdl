@@ -113,7 +113,7 @@ provider main {
 // goes: "input" (the prompt, at the cursor), "replace" (the prompt, in place
 // of the text it took, unless that changed), "send" (as your message), or
 // "note" (the transcript; the default). Only a result through the patch's
-// first terminal is delivered; another (e.g. `failed`) shows as an error.
+// first terminal is delivered; another (e.g. `error`) shows as an error.
 // Esc cancels a trigger's call (when no agent turn is running), and nothing
 // is delivered. `finish` names an agent or patch that the trigger calls
 // instead when it fires again while its call runs, to tell it to finish.
@@ -166,7 +166,7 @@ trigger voice {
 // `tool=` and `caller=` ("agent" or "patch"), unset matching anything, and
 // `invoke=`s a patch of the image in place of the tool (see iv.kdl's
 // `approve`). They wrap in the order listed, outermost first. Whatever the
-// patch's `done` gets must satisfy the tool's declared `returns`.
+// patch's `success` gets must satisfy the tool's declared `returns`.
 //
 // middleware {
 //     intercept world="code" profile="cargo" invoke="approve"

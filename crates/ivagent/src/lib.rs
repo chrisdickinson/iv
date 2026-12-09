@@ -39,7 +39,7 @@ pub use interface::{
 };
 pub use link::{IntrinsicFactory, LinkContext, LinkedWorld, ProviderBinding, Registry};
 pub use middleware::{
-    Caller, DONE, Layer, LayerKind, MIDDLEWARE_INTERFACE, Middleware, NEXT, Selector, Site, Stack,
+    Caller, Layer, LayerKind, MIDDLEWARE_INTERFACE, Middleware, NEXT, Selector, Site, Stack,
 };
 pub use object::{OBJECT, ObjectArgs};
 pub use script::{SCRIPT, ScriptArgs};

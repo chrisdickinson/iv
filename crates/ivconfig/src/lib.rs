@@ -3052,10 +3052,10 @@ patch pass {
         out "next"
     }
     next next {
-        success "done"
+        success "success"
         error "error"
     }
-    terminal done {
+    terminal success {
         returns "any"
     }
     terminal error {
@@ -3065,9 +3065,9 @@ patch pass {
 patch narrow {
     hook start {
         param path "string"
-        out "done"
+        out "success"
     }
-    terminal done {
+    terminal success {
         param path "string"
     }
 }
@@ -3178,7 +3178,7 @@ middleware {
                 "intercept `narrow`: hook `start` can't take an intercepted call `{world, \
                  profile, interface, tool, arguments}` (at `$`: missing required property \
                  `path`)",
-                "intercept `narrow`: its terminals must be `done` and `error`; it has `done`",
+                "intercept `narrow`: its terminals must be `success` and `error`; it has `success`",
                 "intercept `nobody`: the image has no such patch",
             ]
         );

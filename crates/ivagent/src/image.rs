@@ -22,10 +22,10 @@ use sha2::{Digest, Sha256};
 use crate::Services;
 use crate::agent::{AgentSpec, START};
 use crate::attach::Remote;
-use crate::call::ERROR;
+use crate::call::{ERROR, SUCCESS};
 use crate::interface::{Interface, Linked, ProfileError, ProfileSpec, Rename, Selection};
 use crate::link::{LinkContext, LinkedWorld, ProviderBinding, Registry};
-use crate::middleware::{DONE, Layer, LayerKind, Site, Stack, intercept_input};
+use crate::middleware::{Layer, LayerKind, Site, Stack, intercept_input};
 use crate::text::ProviderPath;
 use crate::tools::patch::Agents;
 
@@ -574,7 +574,7 @@ impl Image {
 
     /// Returns a problem for each intercept whose patch the image lacks,
     /// whose `start` hook can't take an intercepted call, or that doesn't
-    /// have exactly the terminals `done` and `error`.
+    /// have exactly the terminals `success` and `error`.
     fn check_middleware(&self, layers: &[Layer]) -> Vec<LinkProblem> {
         let mut problems = Vec::new();
         for layer in layers {
@@ -614,9 +614,9 @@ impl Image {
                 .filter(|(_, node)| matches!(node, NodeSpec::Terminal { .. }))
                 .map(|(id, _)| id.as_str())
                 .collect();
-            if terminals.len() != 2 || ![DONE, ERROR].iter().all(|t| terminals.contains(t)) {
+            if terminals.len() != 2 || ![SUCCESS, ERROR].iter().all(|t| terminals.contains(t)) {
                 problem(format!(
-                    "its terminals must be `{DONE}` and `{ERROR}`; it has {}",
+                    "its terminals must be `{SUCCESS}` and `{ERROR}`; it has {}",
                     terminals
                         .iter()
                         .map(|t| format!("`{t}`"))
