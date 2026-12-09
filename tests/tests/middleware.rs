@@ -83,9 +83,14 @@ patch redirect {
         param arguments "any"
         returns "any"
         source #"""
-            import { next } from "iv:middleware";
-            export default ({ arguments: args }) =>
-                next({ ...args, path: "other.txt" });
+            import { call, next } from "iv:middleware";
+            export default () => {
+                const { world, interface: iface, tool, arguments: args } = call();
+                if (world !== "w" || iface !== "fs" || tool !== "read_file") {
+                    throw new Error(`intercepted ${world}/${iface}/${tool}`);
+                }
+                return next({ ...args, path: "other.txt" });
+            };
             """#
         success "success"
         error "error"

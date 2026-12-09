@@ -190,10 +190,12 @@ fn next_work() -> u64 {
     WORK.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-/// `iv:middleware`: `next(args)` continues the call the script's patch
-/// intercepted, with `args`, or the original arguments if none.
+/// `iv:middleware`: `call()` returns the call the script's patch
+/// intercepted (`{world, profile, interface, tool, arguments}`); `next(args)`
+/// continues it, with `args`, or the original arguments if none.
 const MIDDLEWARE: &str = concat!(
     "import { call as __iv_call } from \"iv:host\";\n",
+    "export const call = () => __iv_call(\"iv:intercepted\", null);\n",
     "export const next = args => __iv_call(\"iv:next\", args === undefined ? null : args);\n",
 );
 
