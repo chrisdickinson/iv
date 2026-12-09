@@ -328,8 +328,9 @@ Unknown tools, invalid arguments, denied calls, and failed invocations are all
 sent back as error results; none of them fails the Facilitator. A conversation
 that does not quiesce within a turn limit does fail it.
 
-May attach a Proxy, which intercepts tool use to evaluate it for safety
-before tool invocation.
+Review, tracing, and the like reach it as **Middleware** linked into its
+world binding; it also lets middleware shape the text of each successful
+result before the model sees it.
 
 ---
 
@@ -449,6 +450,34 @@ conversation.
 
 ---
 
+## Middleware
+
+A layer the **Runner** puts between an image's declared tools and their
+implementations. Each is a catch-all over declared tools: it sees every
+invocation of every tool its selector covers (`only world=… profile=…
+tool=…`; with none, every tool), whatever the interface. **Link** wraps each
+profile's implementations in the layers covering them, so a Facilitator and
+a **Call Action** see the same stack.
+
+Layers run in phase order (trace, review, transform), then in the order the
+runner lists them, so tracing sees denials and review sees arguments before
+any transform. Layers are type-preserving: what the stack returns must
+satisfy the tool's declared `returns`, or the invocation fails, so a layer
+can't break a typed edge. A layer may also shape the text of a successful
+result before the model sees it (e.g. truncation); patches never see that
+text, so it needn't preserve the type.
+
+A review layer may name an agent of the image, which receives `{world,
+profile, tool, arguments}` (`arguments` as JSON text) and exits `allow` or
+`deny {reason}`. Each review is its own Root Frame. Link fails if the agent
+is missing, can't take that input, lacks either exit, or has a profile the
+layer covers, since it would review its own calls.
+
+Middleware can't add tools to a World Spec: a tool the model can see is the
+definition's to declare.
+
+---
+
 ## Output
 
 Actions may have zero or more named outputs. Outputs have associated schemas. An
@@ -517,10 +546,11 @@ provider path, and the capabilities it declares.
 
 ## Proxy
 
-An element of a Facilitator.
+A review-phase **Middleware**.
 
-Invoked with a tool use call and its arguments. It may allow, disallow, or
-return its own result.
+Invoked with the invocation's site (world, profile, tool) and its arguments.
+It may allow, disallow, or return its own result, which must satisfy the
+tool's declared `returns`.
 
 ---
 
@@ -553,8 +583,8 @@ Unlike a **Conditional Action**, a Router always emits.
 
 The process that links an **Image** and runs root frames. It owns everything
 tied to a deployment (`runner.kdl`): the provider filling each slot, each
-profile's **Configuration**, the database, credentials, and the directory
-relative profile paths resolve against.
+profile's **Configuration**, its **Middleware**, the database, credentials,
+and the directory relative profile paths resolve against.
 
 ---
 
@@ -701,8 +731,8 @@ Server-provided tool implementations.
 ## Tool Invocation
 
 A tool invocation may succeed, returning a value, or fail for a number of
-reasons, returning an error. The tool may not have been allowed by a Proxy
-attached to the Facilitator, or the tool implementation may have failed.
+reasons, returning an error. A review **Middleware** may not have allowed
+it, or the tool implementation may have failed.
 
 ---
 

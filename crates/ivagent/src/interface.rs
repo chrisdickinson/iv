@@ -18,6 +18,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
 
 use crate::attach::{Attachment, Remote, RemoteTool};
+use crate::middleware::{Site, Stack};
 use crate::template::{Template, TemplateError};
 use crate::text::{Parameters, ProviderPath, Text};
 use crate::world::{Tool, ToolImpl, ToolProfile};
@@ -632,6 +633,23 @@ impl Linked {
             .check()
             .map(|selected| selected.iter().map(|spec| spec.name.as_str()).collect())
             .unwrap_or_default()
+    }
+
+    /// Wraps each of the profile's tools, a profile of `world`, in the
+    /// layers of `stack` covering it.
+    pub fn wrap(&mut self, stack: &Stack, world: &str) {
+        let Ok(selected) = self.profile.check() else {
+            return;
+        };
+        for (spec, implementation) in selected.iter().zip(&mut self.implementations) {
+            let site = Site {
+                world: world.to_owned(),
+                profile: self.profile.name.clone(),
+                interface: self.profile.interface.name.clone(),
+                tool: spec.name.clone(),
+            };
+            *implementation = stack.wrap(site, implementation.clone(), spec.returns.clone());
+        }
     }
 
     /// Returns what attaches the profile's tools, for a remote profile.

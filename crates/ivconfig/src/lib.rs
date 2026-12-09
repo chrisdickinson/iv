@@ -173,6 +173,9 @@ pub struct RunnerConfig {
     pub triggers: IndexMap<String, TriggerSpec>,
     /// Shows MCP servers' OAuth authorization URLs.
     pub browser: Arc<dyn Browser>,
+    /// Layers between the image's declared tools and their implementations,
+    /// in the order listed.
+    pub middleware: Vec<ivagent::Layer>,
     /// Configuration by world and profile; see
     /// [`RunnerConfig::world_config`].
     pub(crate) worlds: parse::RunnerWorlds,
@@ -662,8 +665,8 @@ mod tests {
     use std::sync::Arc;
 
     use ivagent::{
-        AllowAll, Capability, Image, ImageError, LinkProblem, MemoryStore, ProviderPath, Registry,
-        SCRIPT, ScriptArgs, Services, World, tools,
+        Capability, Image, ImageError, LayerKind, LinkProblem, MemoryStore, ProviderPath, Registry,
+        SCRIPT, ScriptArgs, Selector, Services, Truncate, World, tools,
     };
     use serde_json::{Value, json};
 
@@ -721,7 +724,7 @@ provider local {
         let services = Services {
             store: Arc::new(MemoryStore::default()),
             events: tokio::sync::broadcast::channel(1).0,
-            proxy: Arc::new(AllowAll),
+            middleware: Arc::new([]),
         };
         let mut registry = Registry::builtin();
         registry.register("shell", tools::command::provide);
@@ -778,7 +781,7 @@ provider local {
         let services = Services {
             store: Arc::new(MemoryStore::default()),
             events: tokio::sync::broadcast::channel(1).0,
-            proxy: Arc::new(AllowAll),
+            middleware: Arc::new([]),
         };
         let error = assemble(&config, &runner, &services, &Registry::builtin()).unwrap_err();
         let ConfigError::Link(failure) = error else {
@@ -1541,7 +1544,7 @@ provider local {
         let services = Services {
             store: Arc::new(MemoryStore::default()),
             events: tokio::sync::broadcast::channel(1).0,
-            proxy: Arc::new(AllowAll),
+            middleware: Arc::new([]),
         };
         let runtime = assemble(&config, &runner, &services, &Registry::builtin()).unwrap();
         let patch = &runtime.agents["researcher"];
@@ -1598,7 +1601,7 @@ provider local {
         let services = Services {
             store: Arc::new(MemoryStore::default()),
             events: tokio::sync::broadcast::channel(1).0,
-            proxy: Arc::new(AllowAll),
+            middleware: Arc::new([]),
         };
         let error = assemble(&config, &runner, &services, &Registry::builtin()).unwrap_err();
         let ConfigError::Link(failure) = error else {
@@ -1714,7 +1717,7 @@ agent a {
         let services = Services {
             store: Arc::new(MemoryStore::default()),
             events: tokio::sync::broadcast::channel(1).0,
-            proxy: Arc::new(AllowAll),
+            middleware: Arc::new([]),
         };
         let runtime = assemble(&config, &runner, &services, &Registry::builtin()).unwrap();
         assert!(runtime.agents.contains_key(&runtime.default_agent));
@@ -1733,7 +1736,7 @@ agent a {
         let services = Services {
             store: Arc::new(MemoryStore::default()),
             events: tokio::sync::broadcast::channel(1).0,
-            proxy: Arc::new(AllowAll),
+            middleware: Arc::new([]),
         };
         let runtime = assemble(&config, &runner, &services, &Registry::builtin()).unwrap();
         let specs = config.agent_specs();
@@ -1773,7 +1776,7 @@ provider local {
         let services = Services {
             store: Arc::new(MemoryStore::default()),
             events: tokio::sync::broadcast::channel(1).0,
-            proxy: Arc::new(AllowAll),
+            middleware: Arc::new([]),
         };
         let error = assemble(&config, &runner, &services, &Registry::default()).unwrap_err();
         let ConfigError::Link(failure) = error else {
@@ -1912,7 +1915,7 @@ provider main {
         let services = Services {
             store: Arc::new(MemoryStore::default()),
             events: tokio::sync::broadcast::channel(1).0,
-            proxy: Arc::new(AllowAll),
+            middleware: Arc::new([]),
         };
         let error = assemble(&config, &runner, &services, &Registry::builtin()).unwrap_err();
         let ConfigError::Link(failure) = error else {
@@ -2059,7 +2062,7 @@ agent a {
         let services = Services {
             store: Arc::new(MemoryStore::default()),
             events: tokio::sync::broadcast::channel(1).0,
-            proxy: Arc::new(AllowAll),
+            middleware: Arc::new([]),
         };
         let runner = |capabilities: &str| {
             RunnerConfig::parse(
@@ -2111,7 +2114,7 @@ agent a {
         let services = Services {
             store: Arc::new(MemoryStore::default()),
             events: tokio::sync::broadcast::channel(1).0,
-            proxy: Arc::new(AllowAll),
+            middleware: Arc::new([]),
         };
         let runtime = assemble(&config, &runner, &services, &Registry::builtin()).unwrap();
         assert_eq!(runtime.image, build(&config).unwrap().hash());
@@ -2278,7 +2281,7 @@ agent pair {
         let services = Services {
             store: Arc::new(MemoryStore::default()),
             events: tokio::sync::broadcast::channel(1).0,
-            proxy: Arc::new(AllowAll),
+            middleware: Arc::new([]),
         };
         let link = |triggers: &str| {
             let runner = runner(triggers)?;
@@ -2653,7 +2656,7 @@ implement issues {
         let services = Services {
             store: Arc::new(MemoryStore::default()),
             events: tokio::sync::broadcast::channel(1).0,
-            proxy: Arc::new(AllowAll),
+            middleware: Arc::new([]),
         };
         let runtime = assemble(&config, &runner, &services, &Registry::builtin()).unwrap();
         assert!(runtime.agents.contains_key("a"));
@@ -2665,7 +2668,7 @@ implement issues {
         Services {
             store: Arc::new(MemoryStore::default()),
             events: tokio::sync::broadcast::channel(1).0,
-            proxy: Arc::new(AllowAll),
+            middleware: Arc::new([]),
         }
     }
 
@@ -3021,6 +3024,140 @@ agent z {
             [
                 "the runner configures world `nope`, which the image doesn't have",
                 "the runner configures profile `other` in world `z`, which doesn't have it",
+            ]
+        );
+    }
+
+    // MARK: Middleware
+
+    const REVIEWED: &str = r#"
+provider local
+world code {
+    profile time
+}
+agent assistant {
+    provider "local"
+    using "code"
+}
+agent approver {
+    provider "local"
+    prompt "May `{{tool}}` of `{{profile}}` in `{{world}}` run with {{arguments}}?"
+    exit allow {
+        description "Allows the call."
+    }
+    exit deny {
+        description "Denies the call."
+        param reason "string"
+    }
+}
+"#;
+
+    fn reviewed_runner(middleware: &str) -> RunnerConfig {
+        RunnerConfig::parse(
+            &format!(
+                r#"
+provider local {{
+    kind "openai"
+    capabilities "tools" "structured_output"
+    base_url "http://localhost:1234/v1"
+    model "m"
+}}
+{middleware}
+"#
+            ),
+            Path::new("runner.kdl"),
+        )
+        .unwrap()
+    }
+
+    fn link_problems(iv: &str, runner: &RunnerConfig) -> Vec<String> {
+        let config = Config::parse(iv, Path::new("iv.kdl")).unwrap();
+        let services = Services {
+            store: Arc::new(MemoryStore::default()),
+            events: tokio::sync::broadcast::channel(1).0,
+            middleware: runner.middleware.clone().into(),
+        };
+        match assemble(&config, runner, &services, &Registry::builtin()) {
+            Ok(_) => Vec::new(),
+            Err(ConfigError::Link(failure)) => {
+                failure.problems.iter().map(ToString::to_string).collect()
+            }
+            Err(error) => panic!("{error:?}"),
+        }
+    }
+
+    #[test]
+    fn test_runner_parses_middleware_in_order() {
+        let runner = reviewed_runner(
+            r#"
+middleware {
+    truncate {
+        max_bytes 100
+        only world="code"
+    }
+    review {
+        agent "approver"
+        only world="code" profile="time"
+        only tool="now"
+    }
+    trace
+}
+"#,
+        );
+        let layers: Vec<_> = runner.middleware.iter().map(|layer| layer.name()).collect();
+        assert_eq!(layers, ["truncate", "review", "trace"]);
+        assert!(matches!(
+            &runner.middleware[0].kind,
+            LayerKind::Truncate(Truncate {
+                max_bytes: 100,
+                head: 12_000,
+                tail: 2_000
+            })
+        ));
+        assert_eq!(runner.middleware[1].only.len(), 2);
+        assert_eq!(
+            runner.middleware[1].only[0],
+            Selector {
+                world: Some("code".into()),
+                profile: Some("time".into()),
+                tool: None,
+            }
+        );
+        assert!(runner.middleware[2].only.is_empty());
+    }
+
+    #[test]
+    fn test_runner_rejects_unknown_middleware() {
+        let error = RunnerConfig::parse("middleware {\n    cache\n}\n", Path::new("runner.kdl"))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("unknown middleware `cache`"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn test_review_links_with_a_reviewing_agent() {
+        let runner =
+            reviewed_runner("middleware {\n    review {\n        agent \"approver\"\n    }\n}\n");
+        assert_eq!(link_problems(REVIEWED, &runner), Vec::<String>::new());
+    }
+
+    #[test]
+    fn test_review_requires_its_agent_and_exits() {
+        let runner = reviewed_runner(
+            "middleware {\n    review {\n        agent \"assistant\"\n    }\n    review {\n        agent \"nobody\"\n    }\n}\n",
+        );
+        assert_eq!(
+            link_problems(REVIEWED, &runner),
+            [
+                "middleware `review`: agent `assistant` can't take a review `{world, profile, \
+                 tool, arguments}` (at `$`: missing required property `message`)",
+                "middleware `review`: agent `assistant` has no `allow` exit",
+                "middleware `review`: agent `assistant` has no `deny` exit",
+                "middleware `review`: agent `assistant` would review its own calls: the layer \
+                 covers profile `time` of its world `code`",
+                "middleware `review`: agent `nobody` isn't in the image",
             ]
         );
     }

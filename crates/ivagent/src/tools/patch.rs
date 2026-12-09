@@ -76,6 +76,18 @@ impl Factory for AgentFactory {
     }
 }
 
+/// Returns a tool that calls agent `agent` of `agents` with its arguments,
+/// returning `{terminal, output}`.
+pub fn agent_tool(agents: Arc<Agents>, agent: &str) -> Arc<dyn ToolImpl> {
+    Arc::new(PatchTool {
+        target: Target::Agent {
+            agents,
+            agent: agent.to_owned(),
+        },
+        hook: START.into(),
+    })
+}
+
 fn single(
     name: &str,
     description: String,

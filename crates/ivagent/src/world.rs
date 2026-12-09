@@ -6,10 +6,11 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use indexmap::IndexMap;
 use ivcore::ActionContext;
-use ivllm::{ToolCall, ToolDefinition};
+use ivllm::ToolDefinition;
 use serde_json::Value;
 
 use crate::attach::{AttachProblem, Attachment, Scope};
+use crate::middleware::Site;
 
 /// The code that fulfills a tool invocation.
 #[async_trait]
@@ -17,6 +18,12 @@ pub trait ToolImpl: Send + Sync {
     /// Invokes the tool with `arguments`, which have already been validated
     /// against the tool's parameter schema. Errors are reported to the model.
     async fn invoke(&self, ctx: &ActionContext, arguments: Value) -> anyhow::Result<Value>;
+
+    /// Shapes a successful result's text before the model sees it; see
+    /// [`crate::Middleware::present`].
+    fn present(&self, content: String) -> String {
+        content
+    }
 }
 
 #[derive(Clone)]
@@ -153,10 +160,11 @@ pub enum Verdict {
     Respond(Value),
 }
 
-/// Intercepts tool use to evaluate it before invocation.
+/// Evaluates a tool invocation before it happens: a review-phase
+/// [`crate::Middleware`], installed as [`crate::LayerKind::Proxy`].
 #[async_trait]
 pub trait Proxy: Send + Sync {
-    async fn review(&self, ctx: &ActionContext, call: &ToolCall) -> Verdict;
+    async fn review(&self, ctx: &ActionContext, site: &Site, arguments: &Value) -> Verdict;
 }
 
 /// A proxy that allows every call.
@@ -165,7 +173,7 @@ pub struct AllowAll;
 
 #[async_trait]
 impl Proxy for AllowAll {
-    async fn review(&self, _ctx: &ActionContext, _call: &ToolCall) -> Verdict {
+    async fn review(&self, _ctx: &ActionContext, _site: &Site, _arguments: &Value) -> Verdict {
         Verdict::Allow
     }
 }

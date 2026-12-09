@@ -7,7 +7,7 @@ use indexmap::IndexMap;
 use iv_tests::ScriptedProvider;
 use ivagent::tools::patch::MAX_DEPTH;
 use ivagent::{
-    Agent, AllowAll, Capability, ConversationStore, Deployment, MemoryStore, NewConversation,
+    Agent, Capability, ConversationStore, Deployment, MemoryStore, NewConversation,
     ProviderBinding, ProviderPath, REPLY, Registry, START, Services, World, tools,
 };
 use ivconfig::Config;
@@ -37,7 +37,7 @@ async fn test_agent_replies_after_tool_use() {
     let services = Services {
         store: Arc::new(MemoryStore::default()),
         events: broadcast::channel(16).0,
-        proxy: Arc::new(AllowAll),
+        middleware: Arc::new([]),
     };
     let config = Config::parse(
         r#"
@@ -103,7 +103,7 @@ async fn test_agent_exits_through_named_terminal() {
     let services = Services {
         store: Arc::new(MemoryStore::default()),
         events: broadcast::channel(16).0,
-        proxy: Arc::new(AllowAll),
+        middleware: Arc::new([]),
     };
     let patch = Agent {
         name: "namer".to_owned(),
@@ -160,7 +160,7 @@ async fn test_agent_retries_invalid_exit_arguments() {
     let services = Services {
         store: Arc::new(MemoryStore::default()),
         events: broadcast::channel(16).0,
-        proxy: Arc::new(AllowAll),
+        middleware: Arc::new([]),
     };
     let patch = Agent {
         name: "namer".to_owned(),
@@ -210,7 +210,7 @@ async fn test_session_resumes_inactive_conversation() {
     let services = Services {
         store: Arc::new(MemoryStore::default()),
         events: broadcast::channel(16).0,
-        proxy: Arc::new(AllowAll),
+        middleware: Arc::new([]),
     };
     let patch = Agent {
         name: "chat".to_owned(),
@@ -252,7 +252,7 @@ async fn test_patch_tool_calls_subagent() {
     let services = Services {
         store: Arc::new(MemoryStore::default()),
         events: broadcast::channel(16).0,
-        proxy: Arc::new(AllowAll),
+        middleware: Arc::new([]),
     };
     let inner = Agent {
         name: "helper".to_owned(),
@@ -370,7 +370,7 @@ async fn test_agent_calls_itself_up_to_the_depth_limit() {
     let services = Services {
         store: Arc::new(MemoryStore::default()),
         events: broadcast::channel(64).0,
-        proxy: Arc::new(AllowAll),
+        middleware: Arc::new([]),
     };
     let runtime = image
         .link(Deployment {
@@ -431,7 +431,7 @@ async fn test_agent_replies_without_tools_when_turns_run_out() {
     let services = Services {
         store: Arc::new(MemoryStore::default()),
         events: broadcast::channel(16).0,
-        proxy: Arc::new(AllowAll),
+        middleware: Arc::new([]),
     };
     let config = Config::parse(
         r#"
@@ -495,7 +495,7 @@ async fn test_failed_conversation_is_resumable() {
     let services = Services {
         store: store.clone(),
         events: broadcast::channel(16).0,
-        proxy: Arc::new(AllowAll),
+        middleware: Arc::new([]),
     };
     let patch = Agent {
         name: "chat".to_owned(),
@@ -570,7 +570,7 @@ async fn test_resume_answers_interrupted_tool_calls() {
     let services = Services {
         store,
         events: broadcast::channel(16).0,
-        proxy: Arc::new(AllowAll),
+        middleware: Arc::new([]),
     };
     let patch = Agent {
         name: "chat".to_owned(),
@@ -630,7 +630,7 @@ async fn test_agent_continues_after_truncated_response() {
     let services = Services {
         store: Arc::new(MemoryStore::default()),
         events: broadcast::channel(16).0,
-        proxy: Arc::new(AllowAll),
+        middleware: Arc::new([]),
     };
     let patch = Agent {
         name: "chat".to_owned(),
@@ -683,7 +683,7 @@ async fn test_agent_asks_for_text_when_reply_is_only_reasoning() {
     let services = Services {
         store: Arc::new(MemoryStore::default()),
         events: broadcast::channel(16).0,
-        proxy: Arc::new(AllowAll),
+        middleware: Arc::new([]),
     };
     let patch = Agent {
         name: "chat".to_owned(),
@@ -742,7 +742,7 @@ async fn test_repeated_call_with_same_result_is_flagged() {
     let services = Services {
         store: Arc::new(MemoryStore::default()),
         events: broadcast::channel(16).0,
-        proxy: Arc::new(AllowAll),
+        middleware: Arc::new([]),
     };
     let config = Config::parse(
         r#"

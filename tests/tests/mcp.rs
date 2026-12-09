@@ -8,8 +8,7 @@ use iv_tests::ScriptedProvider;
 use iv_tests::mcp::{MockServer, serve_http};
 use ivagent::mcp::{Auth, McpServer, Transport};
 use ivagent::{
-    Agent, AllowAll, MemoryStore, ProviderPath, REPLY, Registry, Remote, START, Scope, Services,
-    World,
+    Agent, MemoryStore, ProviderPath, REPLY, Registry, Remote, START, Scope, Services, World,
 };
 use ivconfig::Config;
 use ivcore::{CallOptions, CallOutcome};
@@ -71,7 +70,7 @@ profile echo {
     let services = Services {
         store: Arc::new(MemoryStore::default()),
         events: broadcast::channel(16).0,
-        proxy: Arc::new(AllowAll),
+        middleware: Arc::new([]),
     };
     let patch = Agent {
         name: "a".to_owned(),
@@ -194,7 +193,7 @@ profile echo {
     let services = Services {
         store: Arc::new(MemoryStore::default()),
         events: broadcast::channel(16).0,
-        proxy: Arc::new(AllowAll),
+        middleware: Arc::new([]),
     };
     // Linking doesn't connect; the mismatch surfaces when the agent runs.
     let patch = Agent {
@@ -316,7 +315,7 @@ profile echo {
     let services = Services {
         store: Arc::new(MemoryStore::default()),
         events: broadcast::channel(16).0,
-        proxy: Arc::new(AllowAll),
+        middleware: Arc::new([]),
     };
     let patch = Agent {
         name: "a".to_owned(),
@@ -421,7 +420,7 @@ profile echo {
     let services = Services {
         store: Arc::new(MemoryStore::default()),
         events: broadcast::channel(16).0,
-        proxy: Arc::new(AllowAll),
+        middleware: Arc::new([]),
     };
     let patch = Agent {
         name: "a".to_owned(),

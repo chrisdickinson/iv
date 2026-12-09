@@ -20,7 +20,7 @@ use crate::Services;
 use crate::agent::AgentError;
 use crate::attach::{AttachFailure, Scope};
 use crate::store::{AgentEvent, NewConversation};
-use crate::world::{Verdict, World, WorldBinding, WorldSpec};
+use crate::world::{World, WorldBinding, WorldSpec};
 
 /// The output of an agent without an exit requirement.
 pub const REPLY: &str = "reply";
@@ -427,16 +427,17 @@ impl Facilitator {
                 clip(&call.arguments.to_string())
             ));
         }
-        match self.services.proxy.review(ctx, call).await {
-            Verdict::Allow => {}
-            Verdict::Deny(reason) => return ToolResult::error(format!("denied: {reason}")),
-            Verdict::Respond(value) => return ToolResult::ok(value),
-        }
         let Some(implementation) = self.binding.get(&call.name) else {
             return ToolResult::error(format!("tool `{}` has no implementation", call.name));
         };
+        // Review, tracing and the like are middleware, linked into the
+        // implementation; so is shaping what the model sees of the result.
         match implementation.invoke(ctx, call.arguments.clone()).await {
-            Ok(value) => ToolResult::ok(value),
+            Ok(value) => {
+                let mut result = ToolResult::ok(value);
+                result.content = implementation.present(result.content);
+                result
+            }
             Err(error) => ToolResult::error(format!("{error:#}")),
         }
     }

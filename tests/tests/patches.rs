@@ -6,8 +6,7 @@ use std::sync::Arc;
 use indexmap::IndexMap;
 use iv_tests::{ScriptedProvider, scratch};
 use ivagent::{
-    AllowAll, Capability, Deployment, MemoryStore, ProviderBinding, ProviderPath, Registry,
-    Runtime, Services,
+    Capability, Deployment, MemoryStore, ProviderBinding, ProviderPath, Registry, Runtime, Services,
 };
 use ivconfig::{Config, build};
 use ivcore::{CallOptions, CallOutcome};
@@ -72,7 +71,7 @@ fn link(root: &Path, provider: Arc<ScriptedProvider>) -> Runtime {
     let services = Services {
         store: Arc::new(MemoryStore::default()),
         events: broadcast::channel(64).0,
-        proxy: Arc::new(AllowAll),
+        middleware: Arc::new([]),
     };
     build(&config)
         .unwrap()
@@ -157,7 +156,7 @@ fn test_patch_edges_are_type_checked_when_linked() {
     let services = Services {
         store: Arc::new(MemoryStore::default()),
         events: broadcast::channel(1).0,
-        proxy: Arc::new(AllowAll),
+        middleware: Arc::new([]),
     };
     let failure = build(&config)
         .unwrap()

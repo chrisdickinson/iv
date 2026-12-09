@@ -84,6 +84,21 @@ the answer follows the arrow.
   - [ ] Constraint keywords (`minimum`, `pattern`, …) make a server's schema unreadable, so its tool can't satisfy a spec. Model them, or let a profile accept them unchecked?
   - [ ] Listen for server notifications over streamable HTTP's GET stream (v1 reads them only from POST responses)
 
+## Middleware
+
+- [x] Where it lives → the runner; link wraps declared tools, so Facilitators and Call Actions share a stack
+- [x] Ordering → phases (trace, review, transform), then listing order
+- [x] Typing → the stack's result must satisfy `returns`; model-facing text is shaped separately (`present`)
+- [ ] Export traces: an OTLP exporter (`tracing-opentelemetry`) in ivcli, and spans from the **Activation Log** for agents and patches
+  - [ ] Propagate `traceparent` to MCP servers in `_meta`
+  - [ ] Provider spans (gen_ai conventions) around `complete`
+- [ ] Let an image require a stage, as it requires a provider slot (e.g. `review main`), so an unattended image won't link without review
+- [ ] Record a fingerprint of the runner's middleware on Root Frames, beside the image hash
+- [ ] Cache review verdicts (tool + arguments); record them in the log so resumed leaves don't re-ask
+- [ ] Summarization as a present-phase layer that calls an agent (needs an async `present`)
+- [ ] Fold in other policy: Cached Action, budgets (turns, depth, tokens), retries, credential injection
+- [ ] Undeclared tools (a model's invented names): a dispatch phase in the Facilitator that repairs names before middleware
+
 ## Nits
 
 - [ ] Select vs. Terminal: Select races at one node; Terminals race as a group. Say so.
