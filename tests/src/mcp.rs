@@ -57,6 +57,8 @@ impl MockServer {
                 Some("echo") => Ok(json!({
                     "content": [{"type": "text", "text": params["arguments"].to_string()}],
                 })),
+                // Never answers, as a tool still working when it's cancelled.
+                Some("hang") => return out,
                 Some("fail") => Ok(json!({
                     "content": [{"type": "text", "text": "it failed"}],
                     "isError": true,

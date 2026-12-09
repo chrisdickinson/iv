@@ -154,7 +154,11 @@ fn trigger_lines(triggers: &[Trigger]) -> Vec<Line<'static>> {
                 trigger.keys.map(|keys| keys.to_string()),
             ];
             let keys = keys.into_iter().flatten().collect::<Vec<_>>().join(" ");
-            (keys, trigger.name.clone())
+            let name = match trigger.finish {
+                Some(_) => format!("{} (again to finish)", trigger.name),
+                None => trigger.name.clone(),
+            };
+            (keys, name)
         })
         .collect();
     let Some(width) = rows.iter().map(|(keys, _)| keys.chars().count()).max() else {

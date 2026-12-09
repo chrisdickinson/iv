@@ -1,8 +1,10 @@
 # Voice
 
 Alt+V (or `/voice`) in the TUI listens on the microphone until you pause,
-then puts what you said into the prompt at the cursor. Speech is transcribed
-on the Mac by Apple's SpeechAnalyzer; nothing leaves it.
+then puts what you said into the prompt at the cursor. Press Alt+V again to
+stop listening and transcribe now; press Esc to stop and throw it away. The
+status line shows when it's listening. Speech is transcribed on the Mac by
+Apple's SpeechAnalyzer; nothing leaves it.
 
 ## Set up (macOS 26 or later)
 
@@ -18,17 +20,22 @@ The first transcription in a language may download its speech model.
 
 ## How it fits together
 
-- `iv-voice` offers one tool, `transcribe` (`max_seconds`, `silence_seconds`,
-  `locale`, all optional), and returns `{text}`. It stops after a 1.5 s pause
-  that follows speech, after 8 s with no speech, or at 30 s.
-- iv.kdl's `voice` interface (from `ivcli import voice`) and world expose it,
-  and the `voice` patch calls it.
-- runner.kdl's `trigger voice` binds the patch to Alt+V and `/voice`, `into
-  "input"`. A failure (`failed`) shows in the transcript.
+- `iv-voice` offers `transcribe` (`max_seconds`, `silence_seconds`,
+  `locale`, all optional), which returns `{text}`. It stops after a 1.5 s
+  pause that follows speech, after 8 s with no speech, at 30 s, or when its
+  other tool, `stop`, is called. A `transcribe` that's cancelled
+  (`notifications/cancelled`, which iv sends when a call is cancelled) stops
+  recording and answers nothing.
+- iv.kdl's `voice` interface (from `ivcli import voice`) and world expose
+  them. The `voice` patch calls `transcribe`; `voice_stop` calls `stop`.
+- runner.kdl's `trigger voice` binds `voice` to Alt+V and `/voice`, `into
+  "input"`, with `finish "voice_stop"`: firing the trigger while its call
+  runs calls `voice_stop` instead. Esc cancels the call. A failure
+  (`failed`) shows in the transcript.
 
 `iv-voice listen` records and prints once; `iv-voice file <path>` transcribes
 an audio file. With `IV_VOICE_FILE` set, `transcribe` reads that file instead
-of the microphone, for testing:
+of the microphone, for testing; it "records" until `stop` or 8 s pass:
 
 ```sh
 say -o /tmp/hello.aiff "hello from iv"

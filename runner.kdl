@@ -114,6 +114,9 @@ provider main {
 // of the text it took, unless that changed), "send" (as your message), or
 // "note" (the transcript; the default). Only a result through the patch's
 // first terminal is delivered; another (e.g. `failed`) shows as an error.
+// Esc cancels a trigger's call (when no agent turn is running), and nothing
+// is delivered. `finish` names an agent or patch that the trigger calls
+// instead when it fires again while its call runs, to tell it to finish.
 // Keys need `ctrl-` or `alt-` (or are `f3` to `f24`), and can't be ones the
 // TUI uses; F1 lists triggers.
 //
@@ -126,7 +129,8 @@ provider main {
 
 // Dictation into the prompt, with iv-voice (`just voice` builds it; macOS 26
 // or later). It's spawned when first used: the first time, macOS asks to let
-// your terminal use the microphone.
+// your terminal use the microphone. Alt+V again stops listening and
+// transcribes; Esc stops and discards.
 implement voice {
     command "target/iv-voice"
 }
@@ -136,6 +140,7 @@ trigger voice {
     command "/voice"
     keys "alt-v"
     into "input"
+    finish "voice_stop"
 }
 
 // An MCP server can implement an interface in place of the built-in one, in

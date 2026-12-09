@@ -953,7 +953,7 @@ impl Source<'_> {
     fn trigger(&self, node: &KdlNode, name: &str) -> Result<TriggerSpec, ConfigError> {
         for child in node.iter_children() {
             let key = child.name().value();
-            if !["patch", "hook", "command", "keys", "into"].contains(&key) {
+            if !["patch", "hook", "command", "keys", "into", "finish"].contains(&key) {
                 return Err(self.error(
                     child,
                     format!("trigger `{name}` has unknown child node `{key}`"),
@@ -995,6 +995,7 @@ impl Source<'_> {
             command,
             keys,
             delivery,
+            finish: self.child_string(node, "finish")?,
         })
     }
 }

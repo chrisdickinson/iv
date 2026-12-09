@@ -1,6 +1,7 @@
 //! A scripted MCP server over stdio, for tests. `MOCK_MCP_TOOLS` and
 //! `MOCK_MCP_DRIFT` hold its tool listings as JSON arrays; see
-//! [`MockServer`].
+//! [`MockServer`]. With `MOCK_MCP_LOG` set, notifications received are
+//! appended to that file, one per line.
 
 use std::io::{BufRead, Write};
 
@@ -24,6 +25,15 @@ fn main() {
         let Ok(message) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
+        if message.get("id").is_none()
+            && let Ok(path) = std::env::var("MOCK_MCP_LOG")
+            && let Ok(mut log) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+        {
+            let _ = writeln!(log, "{message}");
+        }
         for reply in server.handle(&message) {
             if writeln!(stdout, "{reply}")
                 .and_then(|()| stdout.flush())

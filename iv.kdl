@@ -62,8 +62,8 @@ world code {
 }
 
 // Dictation: iv-voice (utils/iv-voice, built with `just voice`) listens on
-// the microphone until you pause, and transcribes on the Mac. runner.kdl
-// implements it, and binds the `voice` patch below to Alt+V.
+// the microphone until you pause (or `stop`), and transcribes on the Mac.
+// runner.kdl implements it, and binds the `voice` patches below to Alt+V.
 // The tools of mcp `target/iv-voice`, from `ivcli import voice`; run it again to update them.
 interface voice {
     tool transcribe {
@@ -73,6 +73,12 @@ interface voice {
         param locale "string" optional=#true description="The language spoken, e.g. en-US; the system's by default."
         returns "object" {
             param text "string" description="What was said."
+        }
+    }
+    tool stop {
+        description "Ends the recording `transcribe` is making now; that call returns what was said."
+        returns "object" {
+            param stopped "boolean" description="Whether a recording was being made."
         }
     }
 }
@@ -220,6 +226,28 @@ patch voice {
     }
     terminal done {
         param text "string"
+    }
+    terminal failed {
+        param error "string"
+    }
+}
+
+// Ends `voice`'s recording, which then transcribes what it heard: the
+// trigger's `finish`, called when Alt+V is pressed again while it listens.
+patch voice_stop {
+    hook start {
+        param text "string"
+        out "options"
+    }
+    render options {
+        out "stop"
+    }
+    call stop world="voice" profile="mic" tool="stop" {
+        success "done"
+        error "failed"
+    }
+    terminal done {
+        param stopped "boolean"
     }
     terminal failed {
         param error "string"

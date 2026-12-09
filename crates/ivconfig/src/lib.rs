@@ -2295,7 +2295,20 @@ agent pair {
         };
         assert_eq!(ask.command.as_deref(), Some("ask"));
         assert_eq!(ask.delivery, ivagent::Delivery::Send);
-        assert_eq!(ask.input("hi"), json!({"message": "hi"}));
+        assert_eq!(ask.target.input("hi"), json!({"message": "hi"}));
+        assert!(ask.finish.is_none());
+        // `finish` is another target, through its own hook.
+        let triggers =
+            link("trigger a {\n    patch \"ask\"\n    keys \"alt-a\"\n    finish \"ask\"\n}\n")
+                .unwrap();
+        assert!(triggers[0].finish.is_some());
+        let error =
+            link("trigger a {\n    patch \"ask\"\n    keys \"alt-a\"\n    finish \"nope\"\n}\n")
+                .unwrap_err();
+        assert!(
+            error.to_string().contains("unknown agent or patch `nope`"),
+            "{error}"
+        );
 
         let error = link("trigger p {\n    patch \"pair\"\n    command \"pair\"\n}\n").unwrap_err();
         assert!(
