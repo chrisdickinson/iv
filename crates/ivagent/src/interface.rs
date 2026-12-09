@@ -18,7 +18,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
 
 use crate::attach::{Attachment, Remote, RemoteTool};
-use crate::middleware::{Site, Stack};
+use crate::middleware::{Caller, Site, Stack};
 use crate::template::{Template, TemplateError};
 use crate::text::{Parameters, ProviderPath, Text};
 use crate::world::{Tool, ToolImpl, ToolProfile};
@@ -352,7 +352,7 @@ impl Linked {
             .into_iter()
             .map(|tool| (tool.name, tool.implementation))
             .collect();
-        let implementations = names
+        let implementations: Vec<_> = names
             .iter()
             .map(|name| {
                 implementations
@@ -362,6 +362,7 @@ impl Linked {
             .collect();
         Ok(Self {
             profile: profile.clone(),
+            for_agents: implementations.clone(),
             implementations,
             attachment: None,
         })
@@ -378,7 +379,7 @@ impl Linked {
             selected.iter().copied().cloned().collect(),
             remote,
         ));
-        let implementations = selected
+        let implementations: Vec<_> = selected
             .iter()
             .map(|tool| {
                 Arc::new(RemoteTool {
@@ -389,6 +390,7 @@ impl Linked {
             .collect();
         Ok(Self {
             profile: profile.clone(),
+            for_agents: implementations.clone(),
             implementations,
             attachment: Some(attachment),
         })
@@ -606,6 +608,9 @@ pub struct Linked {
     profile: ProfileSpec,
     /// One per selected tool, in the interface's order.
     implementations: Vec<Arc<dyn ToolImpl>>,
+    /// The same tools as agents' models call them: middleware may differ by
+    /// caller.
+    for_agents: Vec<Arc<dyn ToolImpl>>,
     /// Attaches the tools, for a remote profile.
     attachment: Option<Arc<Attachment>>,
 }
@@ -641,14 +646,18 @@ impl Linked {
         let Ok(selected) = self.profile.check() else {
             return;
         };
-        for (spec, implementation) in selected.iter().zip(&mut self.implementations) {
+        for (index, spec) in selected.iter().enumerate() {
             let site = Site {
                 world: world.to_owned(),
                 profile: self.profile.name.clone(),
                 interface: self.profile.interface.name.clone(),
                 tool: spec.name.clone(),
             };
-            *implementation = stack.wrap(site, implementation.clone(), spec.returns.clone());
+            let implementation = self.implementations[index].clone();
+            self.for_agents[index] =
+                stack.wrap(&site, Caller::Agent, implementation.clone(), &spec.returns);
+            self.implementations[index] =
+                stack.wrap(&site, Caller::Patch, implementation, &spec.returns);
         }
     }
 
@@ -691,7 +700,7 @@ impl Linked {
             .collect::<Vec<_>>()
             .join(" ");
         let mut tools = Vec::with_capacity(selected.len());
-        for (spec, implementation) in selected.iter().zip(&self.implementations) {
+        for (spec, implementation) in selected.iter().zip(&self.for_agents) {
             let parameters =
                 spec.parameters
                     .resolve(path)

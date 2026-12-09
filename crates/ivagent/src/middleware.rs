@@ -1,27 +1,45 @@
-//! Middleware: layers the runner puts between a definition's declared tools
+//! Middleware: patches the runner puts between a definition's declared tools
 //! and their implementations.
 //!
-//! A layer is a catch-all over declared tools: it sees every invocation of
-//! every tool its selector covers, whatever the interface, and is linked
-//! into the profile's implementations, so Facilitators and Call Actions see
-//! the same stack. Layers are type-preserving: whatever the stack returns
-//! must satisfy the tool's declared `returns`, so a layer can't break a
-//! typed edge. What only the model sees (the tool result message) is shaped
-//! separately, by [`Middleware::present`].
+//! An `intercept` names a patch of the image and the tools it covers. Each
+//! covered invocation calls the patch instead of the tool: its `start` hook
+//! receives `{world, profile, interface, tool, arguments}`, and whatever
+//! reaches its `done` terminal is the tool's result; reaching `error`
+//! (`{error}`) fails the invocation. Inside, the patch continues to the
+//! intercepted destination (the next intercept, and finally the tool) with
+//! an [`NEXT`] node, or, from an agent, the `middleware` interface's `call`
+//! tool. So it may pass the call through, change its arguments, decline it,
+//! or change or replace its result: that's opaque to the caller.
 //!
-//! Layers run in phase order, then in the order the runner lists them:
-//! tracing sees denials, and review sees arguments before any transform.
+//! Intercepts wrap in the order the runner lists them, outermost first.
+//! Whatever the stack returns must satisfy the tool's declared `returns`, so
+//! an intercept can't break a typed edge. An intercept doesn't apply to
+//! calls made from inside a call it started, so an approver's own tools
+//! aren't sent to the approver.
 
 use std::sync::Arc;
-use std::time::Instant;
 
 use async_trait::async_trait;
-use ivcore::{ActionContext, Schema};
+use indexmap::IndexMap;
+use ivcore::schema::{Kind, Object};
+use ivcore::{
+    ActionContext, Behavior, CallOptions, CallOutcome, Emission, Intrinsic, Schema, Signature,
+};
 use serde_json::{Value, json};
-use tracing::Instrument;
 
-use crate::tools::patch::{self, Agents};
-use crate::world::{Proxy, ToolImpl, Verdict};
+use crate::agent::START;
+use crate::call::{ERROR, SUCCESS};
+use crate::interface::{Provided, Request};
+use crate::link::LinkContext;
+use crate::tools::patch::{Agents, CancelOnDrop, Frame};
+use crate::world::ToolImpl;
+
+/// The intrinsic that continues an intercepted call.
+pub const NEXT: &str = "iv:next";
+/// The interface whose `call` tool continues an intercepted call, for agents.
+pub const MIDDLEWARE_INTERFACE: &str = "middleware";
+/// The terminal whose data is an intercepted call's result.
+pub const DONE: &str = "done";
 
 /// Where an invocation is going.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,174 +51,111 @@ pub struct Site {
     pub tool: String,
 }
 
-/// When a layer runs relative to the others. Earlier phases wrap later ones.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Phase {
-    /// Observes everything inside it, denials included.
-    Trace,
-    /// Decides whether the call happens.
-    Review,
-    /// Everything else, nearest the implementation.
-    Transform,
+/// Who invokes a tool: an agent's model, or a patch's Call Action or script.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Caller {
+    Agent,
+    Patch,
 }
 
-/// A layer between declared tools and their implementations.
+/// A layer between declared tools and their implementations, in Rust. The
+/// runner's intercepts are [`LayerKind::Patch`]; this is for embedders.
 #[async_trait]
 pub trait Middleware: Send + Sync {
-    fn phase(&self) -> Phase {
-        Phase::Transform
-    }
-
-    /// Handles an invocation of the tool at `site`. Calling `next` continues
-    /// to the next layer, and finally the implementation.
+    /// Handles an invocation of the tool at `site`; `next` continues to the
+    /// next layer, and finally the implementation.
     async fn invoke(
         &self,
         ctx: &ActionContext,
         site: &Site,
         arguments: Value,
-        next: Next<'_>,
-    ) -> anyhow::Result<Value> {
-        let _ = site;
-        next.run(ctx, arguments).await
-    }
-
-    /// Shapes a successful result's text before the model sees it. Patches
-    /// never see this, so it needn't preserve the tool's type.
-    fn present(&self, site: &Site, content: String) -> String {
-        let _ = site;
-        content
-    }
-}
-
-/// The rest of the stack.
-pub struct Next<'a> {
-    site: &'a Site,
-    rest: &'a [Arc<dyn Middleware>],
-    tool: &'a dyn ToolImpl,
-}
-
-impl Next<'_> {
-    pub async fn run(self, ctx: &ActionContext, arguments: Value) -> anyhow::Result<Value> {
-        match self.rest.split_first() {
-            Some((layer, rest)) => {
-                let next = Next {
-                    site: self.site,
-                    rest,
-                    tool: self.tool,
-                };
-                layer.invoke(ctx, self.site, arguments, next).await
-            }
-            None => self.tool.invoke(ctx, arguments).await,
-        }
-    }
+        next: &Arc<dyn ToolImpl>,
+    ) -> anyhow::Result<Value>;
 }
 
 // MARK: Configuration
 
-/// Which tools a layer covers. Unset fields match anything.
+/// Which invocations a layer covers. Unset fields match anything.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Selector {
     pub world: Option<String>,
     pub profile: Option<String>,
+    pub interface: Option<String>,
     /// A tool's name in its interface.
     pub tool: Option<String>,
+    pub caller: Option<Caller>,
 }
 
 impl Selector {
-    pub fn matches(&self, site: &Site) -> bool {
-        self.matches_profile(&site.world, &site.profile)
-            && self.tool.as_ref().is_none_or(|tool| *tool == site.tool)
-    }
-
-    fn matches_profile(&self, world: &str, profile: &str) -> bool {
-        self.world.as_ref().is_none_or(|w| w == world)
-            && self.profile.as_ref().is_none_or(|p| p == profile)
+    pub fn matches(&self, site: &Site, caller: Caller) -> bool {
+        let is = |want: &Option<String>, have: &str| want.as_deref().is_none_or(|w| w == have);
+        is(&self.world, &site.world)
+            && is(&self.profile, &site.profile)
+            && is(&self.interface, &site.interface)
+            && is(&self.tool, &site.tool)
+            && self.caller.is_none_or(|want| want == caller)
     }
 }
 
 /// A layer as the runner configures it.
 #[derive(Clone)]
 pub struct Layer {
-    /// The tools it covers: any selector matching. With none, every tool.
-    pub only: Vec<Selector>,
+    pub only: Selector,
     pub kind: LayerKind,
 }
 
 #[derive(Clone)]
 pub enum LayerKind {
-    /// A span per invocation.
-    Trace,
-    /// Asks an agent of the image, which exits `allow` or `deny {reason}`.
-    Review {
-        agent: String,
-    },
-    /// Asks a [`Proxy`].
-    Proxy(Arc<dyn Proxy>),
-    /// Clips long results before the model sees them.
-    Truncate(Truncate),
+    /// Calls the named patch of the image.
+    Patch(String),
     Custom(Arc<dyn Middleware>),
 }
 
 impl std::fmt::Debug for Layer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Layer")
-            .field("kind", &self.name())
-            .field("only", &self.only)
-            .finish()
+        let mut debug = f.debug_struct("Layer");
+        if let LayerKind::Patch(patch) = &self.kind {
+            debug.field("invoke", patch);
+        }
+        debug.field("only", &self.only).finish()
     }
 }
 
 impl Layer {
-    pub fn new(kind: LayerKind) -> Self {
+    /// An intercept calling `patch` for every tool.
+    pub fn patch(patch: impl Into<String>) -> Self {
         Self {
-            only: Vec::new(),
-            kind,
+            only: Selector::default(),
+            kind: LayerKind::Patch(patch.into()),
         }
     }
 
-    pub fn covers(&self, site: &Site) -> bool {
-        self.only.is_empty() || self.only.iter().any(|selector| selector.matches(site))
-    }
-
-    /// Whether the layer covers any tool of `profile` in `world`.
-    pub fn covers_profile(&self, world: &str, profile: &str) -> bool {
-        self.only.is_empty()
-            || self
-                .only
-                .iter()
-                .any(|selector| selector.matches_profile(world, profile))
-    }
-
-    pub fn name(&self) -> &'static str {
-        match self.kind {
-            LayerKind::Trace => "trace",
-            LayerKind::Review { .. } => "review",
-            LayerKind::Proxy(_) => "proxy",
-            LayerKind::Truncate(_) => "truncate",
-            LayerKind::Custom(_) => "custom",
-        }
-    }
-
-    fn build(&self, agents: &Arc<Agents>) -> Arc<dyn Middleware> {
-        match &self.kind {
-            LayerKind::Trace => Arc::new(Trace),
-            LayerKind::Review { agent } => Arc::new(AgentReview {
-                agent: agent.clone(),
-                reviewer: patch::agent_tool(agents.clone(), agent),
-            }),
-            LayerKind::Proxy(proxy) => Arc::new(Reviewed(proxy.clone())),
-            LayerKind::Truncate(truncate) => Arc::new(*truncate),
-            LayerKind::Custom(middleware) => middleware.clone(),
+    pub fn custom(middleware: Arc<dyn Middleware>) -> Self {
+        Self {
+            only: Selector::default(),
+            kind: LayerKind::Custom(middleware),
         }
     }
 }
 
+/// The input an intercepting patch's `start` hook receives.
+pub fn intercept_input(site: &Site, arguments: Value) -> Value {
+    json!({
+        "world": site.world,
+        "profile": site.profile,
+        "interface": site.interface,
+        "tool": site.tool,
+        "arguments": arguments,
+    })
+}
+
 // MARK: Stack
 
-/// The runner's layers, built against a runtime's agents.
-#[derive(Clone, Default)]
+/// The runner's layers, built against a runtime's agents and patches.
+#[derive(Clone)]
 pub struct Stack {
-    layers: Vec<(Layer, Arc<dyn Middleware>)>,
+    layers: Vec<(Selector, Arc<dyn Middleware>)>,
+    agents: Arc<Agents>,
 }
 
 impl Stack {
@@ -208,285 +163,279 @@ impl Stack {
         Self {
             layers: layers
                 .iter()
-                .map(|layer| (layer.clone(), layer.build(agents)))
+                .enumerate()
+                .map(|(id, layer)| {
+                    let middleware: Arc<dyn Middleware> = match &layer.kind {
+                        LayerKind::Patch(patch) => Arc::new(PatchIntercept {
+                            id,
+                            patch: patch.clone(),
+                            agents: agents.clone(),
+                        }),
+                        LayerKind::Custom(middleware) => middleware.clone(),
+                    };
+                    (layer.only.clone(), middleware)
+                })
                 .collect(),
+            agents: agents.clone(),
         }
     }
 
     /// Wraps `implementation`, the tool at `site`, in the layers covering
-    /// it, or returns it as is if none do.
+    /// it for `caller`, or returns it as is if none do.
     pub fn wrap(
         &self,
-        site: Site,
+        site: &Site,
+        caller: Caller,
         implementation: Arc<dyn ToolImpl>,
-        returns: Schema,
+        returns: &Schema,
     ) -> Arc<dyn ToolImpl> {
-        let mut chain: Vec<Arc<dyn Middleware>> = self
-            .layers
-            .iter()
-            .filter(|(layer, _)| layer.covers(&site))
-            .map(|(_, middleware)| middleware.clone())
-            .collect();
-        if chain.is_empty() {
-            return implementation;
+        let mut wrapped = implementation;
+        let mut any = false;
+        // Innermost first, so the first listed ends up outermost.
+        for (id, (selector, middleware)) in self.layers.iter().enumerate().rev() {
+            if !selector.matches(site, caller) {
+                continue;
+            }
+            any = true;
+            wrapped = Arc::new(Layered {
+                id,
+                site: site.clone(),
+                middleware: middleware.clone(),
+                next: wrapped,
+                agents: self.agents.clone(),
+            });
         }
-        chain.sort_by_key(|middleware| middleware.phase());
-        Arc::new(Wrapped {
-            site,
-            chain,
-            implementation,
-            returns,
+        if !any {
+            return wrapped;
+        }
+        Arc::new(Checked {
+            tool: site.tool.clone(),
+            returns: returns.clone(),
+            inner: wrapped,
         })
     }
 }
 
-struct Wrapped {
+/// One layer around the rest of the stack.
+struct Layered {
+    id: usize,
     site: Site,
-    chain: Vec<Arc<dyn Middleware>>,
-    implementation: Arc<dyn ToolImpl>,
-    returns: Schema,
+    middleware: Arc<dyn Middleware>,
+    next: Arc<dyn ToolImpl>,
+    agents: Arc<Agents>,
 }
 
 #[async_trait]
-impl ToolImpl for Wrapped {
+impl ToolImpl for Layered {
     async fn invoke(&self, ctx: &ActionContext, arguments: Value) -> anyhow::Result<Value> {
-        let next = Next {
-            site: &self.site,
-            rest: &self.chain,
-            tool: self.implementation.as_ref(),
-        };
-        let value = next.run(ctx, arguments).await?;
+        if self.agents.frame(ctx.root).inside(self.id) {
+            return self.next.invoke(ctx, arguments).await;
+        }
+        self.middleware
+            .invoke(ctx, &self.site, arguments, &self.next)
+            .await
+    }
+}
+
+/// Holds the stack's result to the tool's declaration.
+struct Checked {
+    tool: String,
+    returns: Schema,
+    inner: Arc<dyn ToolImpl>,
+}
+
+#[async_trait]
+impl ToolImpl for Checked {
+    async fn invoke(&self, ctx: &ActionContext, arguments: Value) -> anyhow::Result<Value> {
+        let value = self.inner.invoke(ctx, arguments).await?;
         self.returns.validate(&value).map_err(|error| {
             anyhow::anyhow!(
                 "`{}` returned a result its interface doesn't declare ({error})",
-                self.site.tool
+                self.tool
             )
         })?;
         Ok(value)
     }
+}
 
-    fn present(&self, content: String) -> String {
-        let content = self.implementation.present(content);
-        // Innermost first, so an outer layer sees what inner ones made.
-        self.chain
-            .iter()
-            .rev()
-            .fold(content, |content, layer| layer.present(&self.site, content))
+// MARK: Patch intercepts
+
+/// A call an intercepting patch is handling: what continues it, and the
+/// context of the call it intercepted, which the continuation runs in.
+pub(crate) struct Pending {
+    layer: usize,
+    ctx: ActionContext,
+    /// The intercepted call's arguments, used when a continuation gives none.
+    arguments: Value,
+    next: Arc<dyn ToolImpl>,
+}
+
+impl Frame {
+    /// Whether this frame is inside a call layer `id` started.
+    fn inside(&self, id: usize) -> bool {
+        self.intercepts.iter().any(|pending| pending.layer == id)
     }
 }
 
-// MARK: Built-ins
-
-/// A `tool` span per invocation, with its outcome and duration.
-struct Trace;
+struct PatchIntercept {
+    /// The layer's place in the stack.
+    id: usize,
+    patch: String,
+    agents: Arc<Agents>,
+}
 
 #[async_trait]
-impl Middleware for Trace {
-    fn phase(&self) -> Phase {
-        Phase::Trace
-    }
-
+impl Middleware for PatchIntercept {
     async fn invoke(
         &self,
         ctx: &ActionContext,
         site: &Site,
         arguments: Value,
-        next: Next<'_>,
+        next: &Arc<dyn ToolImpl>,
     ) -> anyhow::Result<Value> {
-        let span = tracing::info_span!(
-            "tool",
-            world = %site.world,
-            profile = %site.profile,
-            tool = %site.tool,
-            record = %ctx.record,
-            root = %ctx.root,
-        );
-        let started = Instant::now();
-        let result = next.run(ctx, arguments).instrument(span.clone()).await;
-        let elapsed = started.elapsed();
-        span.in_scope(|| match &result {
-            Ok(_) => tracing::info!(?elapsed, "tool returned"),
-            Err(error) => tracing::info!(?elapsed, error = %format!("{error:#}"), "tool failed"),
-        });
-        result
-    }
-}
-
-/// Reviews with a [`Proxy`].
-struct Reviewed(Arc<dyn Proxy>);
-
-#[async_trait]
-impl Middleware for Reviewed {
-    fn phase(&self) -> Phase {
-        Phase::Review
-    }
-
-    async fn invoke(
-        &self,
-        ctx: &ActionContext,
-        site: &Site,
-        arguments: Value,
-        next: Next<'_>,
-    ) -> anyhow::Result<Value> {
-        match self.0.review(ctx, site, &arguments).await {
-            Verdict::Allow => next.run(ctx, arguments).await,
-            Verdict::Deny(reason) => anyhow::bail!("denied: {reason}"),
-            // Checked against the tool's `returns` by the stack.
-            Verdict::Respond(value) => Ok(value),
+        let patch = self.agents.named_patch(&self.patch)?;
+        let options = CallOptions {
+            session: None,
+            caller: Some(format!("intercept:{}", ctx.record)),
+        };
+        let call = ctx.harness.call(
+            &patch,
+            START,
+            intercept_input(site, arguments.clone()),
+            options,
+        )?;
+        let mut frame = self.agents.frame(ctx.root);
+        frame.intercepts.push(Arc::new(Pending {
+            layer: self.id,
+            ctx: ctx.clone(),
+            arguments,
+            next: next.clone(),
+        }));
+        let _frame = self.agents.enter(call.root, frame);
+        let guard = CancelOnDrop::new(&ctx.harness, call.root);
+        let outcome = call.outcome().await;
+        guard.disarm();
+        match outcome {
+            CallOutcome::Returned { terminal, data } if terminal.as_str() == DONE => Ok(data),
+            CallOutcome::Returned { data, .. } => anyhow::bail!(
+                "{}",
+                data.get("error")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| data.to_string(), str::to_owned)
+            ),
+            CallOutcome::Exhausted => {
+                anyhow::bail!(
+                    "intercept `{}` ended without reaching a terminal",
+                    self.patch
+                )
+            }
+            CallOutcome::Cancelled => anyhow::bail!("intercept `{}` was cancelled", self.patch),
+            CallOutcome::Failed { action, error } => {
+                anyhow::bail!("intercept `{}`: `{action}` failed: {error}", self.patch)
+            }
         }
     }
 }
 
-/// The input a reviewing agent receives. `arguments` is JSON text, so a
-/// prompt can quote it.
-pub fn review_input(site: &Site, arguments: &Value) -> Value {
-    json!({
-        "world": site.world,
-        "profile": site.profile,
-        "tool": site.tool,
-        "arguments": arguments.to_string(),
+/// Continues the call intercepted by the innermost patch around `ctx`, in
+/// the intercepted call's context, with `input`'s `arguments`, or the
+/// original arguments if it has none.
+async fn continue_call(
+    agents: &Agents,
+    ctx: &ActionContext,
+    input: &Value,
+) -> anyhow::Result<Value> {
+    let pending = agents
+        .frame(ctx.root)
+        .intercepts
+        .last()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("not inside an intercepted call"))?;
+    let arguments = input
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| pending.arguments.clone());
+    pending.next.invoke(&pending.ctx, arguments).await
+}
+
+/// Any object, with optional `arguments`: anything else (e.g. the rest of
+/// an intercept's input, or an approver's exit) passes through.
+fn continuation_input() -> Schema {
+    Kind::Object(Object {
+        properties: IndexMap::from([("arguments".to_owned(), Schema::any())]),
+        required: Default::default(),
+        closed: false,
     })
+    .into()
 }
 
-/// The exits a reviewing agent must have.
-pub const ALLOW: &str = "allow";
-pub const DENY: &str = "deny";
-
-/// Reviews by calling an agent: each review is its own root frame, so it's
-/// traced like any subagent.
-struct AgentReview {
-    agent: String,
-    reviewer: Arc<dyn ToolImpl>,
+/// [`NEXT`]: continues the intercepted call with its input's `arguments`,
+/// or the original ones. Its result leaves on `success`; a failure leaves on
+/// `error` as `{error}`.
+struct Next {
+    agents: Arc<Agents>,
 }
 
 #[async_trait]
-impl Middleware for AgentReview {
-    fn phase(&self) -> Phase {
-        Phase::Review
+impl Intrinsic for Next {
+    fn signature(&self) -> Signature {
+        Signature {
+            input: continuation_input(),
+            outputs: IndexMap::from([
+                (SUCCESS.into(), Schema::any()),
+                (ERROR.into(), Schema::object([("error", Schema::string())])),
+            ]),
+            behavior: Behavior::Router,
+        }
     }
 
-    async fn invoke(
-        &self,
-        ctx: &ActionContext,
-        site: &Site,
-        arguments: Value,
-        next: Next<'_>,
-    ) -> anyhow::Result<Value> {
-        let verdict = self
-            .reviewer
-            .invoke(ctx, review_input(site, &arguments))
-            .await
-            .map_err(|error| anyhow::anyhow!("reviewer `{}` failed: {error:#}", self.agent))?;
-        match verdict["terminal"].as_str() {
-            Some(ALLOW) => next.run(ctx, arguments).await,
-            Some(DENY) => anyhow::bail!(
-                "denied: {}",
-                verdict["output"]["reason"]
-                    .as_str()
-                    .unwrap_or("no reason given")
-            ),
-            other => anyhow::bail!(
-                "reviewer `{}` ended at {other:?}, not `{ALLOW}` or `{DENY}`",
-                self.agent
-            ),
-        }
+    async fn run(&self, ctx: ActionContext, input: Value) -> anyhow::Result<Vec<Emission>> {
+        let emission = match continue_call(&self.agents, &ctx, &input).await {
+            Ok(result) => Emission::new(SUCCESS, result),
+            Err(error) => Emission::new(ERROR, json!({"error": format!("{error:#}")})),
+        };
+        Ok(vec![emission])
     }
 }
 
-/// Keeps a result's first `head` and last `tail` bytes once it's over
-/// `max_bytes`, saying how much it dropped.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Truncate {
-    pub max_bytes: usize,
-    pub head: usize,
-    pub tail: usize,
+/// Constructs [`NEXT`].
+pub(crate) fn next(_args: &Value, ctx: &LinkContext<'_>) -> anyhow::Result<Arc<dyn Intrinsic>> {
+    Ok(Arc::new(Next {
+        agents: ctx.agents.clone(),
+    }))
 }
 
-impl Default for Truncate {
-    fn default() -> Self {
-        Self {
-            max_bytes: 16_000,
-            head: 12_000,
-            tail: 2_000,
-        }
+/// Implements the `middleware` interface: `call` continues the intercepted
+/// call, so an agent inside an intercepting patch can.
+pub(crate) struct MiddlewareFactory {
+    pub(crate) agents: Arc<Agents>,
+}
+
+impl crate::interface::Factory for MiddlewareFactory {
+    fn provide(&self, request: &Request<'_>) -> anyhow::Result<Vec<Provided>> {
+        Ok(request
+            .tools
+            .iter()
+            .filter(|tool| **tool == "call")
+            .map(|tool| Provided {
+                name: (*tool).to_owned(),
+                parameters: continuation_input(),
+                returns: Schema::any(),
+                implementation: Arc::new(CallTool {
+                    agents: self.agents.clone(),
+                }),
+            })
+            .collect())
     }
+}
+
+struct CallTool {
+    agents: Arc<Agents>,
 }
 
 #[async_trait]
-impl Middleware for Truncate {
-    fn present(&self, _site: &Site, content: String) -> String {
-        if content.len() <= self.max_bytes {
-            return content;
-        }
-        let head = floor(&content, self.head);
-        let tail = floor(&content, content.len().saturating_sub(self.tail).max(head));
-        format!(
-            "{}\n[… {} bytes truncated …]\n{}",
-            &content[..head],
-            tail - head,
-            &content[tail..]
-        )
-    }
-}
-
-fn floor(text: &str, mut index: usize) -> usize {
-    index = index.min(text.len());
-    while !text.is_char_boundary(index) {
-        index -= 1;
-    }
-    index
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn site() -> Site {
-        Site {
-            world: "w".into(),
-            profile: "p".into(),
-            interface: "fs".into(),
-            tool: "read_file".into(),
-        }
-    }
-
-    #[test]
-    fn test_truncate_keeps_head_and_tail() {
-        let truncate = Truncate {
-            max_bytes: 10,
-            head: 3,
-            tail: 2,
-        };
-        assert_eq!(truncate.present(&site(), "short".into()), "short");
-        assert_eq!(
-            truncate.present(&site(), "abcdefghijklmnop".into()),
-            "abc\n[… 11 bytes truncated …]\nop"
-        );
-    }
-
-    #[test]
-    fn test_truncate_respects_char_boundaries() {
-        let truncate = Truncate {
-            max_bytes: 4,
-            head: 1,
-            tail: 1,
-        };
-        let out = truncate.present(&site(), "ééééé".into());
-        assert!(out.starts_with("\n[…"), "{out}");
-        assert!(out.ends_with("é"), "{out}");
-    }
-
-    #[test]
-    fn test_selector_matches_unset_fields() {
-        let selector = Selector {
-            world: Some("w".into()),
-            ..Selector::default()
-        };
-        assert!(selector.matches(&site()));
-        let selector = Selector {
-            tool: Some("write_file".into()),
-            ..Selector::default()
-        };
-        assert!(!selector.matches(&site()));
+impl ToolImpl for CallTool {
+    async fn invoke(&self, ctx: &ActionContext, arguments: Value) -> anyhow::Result<Value> {
+        continue_call(&self.agents, ctx, &arguments).await
     }
 }

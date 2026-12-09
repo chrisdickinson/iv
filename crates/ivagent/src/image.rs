@@ -22,9 +22,10 @@ use sha2::{Digest, Sha256};
 use crate::Services;
 use crate::agent::{AgentSpec, START};
 use crate::attach::Remote;
+use crate::call::ERROR;
 use crate::interface::{Interface, Linked, ProfileError, ProfileSpec, Rename, Selection};
 use crate::link::{LinkContext, LinkedWorld, ProviderBinding, Registry};
-use crate::middleware::{ALLOW, DENY, Layer, LayerKind, Site, Stack, review_input};
+use crate::middleware::{DONE, Layer, LayerKind, Site, Stack, intercept_input};
 use crate::text::ProviderPath;
 use crate::tools::patch::Agents;
 
@@ -407,11 +408,8 @@ pub enum LinkProblem {
     Agent { agent: String, source: LinkError },
     #[error("patch `{patch}`: {source}")]
     Patch { patch: String, source: LinkError },
-    #[error("middleware `{layer}`: {message}")]
-    Middleware {
-        layer: &'static str,
-        message: String,
-    },
+    #[error("intercept `{patch}`: {message}")]
+    Middleware { patch: String, message: String },
 }
 
 fn missing(capability: &Capability) -> &'static str {
@@ -556,6 +554,7 @@ impl Image {
             return Err(LinkFailure { image, problems });
         }
         agents.fill(linked.clone());
+        agents.fill_patches(patches.clone());
         let capabilities = linked
             .keys()
             .map(|name| {
@@ -573,23 +572,23 @@ impl Image {
         })
     }
 
-    /// Returns a problem for each review layer whose agent the image lacks,
-    /// can't take a review, lacks an `allow` or `deny` exit, or has tools
-    /// the layer would review: that agent would review its own calls.
+    /// Returns a problem for each intercept whose patch the image lacks,
+    /// whose `start` hook can't take an intercepted call, or that doesn't
+    /// have exactly the terminals `done` and `error`.
     fn check_middleware(&self, layers: &[Layer]) -> Vec<LinkProblem> {
         let mut problems = Vec::new();
         for layer in layers {
-            let LayerKind::Review { agent: name } = &layer.kind else {
+            let LayerKind::Patch(name) = &layer.kind else {
                 continue;
             };
             let mut problem = |message: String| {
                 problems.push(LinkProblem::Middleware {
-                    layer: layer.name(),
+                    patch: name.clone(),
                     message,
                 });
             };
-            let Some(agent) = self.agents.get(name) else {
-                problem(format!("agent `{name}` isn't in the image"));
+            let Some(patch) = self.patches.get(name) else {
+                problem("the image has no such patch".to_owned());
                 continue;
             };
             let sample = Site {
@@ -598,27 +597,31 @@ impl Image {
                 interface: String::new(),
                 tool: String::new(),
             };
-            if let Err(error) = agent.hook().validate(&review_input(&sample, &json!({}))) {
-                problem(format!(
-                    "agent `{name}` can't take a review `{{world, profile, tool, arguments}}` \
-                     ({error})"
-                ));
-            }
-            for exit in [ALLOW, DENY] {
-                if !matches!(agent.patch.nodes.get(exit), Some(NodeSpec::Terminal { .. })) {
-                    problem(format!("agent `{name}` has no `{exit}` exit"));
+            match patch.nodes.get(START) {
+                Some(NodeSpec::Hook { schema }) => {
+                    if let Err(error) = schema.validate(&intercept_input(&sample, json!({}))) {
+                        problem(format!(
+                            "hook `{START}` can't take an intercepted call `{{world, profile, \
+                             interface, tool, arguments}}` ({error})"
+                        ));
+                    }
                 }
+                _ => problem(format!("it has no hook `{START}`")),
             }
-            if let Some(world) = &agent.world
-                && let Some(profile) = self.worlds.get(world).and_then(|profiles| {
-                    profiles
-                        .keys()
-                        .find(|profile| layer.covers_profile(world, profile))
-                })
-            {
+            let terminals: Vec<&str> = patch
+                .nodes
+                .iter()
+                .filter(|(_, node)| matches!(node, NodeSpec::Terminal { .. }))
+                .map(|(id, _)| id.as_str())
+                .collect();
+            if terminals.len() != 2 || ![DONE, ERROR].iter().all(|t| terminals.contains(t)) {
                 problem(format!(
-                    "agent `{name}` would review its own calls: the layer covers profile \
-                     `{profile}` of its world `{world}`"
+                    "its terminals must be `{DONE}` and `{ERROR}`; it has {}",
+                    terminals
+                        .iter()
+                        .map(|t| format!("`{t}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 ));
             }
         }

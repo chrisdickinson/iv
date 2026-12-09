@@ -209,6 +209,47 @@ agent researcher {
 //         param error "string"
 //     }
 // }
+//
+// A patch can stand in for tools: runner.kdl's `middleware { intercept
+// invoke="approve" … }` calls it in place of each tool it selects. Its
+// `start` hook gets the call; `next` continues it (with changed `arguments`,
+// if its input has them); whatever reaches `done` is the tool's result, and
+// `error` fails it. Here an `approver` agent (a small model, prompted with
+// `{{tool}}`, exiting `allow` or `deny { param reason "string" }`) approves
+// each call; its own tool calls, if it had any, would skip this intercept.
+//
+// patch approve {
+//     hook start {
+//         param world "string"
+//         param profile "string"
+//         param interface "string"
+//         param tool "string"
+//         param arguments "any"
+//         out "ask"
+//     }
+//     render ask {
+//         field tool "`{{tool}}` of `{{profile}}` in `{{world}}`"
+//         out "approver"
+//     }
+//     agent approver "approver" {
+//         allow "next"
+//         deny "why"
+//     }
+//     next next {
+//         success "done"
+//         error "error"
+//     }
+//     render why {
+//         field error "denied: {{reason}}"
+//         out "error"
+//     }
+//     terminal done {
+//         returns "any"
+//     }
+//     terminal error {
+//         param error "string"
+//     }
+// }
 
 // Dictates into the TUI's prompt: runner.kdl's `trigger voice` calls it,
 // with the prompt's text, which listening doesn't need.

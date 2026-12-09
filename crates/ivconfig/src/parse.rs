@@ -9,9 +9,9 @@ use indexmap::{IndexMap, IndexSet};
 use ivagent::mcp::oauth::{Browser, OAuth, SystemBrowser};
 use ivagent::mcp::{Auth, McpServer, Transport};
 use ivagent::{
-    AGENT_INTERFACE, CallArgs, Capability, ERROR, ExitSpec, Image, Interface, Layer, LayerKind,
-    ObjectArgs, Parameters, ProfileSpec, ProviderPath, REPLY, Reason, Remote, Rename, Requirement,
-    SUCCESS, ScriptArgs, Selection, Selector, Slot, Template, Text, ToolSpec, Truncate,
+    AGENT_INTERFACE, CallArgs, Caller, Capability, ERROR, ExitSpec, Image, Interface, Layer,
+    LayerKind, ObjectArgs, Parameters, ProfileSpec, ProviderPath, REPLY, Reason, Remote, Rename,
+    Requirement, SUCCESS, ScriptArgs, Selection, Selector, Slot, Template, Text, ToolSpec,
     WorldConfig,
 };
 use ivagent::{Delivery, TriggerSpec};
@@ -1460,89 +1460,73 @@ impl Source<'_> {
 // MARK: Middleware
 
 impl Source<'_> {
-    /// Parses `middleware { <layer>… }`: each layer may narrow the tools it
-    /// covers with `only world=… profile=… tool=…` children.
+    /// Parses `middleware { intercept … }`: each intercept selects
+    /// invocations by `world=`, `profile=`, `interface=`, `tool=` and
+    /// `caller=` ("agent" or "patch"), and `invoke=`s a patch of the image.
     fn middleware(&self, node: &KdlNode) -> Result<Vec<Layer>, ConfigError> {
         if !node.entries().is_empty() {
             return Err(self.error(
                 node,
-                "`middleware` takes no arguments; its layers go in children",
+                "`middleware` takes no arguments; its intercepts go in children",
             ));
         }
         node.iter_children()
             .map(|child| {
-                let kind = match child.name().value() {
-                    "trace" => LayerKind::Trace,
-                    "review" => LayerKind::Review {
-                        agent: self.required_string(child, "agent")?,
-                    },
-                    "truncate" => {
-                        let default = Truncate::default();
-                        LayerKind::Truncate(Truncate {
-                            max_bytes: self
-                                .child_int(child, "max_bytes")?
-                                .unwrap_or(default.max_bytes),
-                            head: self.child_int(child, "head")?.unwrap_or(default.head),
-                            tail: self.child_int(child, "tail")?.unwrap_or(default.tail),
+                if child.name().value() != "intercept" {
+                    return Err(self.error(
+                        child,
+                        format!(
+                            "middleware has unknown child `{}` (expected `intercept`)",
+                            child.name().value()
+                        ),
+                    ));
+                }
+                if child.children().is_some() {
+                    return Err(self.error(child, "`intercept` takes only properties"));
+                }
+                let (args, props) = self.entries(
+                    child,
+                    &["world", "profile", "interface", "tool", "caller", "invoke"],
+                )?;
+                if !args.is_empty() {
+                    return Err(self.error(child, "`intercept` takes only properties"));
+                }
+                let get = |key: &str| -> Result<Option<String>, ConfigError> {
+                    props
+                        .get(key)
+                        .map(|value| {
+                            value.as_string().map(str::to_owned).ok_or_else(|| {
+                                self.error(child, format!("`intercept {key}=` must be a string"))
+                            })
                         })
-                    }
-                    other => {
+                        .transpose()
+                };
+                let patch = get("invoke")?.ok_or_else(|| {
+                    self.error(child, "`intercept` needs `invoke=`, the patch it calls")
+                })?;
+                let caller = match get("caller")?.as_deref() {
+                    None => None,
+                    Some("agent") => Some(Caller::Agent),
+                    Some("patch") => Some(Caller::Patch),
+                    Some(other) => {
                         return Err(self.error(
                             child,
-                            format!(
-                                "unknown middleware `{other}` (expected `trace`, `review`, or \
-                                 `truncate`)"
-                            ),
+                            format!("`intercept caller=` is \"agent\" or \"patch\", not `{other}`"),
                         ));
                     }
                 };
-                let allowed: &[&str] = match kind {
-                    LayerKind::Review { .. } => &["agent", "only"],
-                    LayerKind::Truncate(_) => &["max_bytes", "head", "tail", "only"],
-                    _ => &["only"],
-                };
-                let mut only = Vec::new();
-                for grandchild in child.iter_children() {
-                    match grandchild.name().value() {
-                        "only" => only.push(self.selector(grandchild)?),
-                        key if allowed.contains(&key) => {}
-                        key => {
-                            return Err(self.error(
-                                grandchild,
-                                format!("`{}` has unknown child `{key}`", child.name().value()),
-                            ));
-                        }
-                    }
-                }
-                Ok(Layer { only, kind })
+                Ok(Layer {
+                    only: Selector {
+                        world: get("world")?,
+                        profile: get("profile")?,
+                        interface: get("interface")?,
+                        tool: get("tool")?,
+                        caller,
+                    },
+                    kind: LayerKind::Patch(patch),
+                })
             })
             .collect()
-    }
-
-    fn selector(&self, node: &KdlNode) -> Result<Selector, ConfigError> {
-        let (args, props) = self.entries(node, &["world", "profile", "tool"])?;
-        if !args.is_empty() || props.is_empty() {
-            return Err(self.error(
-                node,
-                "`only` takes properties: `world=`, `profile=`, and/or `tool=`",
-            ));
-        }
-        let get = |key: &str| -> Result<Option<String>, ConfigError> {
-            props
-                .get(key)
-                .map(|value| {
-                    value
-                        .as_string()
-                        .map(str::to_owned)
-                        .ok_or_else(|| self.error(node, format!("`only {key}=` must be a string")))
-                })
-                .transpose()
-        };
-        Ok(Selector {
-            world: get("world")?,
-            profile: get("profile")?,
-            tool: get("tool")?,
-        })
     }
 }
 
@@ -2095,19 +2079,38 @@ impl Source<'_> {
             // The outputs it has; an agent's are its exits.
             let outputs: Vec<String> = match kind {
                 "hook" | "render" | "wait" | "select" => vec![OUT.to_owned()],
-                "call" | "script" => vec![SUCCESS.to_owned(), ERROR.to_owned()],
+                "call" | "script" | "next" => vec![SUCCESS.to_owned(), ERROR.to_owned()],
                 "terminal" | "agent" => Vec::new(),
                 other => {
                     return Err(self.error(
                         child,
                         format!(
                             "patch `{name}` has unknown node kind `{other}` (expected hook, \
-                             terminal, call, script, render, agent, wait or select)"
+                             terminal, call, next, script, render, agent, wait or select)"
                         ),
                     ));
                 }
             };
             let (spec, outputs) = match kind {
+                // An intercept's `done` carries whatever the tool returns.
+                "terminal" if self.child(child, "returns")?.is_some() => {
+                    self.entries_named(child, &[], &owner)?;
+                    if child
+                        .iter_children()
+                        .any(|grandchild| grandchild.name().value() == "param")
+                    {
+                        return Err(self.error(
+                            child,
+                            format!("{owner} takes `param`s or `returns`, not both"),
+                        ));
+                    }
+                    let returns = self.child(child, "returns")?.expect("checked above");
+                    (PatchNode::Terminal(self.returns(returns, &owner)?), outputs)
+                }
+                "next" => {
+                    self.entries_named(child, &[], &owner)?;
+                    (PatchNode::Next, outputs)
+                }
                 "hook" | "terminal" => {
                     self.entries_named(child, &[], &owner)?;
                     let parameters = self.params(child, &owner)?;
@@ -2288,7 +2291,8 @@ impl Source<'_> {
             };
             // Children that aren't routes.
             let reserved: &[&str] = match kind {
-                "hook" | "terminal" => &["param"],
+                "hook" => &["param"],
+                "terminal" => &["param", "returns"],
                 "script" => &["param", "returns", "source"],
                 "render" => &["field"],
                 _ => &[],
@@ -2559,11 +2563,13 @@ impl Source<'_> {
                 })
             }
             "object" => self.params(node, owner),
+            // Any JSON value, e.g. an intercepted call's arguments.
+            "any" => Ok(Schema::any().into()),
             other => Err(self.error(
                 node,
                 format!(
                     "{owner}: unknown type `{other}` (expected string, integer, number, boolean, \
-                     enum, array or object)"
+                     enum, array, object or any)"
                 ),
             )),
         }

@@ -38,14 +38,16 @@ pub use interface::{
     ToolSpec,
 };
 pub use link::{IntrinsicFactory, LinkContext, LinkedWorld, ProviderBinding, Registry};
-pub use middleware::{Layer, LayerKind, Middleware, Next, Phase, Selector, Site, Stack, Truncate};
+pub use middleware::{
+    Caller, DONE, Layer, LayerKind, MIDDLEWARE_INTERFACE, Middleware, NEXT, Selector, Site, Stack,
+};
 pub use object::{OBJECT, ObjectArgs};
 pub use script::{SCRIPT, ScriptArgs};
 pub use store::{AgentEvent, ConversationStore, Entry, MemoryStore, NewConversation, Session};
 pub use template::{Template, TemplateError};
 pub use text::{Parameters, ProviderPath, Text};
 pub use trigger::{Delivery, Key, Keys, Trigger, TriggerError, TriggerSpec};
-pub use world::{AllowAll, Proxy, Tool, ToolImpl, ToolProfile, Verdict, World};
+pub use world::{Tool, ToolImpl, ToolProfile, World};
 
 /// What facilitators need from their surroundings.
 #[derive(Clone)]
