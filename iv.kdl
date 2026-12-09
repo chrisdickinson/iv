@@ -253,7 +253,7 @@ agent researcher {
 //
 // A script can continue the call too, with `next` from `iv:middleware`:
 // `next(args)` calls the intercepted tool with `args`, `next()` with the
-// original arguments. This one shortens long results; runner.kdl's `intercept caller="agent" interface="fs"
+// original arguments, and `call()` returns the call as `start` got it. This one shortens long results; runner.kdl's `intercept caller="agent" interface="fs"
 // invoke="truncate"` would apply it to what models read, while patches still
 // get whole files.
 //

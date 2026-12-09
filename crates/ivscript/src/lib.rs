@@ -21,8 +21,9 @@
 //!
 //! A script in a patch that intercepts tools (see `ivagent::middleware`) may
 //! continue the intercepted call with `next` from `iv:middleware`: `next(args)`
-//! calls it with `args`, `next()` with its original arguments. Such a script
-//! needn't name a world.
+//! calls it with `args`, `next()` with its original arguments; `call()`
+//! returns the call, `{world, profile, interface, tool, arguments}`, as the
+//! patch's `start` hook got it. Such a script needn't name a world.
 //!
 //! ```js
 //! import { next } from "iv:middleware";

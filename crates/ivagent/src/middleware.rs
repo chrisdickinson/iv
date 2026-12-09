@@ -263,6 +263,8 @@ impl ToolImpl for Checked {
 pub(crate) struct Pending {
     layer: usize,
     ctx: ActionContext,
+    /// Where the intercepted call was going.
+    site: Site,
     /// The intercepted call's arguments, used when a continuation gives none.
     arguments: Value,
     next: Arc<dyn ToolImpl>,
@@ -306,6 +308,7 @@ impl Middleware for PatchIntercept {
         frame.intercepts.push(Arc::new(Pending {
             layer: self.id,
             ctx: ctx.clone(),
+            site: site.clone(),
             arguments,
             next: next.clone(),
         }));
@@ -346,6 +349,23 @@ async fn continue_call(
     next_call(agents, ctx, input.get("arguments").cloned()).await
 }
 
+/// Returns the call intercepted by the innermost patch around `ctx`, as its
+/// `start` hook got it: `{world, profile, interface, tool, arguments}`. A
+/// script's `call()`, from `iv:middleware`.
+pub fn intercepted(agents: &Agents, ctx: &ActionContext) -> anyhow::Result<Value> {
+    let pending = innermost(agents, ctx)?;
+    Ok(intercept_input(&pending.site, pending.arguments.clone()))
+}
+
+fn innermost(agents: &Agents, ctx: &ActionContext) -> anyhow::Result<Arc<Pending>> {
+    agents
+        .frame(ctx.root)
+        .intercepts
+        .last()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("not inside an intercepted call"))
+}
+
 /// Continues the call intercepted by the innermost patch around `ctx`, in
 /// the intercepted call's context, with `arguments`, or the original
 /// arguments if `None`. A script's `next`, from `iv:middleware`.
@@ -354,12 +374,7 @@ pub async fn next_call(
     ctx: &ActionContext,
     arguments: Option<Value>,
 ) -> anyhow::Result<Value> {
-    let pending = agents
-        .frame(ctx.root)
-        .intercepts
-        .last()
-        .cloned()
-        .ok_or_else(|| anyhow::anyhow!("not inside an intercepted call"))?;
+    let pending = innermost(agents, ctx)?;
     let arguments = arguments.unwrap_or_else(|| pending.arguments.clone());
     pending.next.invoke(&pending.ctx, arguments).await
 }

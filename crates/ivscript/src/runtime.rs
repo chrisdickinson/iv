@@ -23,6 +23,9 @@ use wasmtime_wasi::{I32Exit, WasiCtxBuilder, p1};
 use crate::compile::ascii_json;
 use crate::toolchain::{EPOCH, Toolchain};
 
+/// The host call answering `iv:middleware`'s `call()`.
+const INTERCEPTED: &str = "iv:intercepted";
+
 /// How long a run may take.
 const TIME_LIMIT: Duration = Duration::from_secs(60);
 /// The most memory a run may have.
@@ -285,6 +288,9 @@ async fn call(
     let request: Value =
         serde_json::from_slice(request).map_err(|error| format!("a malformed call ({error})"))?;
     let name = request["tool"].as_str().unwrap_or_default();
+    if name == INTERCEPTED {
+        return middleware::intercepted(agents, ctx).map_err(|error| format!("{error:#}"));
+    }
     if name == ivagent::NEXT {
         let args = Some(request["args"].clone()).filter(|args| !args.is_null());
         return middleware::next_call(agents, ctx, args)
