@@ -1,6 +1,7 @@
 //! Provider-neutral conversations, and clients for LLM providers.
 
 pub mod anthropic;
+pub mod apple;
 pub mod bedrock;
 pub mod message;
 pub mod mistral;
@@ -8,6 +9,7 @@ pub mod openai;
 pub mod provider;
 
 pub use anthropic::{Anthropic, AnthropicConfig};
+pub use apple::{Apple, AppleConfig};
 pub use bedrock::{Bedrock, BedrockConfig};
 pub use message::{
     ConversationId, ConversationStatus, Image, Message, Native, ToolCall, ToolDefinition,

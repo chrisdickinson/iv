@@ -1,6 +1,7 @@
 //! Key bindings as the user sees them, in the help overlay. `App::on_key`
 //! and `Input::handle` implement them; keep [`BINDINGS`] in step with those.
 
+use ivagent::Trigger;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Style, Stylize};
@@ -84,8 +85,9 @@ pub(crate) const BINDINGS: &[Binding] = &[
 
 /// Draws every binding in a box over the middle of the screen, in two
 /// columns when they fit, scrolled by `scroll` (clamped) when they don't.
-pub(crate) fn draw(frame: &mut Frame, scroll: &mut usize) {
-    let left = section_lines(&[(Anywhere, "anywhere"), (Menu, "menus")]);
+pub(crate) fn draw(frame: &mut Frame, scroll: &mut usize, triggers: &[Trigger]) {
+    let mut left = section_lines(&[(Anywhere, "anywhere"), (Menu, "menus")]);
+    left.extend(trigger_lines(triggers));
     let right = section_lines(&[(Message, "message"), (Editing, "editing")]);
     let widest = |lines: &[Line]| lines.iter().map(Line::width).max().unwrap_or(0);
     let (left_width, right_width) = (widest(&left), widest(&right));
@@ -137,6 +139,35 @@ pub(crate) fn draw(frame: &mut Frame, scroll: &mut usize) {
     let offset = u16::try_from(*scroll).unwrap_or(u16::MAX);
     frame.render_widget(Clear, rect);
     frame.render_widget(Paragraph::new(lines).block(block).scroll((offset, 0)), rect);
+}
+
+/// The runner's triggers, as a section, if it has any.
+fn trigger_lines(triggers: &[Trigger]) -> Vec<Line<'static>> {
+    let rows: Vec<(String, String)> = triggers
+        .iter()
+        .map(|trigger| {
+            let keys = [
+                trigger
+                    .command
+                    .as_ref()
+                    .map(|command| format!("/{command}")),
+                trigger.keys.map(|keys| keys.to_string()),
+            ];
+            let keys = keys.into_iter().flatten().collect::<Vec<_>>().join(" ");
+            (keys, trigger.name.clone())
+        })
+        .collect();
+    let Some(width) = rows.iter().map(|(keys, _)| keys.chars().count()).max() else {
+        return Vec::new();
+    };
+    let mut lines = vec![Line::default(), Line::from("triggers").bold()];
+    for (keys, name) in rows {
+        lines.push(Line::from(vec![
+            Span::raw(format!(" {keys:width$}  ")).cyan(),
+            Span::raw(name),
+        ]));
+    }
+    lines
 }
 
 /// Each section's title, then its bindings, keys aligned.

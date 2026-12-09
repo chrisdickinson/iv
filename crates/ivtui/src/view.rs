@@ -45,7 +45,7 @@ impl App {
             }
         }
         if let Some(scroll) = &mut self.help {
-            help::draw(frame, scroll);
+            help::draw(frame, scroll, &self.triggers);
         }
     }
 

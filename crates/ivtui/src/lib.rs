@@ -16,7 +16,10 @@ use crossterm::event::{
 };
 use futures::StreamExt;
 use indexmap::{IndexMap, IndexSet};
-use ivagent::{AgentEvent, Capability, ConversationStore, IMAGES, REPLY, START, Session};
+use ivagent::{
+    AgentEvent, Capability, ConversationStore, Delivery, IMAGES, Key, Keys, REPLY, START, Session,
+    Trigger,
+};
 use ivcore::{
     CallOptions, CallOutcome, HarnessHandle, Patch, RecordId, RecordState, RecordView, SessionId,
     TreeSnapshot,
@@ -54,6 +57,8 @@ pub struct Options {
     pub agent: String,
     /// What each agent's provider declares, by agent.
     pub capabilities: IndexMap<String, IndexSet<Capability>>,
+    /// Commands and keys that call patches.
+    pub triggers: Vec<Trigger>,
 }
 
 /// Runs the TUI until the user quits.
@@ -65,6 +70,7 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
         agents,
         agent,
         capabilities,
+        triggers,
     } = options;
     let images = capabilities
         .into_iter()
@@ -72,6 +78,10 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
         .map(|(agent, _)| agent)
         .collect();
     let sessions = store.sessions().await?;
+    // The TUI's own keys win; a trigger bound to one is left out, and said.
+    let (triggers, shadowed): (Vec<_>, Vec<_>) = triggers
+        .into_iter()
+        .partition(|trigger| !trigger.keys.is_some_and(reserved));
     let mut app = App {
         harness,
         store,
@@ -99,7 +109,22 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
         mouse: true,
         focused: true,
         tick: 0,
+        triggers,
+        triggered: HashMap::new(),
     };
+    for trigger in shadowed {
+        let keys = trigger
+            .keys
+            .map(|keys| keys.to_string())
+            .unwrap_or_default();
+        app.note(
+            format!(
+                "trigger `{}`: {keys} is the TUI's own; it's left unbound",
+                trigger.name
+            ),
+            true,
+        );
+    }
     let mut terminal = tty::init(app.mouse)?;
     let result = app.run(&mut terminal, events).await;
     tty::restore();
@@ -181,6 +206,10 @@ struct App {
     /// it, the cursor hides.
     focused: bool,
     tick: usize,
+    triggers: Vec<Trigger>,
+    /// Root Frames that triggers started: the trigger each came from, and
+    /// the prompt it took, if it took the prompt.
+    triggered: HashMap<RecordId, (usize, Option<String>)>,
 }
 
 type Outcomes = mpsc::UnboundedSender<(RecordId, CallOutcome)>;
@@ -231,7 +260,11 @@ impl App {
                     }
                     Err(broadcast::error::RecvError::Closed) => events_open = false,
                 },
-                Some((root, outcome)) = finished.recv() => self.on_outcome(root, outcome),
+                Some((root, outcome)) = finished.recv() => {
+                    if let Err(error) = self.on_outcome(root, outcome, &outcomes).await {
+                        self.note(format!("{error:#}"), true);
+                    }
+                }
                 _ = ticker.tick(), if self.busy() => {
                     self.tick = self.tick.wrapping_add(1);
                 }
@@ -312,6 +345,15 @@ impl App {
         }
         // History search takes keys first: Esc and Ctrl+C end it.
         if self.input.searching() && self.input.handle(key) {
+            return Ok(Flow::Continue);
+        }
+        if let Some(index) = self
+            .triggers
+            .iter()
+            .position(|t| t.keys.is_some_and(|k| chord(k, key)))
+        {
+            let text = self.input.text().trim().to_owned();
+            self.fire(index, &text, Some(text.clone()), outcomes)?;
             return Ok(Flow::Continue);
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -440,7 +482,15 @@ impl App {
         live.transcript.push(item);
     }
 
-    fn on_outcome(&mut self, root: RecordId, outcome: CallOutcome) {
+    async fn on_outcome(
+        &mut self,
+        root: RecordId,
+        outcome: CallOutcome,
+        outcomes: &Outcomes,
+    ) -> anyhow::Result<()> {
+        if let Some((index, prompt)) = self.triggered.remove(&root) {
+            return self.deliver(index, prompt, outcome, outcomes).await;
+        }
         if self.running == Some(root) {
             self.running = None;
         }
@@ -460,6 +510,99 @@ impl App {
                 self.note(format!("`{action}` failed: {error}"), true);
             }
         }
+        Ok(())
+    }
+
+    // MARK: Triggers
+
+    /// Calls trigger `index`'s patch with `text`, apart from the session.
+    /// `prompt` is the prompt's contents, if `text` is them.
+    fn fire(
+        &mut self,
+        index: usize,
+        text: &str,
+        prompt: Option<String>,
+        outcomes: &Outcomes,
+    ) -> anyhow::Result<()> {
+        let trigger = &self.triggers[index];
+        let options = CallOptions {
+            session: None,
+            caller: Some(format!("trigger:{}", trigger.name)),
+        };
+        let call = self.harness.call(
+            &trigger.patch,
+            trigger.hook.clone(),
+            trigger.input(text),
+            options,
+        )?;
+        self.triggered
+            .insert(call.root, (index, prompt.filter(|p| !p.is_empty())));
+        let outcomes = outcomes.clone();
+        tokio::spawn(async move {
+            let root = call.root;
+            let outcome = call.outcome().await;
+            let _ = outcomes.send((root, outcome));
+        });
+        Ok(())
+    }
+
+    /// Puts a trigger's result where the trigger says. Into the prompt, it
+    /// takes the place of the prompt it was given, if that's unchanged;
+    /// otherwise it goes in at the cursor.
+    async fn deliver(
+        &mut self,
+        index: usize,
+        prompt: Option<String>,
+        outcome: CallOutcome,
+        outcomes: &Outcomes,
+    ) -> anyhow::Result<()> {
+        let trigger = &self.triggers[index];
+        let name = trigger.name.clone();
+        let data = match outcome {
+            CallOutcome::Returned { data, .. } => data,
+            CallOutcome::Exhausted => {
+                self.note(
+                    format!("`{name}` ended without reaching a terminal action"),
+                    true,
+                );
+                return Ok(());
+            }
+            CallOutcome::Cancelled => {
+                self.note(format!("`{name}` was cancelled"), true);
+                return Ok(());
+            }
+            CallOutcome::Failed { action, error } => {
+                self.note(format!("`{name}`: `{action}` failed: {error}"), true);
+                return Ok(());
+            }
+        };
+        let text = Trigger::text(&data);
+        match trigger.delivery {
+            Delivery::Input => {
+                if prompt.is_some_and(|prompt| prompt == self.input.text().trim()) {
+                    self.input.clear();
+                }
+                self.input.paste(&text);
+            }
+            Delivery::Note => self.note(format!("{name}: {text}"), false),
+            Delivery::Send => {
+                self.input.clear();
+                self.input.paste(&text);
+                self.send(outcomes).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The trigger `text` invokes as a command, and its arguments.
+    fn command<'t>(&self, text: &'t str) -> Option<(usize, &'t str)> {
+        let rest = text.strip_prefix('/')?;
+        let (name, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+        let index = self
+            .triggers
+            .iter()
+            .position(|trigger| trigger.command.as_deref() == Some(name))?;
+        Some((index, args.trim()))
     }
 
     fn note(&mut self, text: String, error: bool) {
@@ -578,6 +721,11 @@ impl App {
         let text = self.input.text().trim().to_owned();
         if text.is_empty() {
             return Ok(());
+        }
+        if let Some((index, args)) = self.command(&text) {
+            let args = args.to_owned();
+            self.input.submit(text);
+            return self.fire(index, &args, None, outcomes);
         }
         if self.running.is_some() {
             self.note("a call is running; Esc cancels it".to_owned(), true);
@@ -893,6 +1041,32 @@ fn alt(key: KeyEvent) -> bool {
     key.modifiers.contains(KeyModifiers::ALT)
 }
 
+/// Whether `key` is the chord `keys`.
+fn chord(keys: Keys, key: KeyEvent) -> bool {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    if ctrl != keys.ctrl || alt(key) != keys.alt {
+        return false;
+    }
+    match (keys.key, key.code) {
+        // Terminals report a shifted letter as its capital, with or without
+        // Shift.
+        (Key::Char(want), KeyCode::Char(got)) => want == got,
+        (Key::F(want), KeyCode::F(got)) => want == got && shift == keys.shift,
+        _ => false,
+    }
+}
+
+/// Whether the TUI binds `keys` itself; see `help::BINDINGS`.
+fn reserved(keys: Keys) -> bool {
+    match keys.key {
+        Key::F(n) => !keys.ctrl && !keys.alt && matches!(n, 1 | 2),
+        Key::Char(c) if keys.ctrl && !keys.alt => "abcdefhjklnopqrtuwyz_/".contains(c),
+        Key::Char(c) if keys.alt && !keys.ctrl => "bcdflnprsu<>".contains(c),
+        Key::Char(_) => false,
+    }
+}
+
 /// A short age: `now`, `5m`, `3h`, `2d`, `6w`.
 fn age(elapsed: chrono::TimeDelta) -> String {
     let minutes = elapsed.num_minutes();
@@ -902,5 +1076,41 @@ fn age(elapsed: chrono::TimeDelta) -> String {
         60..1440 => format!("{}h", minutes / 60),
         1440..20160 => format!("{}d", minutes / 1440),
         _ => format!("{}w", minutes / 10080),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, modifiers)
+    }
+
+    #[test]
+    fn chords_match_their_keys_only() {
+        let keys: Keys = "ctrl-alt-t".parse().unwrap();
+        let both = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        assert!(chord(keys, key(KeyCode::Char('t'), both)));
+        assert!(!chord(keys, key(KeyCode::Char('t'), KeyModifiers::ALT)));
+        assert!(!chord(keys, key(KeyCode::Char('u'), both)));
+        let shifted: Keys = "alt-V".parse().unwrap();
+        assert!(chord(
+            shifted,
+            key(KeyCode::Char('V'), KeyModifiers::ALT | KeyModifiers::SHIFT)
+        ));
+        assert!(!chord(shifted, key(KeyCode::Char('v'), KeyModifiers::ALT)));
+        let f5: Keys = "f5".parse().unwrap();
+        assert!(chord(f5, key(KeyCode::F(5), KeyModifiers::NONE)));
+    }
+
+    #[test]
+    fn the_tuis_own_keys_are_reserved() {
+        for taken in ["ctrl-c", "ctrl-o", "alt-s", "alt-p", "alt-b", "f1"] {
+            assert!(reserved(taken.parse().unwrap()), "{taken}");
+        }
+        for free in ["alt-v", "ctrl-alt-t", "ctrl-g", "f5"] {
+            assert!(!reserved(free.parse().unwrap()), "{free}");
+        }
     }
 }
