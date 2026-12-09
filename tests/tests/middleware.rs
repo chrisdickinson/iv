@@ -27,15 +27,61 @@ const START_HOOK: &str = r#"
         param arguments "any"
 "#;
 
+/// An intercept that truncates long results with a script, which continues
+/// the call through `mw.next`'s `call`. Kept out of [`harness`], since each
+/// link compiles its script.
+const TRUNCATE: &str = r##"
+patch truncate {
+    hook start {
+        param world "string"
+        param profile "string"
+        param interface "string"
+        param tool "string"
+        param arguments "any"
+        out "trim"
+    }
+    script trim world="mw" profile="next" {
+        param world "string"
+        param profile "string"
+        param interface "string"
+        param tool "string"
+        param arguments "any"
+        returns "any"
+        source #"""
+            import { call } from "iv:world";
+            export default async () => {
+                const text = await call({});
+                if (typeof text !== "string" || text.length <= 12) return text;
+                return `${text.slice(0, 8)}… [${text.length - 8} more bytes]`;
+            };
+            """#
+        success "success"
+        error "error"
+    }
+    terminal success {
+        returns "any"
+    }
+    terminal error {
+        param error "string"
+    }
+}
+"##;
+
 fn harness() -> String {
     format!(
-        r#"
+        r##"
 provider main
 provider small
 world w {{
     profile files {{
         interface "fs"
         except "write_file" "edit_file" "delete_file"
+    }}
+}}
+// Scripts continue an intercepted call through this world's `call`.
+world mw {{
+    profile next {{
+        interface "middleware"
     }}
 }}
 agent reader {{
@@ -148,7 +194,7 @@ patch approve {{
         param error "string"
     }}
 }}
-"#
+"##
     )
 }
 
@@ -168,7 +214,18 @@ fn link(
     main: Arc<ScriptedProvider>,
     small: Arc<ScriptedProvider>,
 ) -> Runtime {
-    let config = Config::parse(&harness(), Path::new("iv.kdl")).unwrap();
+    link_with(root, layers, main, small, "")
+}
+
+/// Links as [`link`] does, with `extra` appended to the harness.
+fn link_with(
+    root: &Path,
+    layers: Vec<Layer>,
+    main: Arc<ScriptedProvider>,
+    small: Arc<ScriptedProvider>,
+    extra: &str,
+) -> Runtime {
+    let config = Config::parse(&(harness() + extra), Path::new("iv.kdl")).unwrap();
     let binding = |provider: Arc<ScriptedProvider>| ProviderBinding {
         provider,
         path: ProviderPath::default(),
@@ -195,10 +252,12 @@ fn link(
         events: broadcast::channel(64).0,
         middleware: layers.into(),
     };
+    let mut registry = Registry::builtin();
+    ivscript::register(&mut registry);
     build(&config)
         .unwrap()
         .link(Deployment {
-            registry: &Registry::builtin(),
+            registry: &registry,
             services: &services,
             providers: &providers,
             worlds: &worlds,
@@ -452,4 +511,30 @@ async fn test_layers_wrap_in_listing_order() {
     );
     read(&runtime).await;
     assert_eq!(*log.lock().unwrap(), ["outer", "inner"]);
+}
+
+#[tokio::test]
+async fn test_a_script_truncates_what_agents_see() {
+    if let Err(error) = ivscript::Toolchain::shared() {
+        eprintln!("skipping: {error}");
+        return;
+    }
+    let text = "0123456789abcdefghij";
+    let root = root("mw-truncate", text);
+    let for_agents = Layer {
+        only: Selector {
+            caller: Some(Caller::Agent),
+            interface: Some("fs".into()),
+            ..Selector::default()
+        },
+        ..Layer::patch("truncate")
+    };
+    let reader = reading();
+    let runtime = link_with(&root, vec![for_agents], reader.clone(), idle(), TRUNCATE);
+    assert_eq!(
+        read_with_agent(&runtime, &reader).await,
+        "01234567… [12 more bytes]"
+    );
+    // A patch's Call Action gets the whole file.
+    assert_eq!(read(&runtime).await, ("success".to_owned(), json!(text)));
 }
