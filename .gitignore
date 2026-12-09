@@ -3,3 +3,4 @@
 # Built images; `ivcli build -o harness.ivimg`.
 *.ivimg
 /.env
+/utils/iv-voice/.build

@@ -1718,6 +1718,7 @@ agent a {
         };
         let runtime = assemble(&config, &runner, &services, &Registry::builtin()).unwrap();
         assert!(runtime.agents.contains_key(&runtime.default_agent));
+        runner.triggers(&runtime).unwrap();
     }
 
     // MARK: Patches as data

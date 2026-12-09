@@ -546,9 +546,9 @@ impl App {
         Ok(())
     }
 
-    /// Puts a trigger's result where the trigger says. Into the prompt, it
-    /// takes the place of the prompt it was given, if that's unchanged;
-    /// otherwise it goes in at the cursor.
+    /// Puts a trigger's result where the trigger says. Only a result through
+    /// the patch's first terminal (an agent's `reply`) is delivered; another,
+    /// e.g. `failed`, is shown as an error.
     async fn deliver(
         &mut self,
         index: usize,
@@ -559,7 +559,20 @@ impl App {
         let trigger = &self.triggers[index];
         let name = trigger.name.clone();
         let data = match outcome {
-            CallOutcome::Returned { data, .. } => data,
+            CallOutcome::Returned { terminal, data } => {
+                let first = trigger.patch.terminals().next().map(|(id, _)| id.as_str());
+                if terminal.as_str() != REPLY
+                    && first.is_some_and(|first| first != terminal.as_str())
+                {
+                    let text = Trigger::text(&data);
+                    self.note(
+                        format!("`{name}` exited through `{terminal}`: {text}"),
+                        true,
+                    );
+                    return Ok(());
+                }
+                data
+            }
             CallOutcome::Exhausted => {
                 self.note(
                     format!("`{name}` ended without reaching a terminal action"),
@@ -578,7 +591,8 @@ impl App {
         };
         let text = Trigger::text(&data);
         match trigger.delivery {
-            Delivery::Input => {
+            Delivery::Input => self.input.paste(&text),
+            Delivery::Replace => {
                 if prompt.is_some_and(|prompt| prompt == self.input.text().trim()) {
                     self.input.clear();
                 }
