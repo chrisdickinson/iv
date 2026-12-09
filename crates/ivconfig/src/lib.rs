@@ -1251,13 +1251,13 @@ patch p {{
         param zone "string"
         out "clock"
     }}
-    script clock world="code" profile="time" {{
+    script clock world="code" {{
         param zone "string"
         returns "object" {{
             param hour "integer"
         }}
         source #"""
-            import {{ now }} from "iv:world";
+            import {{ now }} from "iv:code/time";
             export default ({{ zone }}) => ({{ hour: new Date(now({{ zone }})).getHours() }});
             """#
         success "done"
@@ -1276,13 +1276,10 @@ patch p {{
         };
         assert_eq!(intrinsic.name, SCRIPT);
         let args: ScriptArgs = serde_json::from_value(intrinsic.args.clone()).unwrap();
-        assert_eq!(
-            (args.world.as_deref(), args.profile.as_deref()),
-            (Some("code"), Some("time"))
-        );
+        assert_eq!(args.world.as_deref(), Some("code"));
         assert!(
             args.source
-                .starts_with("import { now } from \"iv:world\";\n"),
+                .starts_with("import { now } from \"iv:code/time\";\n"),
             "{}",
             args.source
         );
@@ -1331,13 +1328,18 @@ patch p {{
                 "line 11: patch `p` agent `b` has no output `verdict`; its outputs are `reply`",
             ),
             (
-                r#"patch p { hook a; script s world="code" profile="time" }"#,
+                r#"patch p { hook a; script s world="code" }"#,
                 "line 11: patch `p` script `s` needs its `source`, a module whose default export \
                  runs it",
             ),
             (
-                r#"patch p { hook a; script s world="code" profile="none" { source "" } }"#,
-                "line 11: patch `p` script `s`: world `code` has no profile `none`",
+                r#"patch p { hook a; script s world="nowhere" { source "" } }"#,
+                "line 11: patch `p` script `s` names unknown world `nowhere`",
+            ),
+            (
+                r#"patch p { hook a; script s world="code" profile="time" { source "" } }"#,
+                "line 11: patch `p` script `s` takes no `profile=`: it imports a profile's tools \
+                 from `iv:<world>/<profile>`",
             ),
             (
                 r#"patch p { terminal t }"#,

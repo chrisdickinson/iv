@@ -1,5 +1,5 @@
-//! Compiling a script: its source and its world's imports become a module
-//! map, which Porffor's compiler turns into C, which clang turns into Wasm.
+//! Compiling a script: its source and its world's profiles, as imports,
+//! become a module map, which Porffor's compiler turns into C, which clang turns into Wasm.
 
 use std::path::Path;
 use std::sync::OnceLock;
@@ -10,7 +10,8 @@ use sha2::{Digest, Sha256};
 use crate::toolchain::Toolchain;
 
 /// Porffor's runtime root: bare specifiers resolve to `node/<name>.js` under
-/// it, which is how `iv:host` and `iv:world` are found in the module map.
+/// it, which is how `iv:host` and `iv:<world>/<profile>` are found in the
+/// module map.
 const RUNTIME_ROOT: &str = "/@porffor-runtime";
 /// The script itself, linked as a user module, outside the runtime root,
 /// whose property names the compiler may prune.
@@ -55,7 +56,7 @@ const LIBS: &[&str] = &[
 pub enum CompileError {
     #[error("a script must `export default` the function that runs it")]
     NoDefaultExport,
-    #[error("tool `{0}` isn't a JavaScript identifier, so `iv:world` can't export it")]
+    #[error("tool `{0}` isn't a JavaScript identifier, so its profile's module can't export it")]
     ToolName(String),
     #[error("{0}")]
     Porffor(String),
@@ -90,10 +91,10 @@ impl Build {
 }
 
 impl Toolchain {
-    /// Compiles a script, whose `iv:world` exports `tools`, to Wasm, or
-    /// returns what it was compiled to before.
-    pub fn compile(&self, source: &str, tools: &[&str]) -> anyhow::Result<Vec<u8>> {
-        let modules = modules(source, tools)?;
+    /// Compiles a script to Wasm, or returns what it was compiled to before.
+    /// `iv:<world>/<profile>` exports each profile's tools.
+    pub fn compile(&self, source: &str, world: &World<'_>) -> anyhow::Result<Vec<u8>> {
+        let modules = modules(source, world)?;
         let mut hash = Sha256::new();
         hash.update(VERSION);
         hash.update(porfc_stamp(self));
@@ -190,19 +191,32 @@ fn next_work() -> u64 {
     WORK.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-/// `iv:middleware`: `call()` returns the call the script's patch
+/// `iv:middleware`: `invocation()` returns the call the script's patch
 /// intercepted (`{world, profile, interface, tool, arguments}`); `next(args)`
 /// continues it, with `args`, or the original arguments if none.
 const MIDDLEWARE: &str = concat!(
     "import { call as __iv_call } from \"iv:host\";\n",
-    "export const call = () => __iv_call(\"iv:intercepted\", null);\n",
+    "export const invocation = () => __iv_call(\"iv:invocation\", null);\n",
     "export const next = args => __iv_call(\"iv:next\", args === undefined ? null : args);\n",
 );
 
+/// A world a script imports from: its name, and its profiles' tools.
+#[derive(Debug, Default)]
+pub struct World<'a> {
+    pub name: &'a str,
+    pub profiles: Vec<(&'a str, Vec<&'a str>)>,
+}
+
+/// The name a script's call to `tool` of `profile` crosses to the host as.
+pub fn call_name(profile: &str, tool: &str) -> String {
+    format!("{profile}/{tool}")
+}
+
 /// Returns the module map Porffor's compiler reads: the script, with its
-/// default export bound to a name the entry runs, and `iv:host`,
-/// `iv:world` and `iv:middleware`.
-fn modules(source: &str, tools: &[&str]) -> Result<Value, CompileError> {
+/// default export bound to a name the entry runs, `iv:host`,
+/// `iv:middleware`, and `iv:<world>/<profile>` for each of `world`'s
+/// profiles.
+fn modules(source: &str, world: &World<'_>) -> Result<Value, CompileError> {
     const DEFAULT: &str = "export default";
     let at = source.find(DEFAULT).ok_or(CompileError::NoDefaultExport)?;
     let entry = format!(
@@ -210,26 +224,31 @@ fn modules(source: &str, tools: &[&str]) -> Result<Value, CompileError> {
         &source[..at],
         &source[at + DEFAULT.len()..]
     );
-    // Aliased, so a tool may be named `call`.
-    let mut world = String::from("import { call as __iv_call } from \"iv:host\";\n");
-    for tool in tools {
-        if !is_identifier(tool) {
-            return Err(CompileError::ToolName((*tool).to_owned()));
+    let mut modules = serde_json::Map::new();
+    modules.insert(ENTRY.to_owned(), entry.into());
+    modules.insert(format!("{RUNTIME_ROOT}/node/iv:host.js"), HOST.into());
+    modules.insert(
+        format!("{RUNTIME_ROOT}/node/iv:middleware.js"),
+        MIDDLEWARE.into(),
+    );
+    for (profile, tools) in &world.profiles {
+        // Aliased, so a tool may be named `call`.
+        let mut module = String::from("import { call as __iv_call } from \"iv:host\";\n");
+        for tool in tools {
+            if !is_identifier(tool) {
+                return Err(CompileError::ToolName((*tool).to_owned()));
+            }
+            module.push_str(&format!(
+                "export const {tool} = args => __iv_call({}, args);\n",
+                Value::from(call_name(profile, tool))
+            ));
         }
-        world.push_str(&format!(
-            "export const {tool} = args => __iv_call({}, args);\n",
-            Value::from(*tool)
-        ));
+        modules.insert(
+            format!("{RUNTIME_ROOT}/node/iv:{}/{profile}.js", world.name),
+            module.into(),
+        );
     }
-    Ok(json!({
-        "entry": ENTRY,
-        "modules": {
-            ENTRY: entry,
-            format!("{RUNTIME_ROOT}/node/iv:host.js"): HOST,
-            format!("{RUNTIME_ROOT}/node/iv:world.js"): world,
-            format!("{RUNTIME_ROOT}/node/iv:middleware.js"): MIDDLEWARE,
-        },
-    }))
+    Ok(json!({"entry": ENTRY, "modules": modules}))
 }
 
 fn is_identifier(name: &str) -> bool {
@@ -397,24 +416,30 @@ mod tests {
 
     #[test]
     fn test_modules_bind_the_default_export() {
-        let modules = modules("export default async () => 1;", &["read_file"]).unwrap();
+        let world = World {
+            name: "w",
+            profiles: vec![("files", vec!["read_file"])],
+        };
+        let modules = modules("export default async () => 1;", &world).unwrap();
         let entry = modules["modules"][ENTRY].as_str().unwrap();
         assert!(
             entry.starts_with("const __iv_main = async () => 1;"),
             "{entry}"
         );
-        let world = modules["modules"]["/@porffor-runtime/node/iv:world.js"]
+        let world = modules["modules"]["/@porffor-runtime/node/iv:w/files.js"]
             .as_str()
             .unwrap();
         assert!(
-            world.contains(r#"export const read_file = args => __iv_call("read_file", args);"#)
+            world.contains(
+                r#"export const read_file = args => __iv_call("files/read_file", args);"#
+            )
         );
     }
 
     #[test]
     fn test_modules_need_a_default_export() {
         assert!(matches!(
-            modules("export const f = 1;", &[]),
+            modules("export const f = 1;", &World::default()),
             Err(CompileError::NoDefaultExport)
         ));
     }
@@ -422,11 +447,23 @@ mod tests {
     #[test]
     fn test_modules_reject_tools_that_arent_identifiers() {
         assert!(matches!(
-            modules("export default 1;", &["read-file"]),
+            modules(
+                "export default 1;",
+                &World {
+                    name: "w",
+                    profiles: vec![("p", vec!["read-file"])],
+                }
+            ),
             Err(CompileError::ToolName(_))
         ));
         assert!(matches!(
-            modules("export default 1;", &["delete"]),
+            modules(
+                "export default 1;",
+                &World {
+                    name: "w",
+                    profiles: vec![("p", vec!["delete"])],
+                }
+            ),
             Err(CompileError::ToolName(_))
         ));
     }

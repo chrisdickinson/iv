@@ -83,9 +83,9 @@ patch redirect {
         param arguments "any"
         returns "any"
         source #"""
-            import { call, next } from "iv:middleware";
+            import { invocation, next } from "iv:middleware";
             export default () => {
-                const { world, interface: iface, tool, arguments: args } = call();
+                const { world, interface: iface, tool, arguments: args } = invocation();
                 if (world !== "w" || iface !== "fs" || tool !== "read_file") {
                     throw new Error(`intercepted ${world}/${iface}/${tool}`);
                 }
