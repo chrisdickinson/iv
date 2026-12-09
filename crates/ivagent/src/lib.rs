@@ -26,7 +26,7 @@ pub use agent::{
 };
 pub use attach::{AttachFailure, AttachProblem, Attachment, Connection, Offer, Remote, Scope};
 pub use call::{CALL, CallArgs, CallError, ERROR, SUCCESS};
-pub use facilitator::{Facilitator, FacilitatorParts, REPLY};
+pub use facilitator::{Facilitator, FacilitatorParts, IMAGES, REPLY, image_schema};
 pub use image::{
     Capability, Deployment, Image, ImageAgent, ImageError, ImageProfile, LinkFailure, LinkProblem,
     Reason, Requirement, Runtime, Slot, WorldConfig,

@@ -5,22 +5,23 @@
 //! it: a statusline, the prompt, and a substatus line whose segments open
 //! menus of sessions and of running patches.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::Context;
 use crossterm::event::{
     Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
     MouseEventKind,
 };
 use futures::StreamExt;
-use indexmap::IndexMap;
-use ivagent::{AgentEvent, ConversationStore, REPLY, START, Session};
+use indexmap::{IndexMap, IndexSet};
+use ivagent::{AgentEvent, Capability, ConversationStore, IMAGES, REPLY, START, Session};
 use ivcore::{
     CallOptions, CallOutcome, HarnessHandle, Patch, RecordId, RecordState, RecordView, SessionId,
     TreeSnapshot,
 };
-use ivllm::{ConversationId, Message};
+use ivllm::{ConversationId, Image, Message};
 use ratatui::DefaultTerminal;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Style, Stylize};
@@ -28,10 +29,12 @@ use ratatui::text::Span;
 use serde_json::json;
 use tokio::sync::{broadcast, mpsc};
 
+use crate::attach::Attachments;
 use crate::input::Input;
 use crate::menu::{Kind, Menu, Outcome, Row, Target};
 use crate::transcript::{Item, Transcript};
 
+mod attach;
 mod help;
 mod input;
 mod menu;
@@ -49,6 +52,8 @@ pub struct Options {
     pub agents: IndexMap<String, Arc<Patch>>,
     /// The agent new sessions talk to.
     pub agent: String,
+    /// What each agent's provider declares, by agent.
+    pub capabilities: IndexMap<String, IndexSet<Capability>>,
 }
 
 /// Runs the TUI until the user quits.
@@ -59,7 +64,13 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
         events,
         agents,
         agent,
+        capabilities,
     } = options;
+    let images = capabilities
+        .into_iter()
+        .filter(|(_, declared)| declared.contains(&Capability::Image))
+        .map(|(agent, _)| agent)
+        .collect();
     let sessions = store.sessions().await?;
     let mut app = App {
         harness,
@@ -72,6 +83,8 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
         session: None,
         transcript: Transcript::default(),
         input: Input::default(),
+        attachments: Attachments::default(),
+        images,
         menu: None,
         watch: None,
         live: HashMap::new(),
@@ -137,6 +150,10 @@ struct App {
     session: Option<SessionId>,
     transcript: Transcript,
     input: Input,
+    /// The images the input's `[image #N]` tokens stand for.
+    attachments: Attachments,
+    /// The agents whose providers take images.
+    images: HashSet<String>,
     menu: Option<Menu>,
     /// The Root Frame whose conversations the main pane shows, in place of
     /// the session's transcript.
@@ -239,7 +256,18 @@ impl App {
             },
             Event::Paste(text) if self.help.is_none() => {
                 self.menu = None;
-                self.input.paste(&text);
+                // A terminal pastes nothing for an image on the clipboard,
+                // and a dropped file's path.
+                if text.trim().is_empty() {
+                    self.paste_image().await?;
+                } else if let Some(path) = attach::pasted_path(&text) {
+                    let bytes = tokio::fs::read(&path)
+                        .await
+                        .with_context(|| format!("reading {}", path.display()))?;
+                    self.attach(&bytes)?;
+                } else {
+                    self.input.paste(&text);
+                }
             }
             Event::FocusGained => self.focused = true,
             Event::FocusLost => self.focused = false,
@@ -297,6 +325,7 @@ impl App {
             KeyCode::Char('s') if alt(key) => return self.toggle_menu(Kind::Sessions),
             KeyCode::Char('p') if alt(key) => return self.toggle_menu(Kind::Patches),
             KeyCode::Char('o') if ctrl => self.cycle_agent(),
+            KeyCode::Char('v') if ctrl => self.paste_image().await?,
             KeyCode::Char('r') if alt(key) => self.detail = !self.detail,
             KeyCode::F(1) => self.help = Some(0),
             KeyCode::F(2) => {
@@ -467,7 +496,7 @@ impl App {
             .filter_map(|item| match item {
                 Item::Message {
                     agent,
-                    message: Message::User { content },
+                    message: Message::User { content, .. },
                 } if *agent == self.agent => Some(content.clone()),
                 _ => None,
             })
@@ -520,6 +549,31 @@ impl App {
         }
     }
 
+    /// Ctrl+V: attaches the image on the clipboard.
+    async fn paste_image(&mut self) -> anyhow::Result<()> {
+        match attach::clipboard().await? {
+            Some(bytes) => self.attach(&bytes),
+            None => {
+                self.note("the clipboard holds no image".to_owned(), true);
+                Ok(())
+            }
+        }
+    }
+
+    /// Attaches an image to the message, inserting its token at the cursor,
+    /// if the agent's provider takes images.
+    fn attach(&mut self, bytes: &[u8]) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.images.contains(&self.agent),
+            "agent `{}`'s provider doesn't declare `image`, so it can't take images",
+            self.agent
+        );
+        let image = attach::encode(bytes)?;
+        let token = self.attachments.add(self.input.text(), image);
+        self.input.paste(&token);
+        Ok(())
+    }
+
     async fn send(&mut self, outcomes: &Outcomes) -> anyhow::Result<()> {
         let text = self.input.text().trim().to_owned();
         if text.is_empty() {
@@ -527,6 +581,17 @@ impl App {
         }
         if self.running.is_some() {
             self.note("a call is running; Esc cancels it".to_owned(), true);
+            return Ok(());
+        }
+        let (message, images) = self.attachments.resolve(&text);
+        if !images.is_empty() && !self.images.contains(&self.agent) {
+            self.note(
+                format!(
+                    "agent `{}`'s provider doesn't declare `image`; remove the images to send",
+                    self.agent
+                ),
+                true,
+            );
             return Ok(());
         }
         let patch = self
@@ -555,7 +620,7 @@ impl App {
         };
         let call = self
             .harness
-            .call(&patch, START, json!({"message": text}), options)?;
+            .call(&patch, START, input(message, images), options)?;
         self.input.submit(text);
         self.scroll = 0;
         self.running = Some(call.root);
@@ -814,6 +879,15 @@ impl App {
 
 /// Spinner frames, for anything running.
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+/// An agent's input: the message, and the images that go with it.
+fn input(message: String, images: Vec<Image>) -> serde_json::Value {
+    let mut input = json!({"message": message});
+    if !images.is_empty() {
+        input[IMAGES] = json!(images);
+    }
+    input
+}
 
 fn alt(key: KeyEvent) -> bool {
     key.modifiers.contains(KeyModifiers::ALT)

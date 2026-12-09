@@ -192,7 +192,7 @@ async fn test_agent_retries_invalid_exit_arguments() {
     );
     let seen = provider.seen();
     assert_eq!(seen.len(), 3);
-    let Some(Message::User { content }) = seen[2].messages.last() else {
+    let Some(Message::User { content, .. }) = seen[2].messages.last() else {
         panic!("expected a retry prompt, saw {:?}", seen[2].messages.last());
     };
     assert!(

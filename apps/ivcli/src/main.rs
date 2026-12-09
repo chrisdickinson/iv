@@ -232,6 +232,7 @@ async fn main() -> anyhow::Result<()> {
                 events: events.subscribe(),
                 agents: runtime.agents,
                 agent,
+                capabilities: runtime.capabilities,
             })
             .await;
             harness.flush().await;
@@ -410,7 +411,12 @@ async fn echo(mut events: broadcast::Receiver<AgentEvent>) {
         };
         match message {
             Message::System { .. } => {}
-            Message::User { content } => eprintln!("[{agent}] user: {content}"),
+            Message::User { content, images } => {
+                eprintln!("[{agent}] user: {content}");
+                for image in images {
+                    eprintln!("[{agent}] user: [{image:?}]");
+                }
+            }
             Message::Assistant {
                 content,
                 reasoning,

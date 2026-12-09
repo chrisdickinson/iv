@@ -267,10 +267,20 @@ fn project(messages: &[Message]) -> (String, Vec<Value>) {
     };
     for message in &messages[lead..] {
         match message {
-            Message::User { content } => {
+            Message::User { content, images } => {
                 if !content.trim().is_empty() {
                     user.push(json!({"type": "text", "text": content}));
                 }
+                user.extend(images.iter().map(|image| {
+                    json!({
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": image.media_type,
+                            "data": image.data,
+                        },
+                    })
+                }));
             }
             Message::Tool {
                 call_id,
@@ -565,6 +575,30 @@ mod tests {
         assert!(
             matches!(&error, ProviderError::Refusal { category } if category == "cyber"),
             "{error:?}"
+        );
+    }
+
+    fn with_image() -> Message {
+        Message::User {
+            content: "What's this? [image #1]".to_owned(),
+            images: vec![crate::message::Image {
+                media_type: "image/png".to_owned(),
+                data: "iVBORw==".to_owned(),
+            }],
+        }
+    }
+
+    #[test]
+    fn test_images_follow_the_text_as_base64_sources() {
+        let (_, messages) = project(&[with_image()]);
+        assert_eq!(
+            messages,
+            [json!({"role": "user", "content": [
+                {"type": "text", "text": "What's this? [image #1]"},
+                {"type": "image", "source": {
+                    "type": "base64", "media_type": "image/png", "data": "iVBORw==",
+                }},
+            ]})]
         );
     }
 }

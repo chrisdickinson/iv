@@ -12,17 +12,17 @@ use aws_sdk_bedrockruntime::operation::converse::builders::ConverseInputBuilder;
 use aws_sdk_bedrockruntime::operation::converse::{ConverseError, ConverseInput, ConverseOutput};
 use aws_sdk_bedrockruntime::types::{
     self, AutoToolChoice, CachePointBlock, CachePointType, ContentBlock, ConversationRole,
-    InferenceConfiguration, JsonSchemaDefinition, OutputConfig, OutputFormat,
-    OutputFormatStructure, OutputFormatType, ReasoningContentBlock, ReasoningTextBlock, StopReason,
-    SystemContentBlock, Tool, ToolConfiguration, ToolInputSchema, ToolResultBlock,
-    ToolResultContentBlock, ToolResultStatus, ToolSpecification, ToolUseBlock,
+    ImageBlock, ImageFormat, ImageSource, InferenceConfiguration, JsonSchemaDefinition,
+    OutputConfig, OutputFormat, OutputFormatStructure, OutputFormatType, ReasoningContentBlock,
+    ReasoningTextBlock, StopReason, SystemContentBlock, Tool, ToolConfiguration, ToolInputSchema,
+    ToolResultBlock, ToolResultContentBlock, ToolResultStatus, ToolSpecification, ToolUseBlock,
 };
 use aws_smithy_types::{Blob, Document, Number, base64};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::sync::OnceCell;
 
-use crate::message::{Message, Native, ToolCall};
+use crate::message::{Image, Message, Native, ToolCall};
 use crate::provider::{
     FinishReason, Provider, ProviderError, Request, Response, ToolChoice, Usage,
 };
@@ -304,7 +304,15 @@ fn project(
     };
     for message in &messages[lead..] {
         match message {
-            Message::User { content } | Message::System { content } => {
+            Message::User { content, images } => {
+                if !content.trim().is_empty() {
+                    user.push(ContentBlock::Text(content.clone()));
+                }
+                for image in images {
+                    user.push(ContentBlock::Image(image_block(image)?));
+                }
+            }
+            Message::System { content } => {
                 if !content.trim().is_empty() {
                     user.push(ContentBlock::Text(content.clone()));
                 }
@@ -352,6 +360,17 @@ fn project(
     }
     flush(&mut projected, &mut user)?;
     Ok((system, projected))
+}
+
+/// Converse takes an image's bytes raw, and its format by name.
+fn image_block(image: &Image) -> Result<ImageBlock, ProviderError> {
+    let bytes = base64::decode(&image.data)
+        .map_err(|error| ProviderError::Sdk(format!("image isn't valid base64: {error}")))?;
+    ImageBlock::builder()
+        .format(ImageFormat::from(image.format()))
+        .source(ImageSource::Bytes(Blob::new(bytes)))
+        .build()
+        .map_err(sdk)
 }
 
 /// Builds content blocks for a reply another provider produced.
@@ -854,5 +873,42 @@ mod tests {
     fn test_documents_round_trip() {
         let original = json!({"a": [1, -2, 2.5, "s", true, null], "b": {"c": {}}});
         assert_eq!(value(&document(&original)), original);
+    }
+
+    fn with_image() -> Message {
+        Message::User {
+            content: "What's this? [image #1]".to_owned(),
+            images: vec![crate::message::Image {
+                media_type: "image/png".to_owned(),
+                data: "iVBORw==".to_owned(),
+            }],
+        }
+    }
+
+    #[test]
+    fn test_images_follow_the_text_as_bytes() {
+        let (_, messages) = project(&[with_image()]).unwrap();
+        let content = messages[0].content();
+        assert_eq!(
+            content[0],
+            ContentBlock::Text("What's this? [image #1]".to_owned())
+        );
+        let ContentBlock::Image(image) = &content[1] else {
+            panic!("{content:?}");
+        };
+        assert_eq!(image.format(), &ImageFormat::Png);
+        let Some(ImageSource::Bytes(bytes)) = image.source() else {
+            panic!("{image:?}");
+        };
+        assert_eq!(bytes.as_ref(), b"\x89PNG");
+
+        let bad = Message::User {
+            content: String::new(),
+            images: vec![crate::message::Image {
+                media_type: "image/png".to_owned(),
+                data: "not base64!".to_owned(),
+            }],
+        };
+        assert!(project(&[bad]).is_err());
     }
 }

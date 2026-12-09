@@ -5,7 +5,9 @@
 default_agent "assistant"
 
 // A provider requirement slot, filled by runner.kdl. The build adds what its
-// agents imply: tools, and structured output for agents with exits.
+// agents imply: tools, and structured output for agents with exits. It may
+// require more, in the forms runner.kdl's `capabilities` take, e.g.
+// `requires { image; context_size 32768 }`.
 provider main
 
 // MARK: Worlds

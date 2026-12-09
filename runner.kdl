@@ -17,7 +17,12 @@ world code {
 }
 
 // Fills iv.kdl's `main` slot. The image records what the slot requires;
-// linking checks it against `capabilities`.
+// linking checks it against `capabilities`: `tools`, `structured_output`,
+// `image` (user messages may carry images, e.g. pasted into the TUI with
+// Ctrl+V) and `context_size <tokens>` (the model's window; a slot requiring
+// one needs at least that). Every kind can send each; declare what the model
+// handles. They may be arguments, properties (`context_size=32768`) or
+// children (`capabilities { tools; image; context_size 32768 }`).
 provider main {
     kind "openai"
     capabilities "tools" "structured_output"
