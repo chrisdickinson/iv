@@ -287,3 +287,39 @@ async fn test_cancelling_a_job_from_outside_lets_the_agent_finish() {
     };
     assert!(content.contains(r#""status":"cancelled""#), "{content}");
 }
+
+#[tokio::test]
+async fn test_running_out_of_turns_cancels_open_jobs_as_ended() {
+    let provider = Arc::new(ScriptedProvider::new([
+        call("c1", "build", json!({})),
+        Message::assistant("Out of turns; the build was cancelled."),
+    ]));
+    let mut builder = agent(provider.clone(), Build(Duration::from_secs(600)));
+    builder.max_turns = 1;
+    let outcome = tokio::time::timeout(Duration::from_secs(5), run(builder))
+        .await
+        .expect("an open job doesn't hold the call past its budget");
+    assert_eq!(
+        outcome,
+        CallOutcome::Returned {
+            terminal: REPLY.into(),
+            data: json!({"text": "Out of turns; the build was cancelled."}),
+        }
+    );
+    // The last turn hears the job was cancelled, then that it's out of turns.
+    let seen = provider.seen();
+    let users: Vec<&str> = seen[1]
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::User { content, .. } => Some(content.as_str()),
+            _ => None,
+        })
+        .collect();
+    let [.., notice, budget] = users.as_slice() else {
+        panic!("expected a notice and the budget message: {users:?}");
+    };
+    assert!(notice.starts_with("Background jobs ended:"), "{notice}");
+    assert!(notice.contains(r#""status":"cancelled""#), "{notice}");
+    assert!(budget.contains("budget of 1 turns"), "{budget}");
+}
