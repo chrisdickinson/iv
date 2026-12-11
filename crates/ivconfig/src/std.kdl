@@ -147,6 +147,11 @@ interface js {
             function from arguments to result. Use it to chain several tool calls or to \
             process their results in one step.
         """
+    tool list_modules {
+        instructions "`{{tool.list_modules}}` lists what scripts can import, with each tool's parameters."
+        description "Lists the modules JavaScript scripts can import: each `iv:{{binding.world}}/<profile>`, with its tools' descriptions, parameters, and results."
+        returns "any"
+    }
     tool run_js {
         description """
             Runs a JavaScript module and returns its result. Write statements and \
