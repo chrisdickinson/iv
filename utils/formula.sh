@@ -12,12 +12,12 @@ cat <<RUBY
 class Iv < Formula
   desc "Agent harness"
   homepage "https://github.com/$repo"
-  version "${tag#v}"
+  # macOS builds are Apple silicon only; on_linux replaces these.
+  url "$(url aarch64-apple-darwin)"
+  sha256 "$(sum aarch64-apple-darwin)"
 
   on_macos do
     depends_on arch: :arm64
-    url "$(url aarch64-apple-darwin)"
-    sha256 "$(sum aarch64-apple-darwin)"
   end
 
   on_linux do
