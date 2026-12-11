@@ -216,3 +216,74 @@ fn plain() -> Arc<dyn ToolImpl> {
     }
     Arc::new(Plain)
 }
+
+#[tokio::test]
+async fn test_cancelling_a_job_from_outside_lets_the_agent_finish() {
+    let provider = Arc::new(ScriptedProvider::new([
+        call("c1", "build", json!({})),
+        // Quiet with the job open, so the agent idles until it ends.
+        Message::assistant("Building in the background."),
+        Message::assistant("The build was cancelled."),
+    ]));
+    let services = Services {
+        store: Arc::new(MemoryStore::default()),
+        events: broadcast::channel(16).0,
+        middleware: Arc::new([]),
+    };
+    let patch = agent(provider.clone(), Build(Duration::from_secs(600)))
+        .build(services)
+        .unwrap();
+    let harness = ivcore::spawn(None);
+    let call = harness
+        .call(
+            &patch,
+            START,
+            json!({"message": "build it"}),
+            CallOptions::default(),
+        )
+        .unwrap();
+    // Cancel the job's Root Frame, as a TUI or supervisor would.
+    let job = harness
+        .tree()
+        .wait_for(|tree| {
+            tree.records.iter().any(|record| {
+                record
+                    .caller
+                    .as_deref()
+                    .is_some_and(|c| c.starts_with("job j1"))
+            })
+        })
+        .await
+        .unwrap()
+        .records
+        .iter()
+        .find(|record| {
+            record
+                .caller
+                .as_deref()
+                .is_some_and(|c| c.starts_with("job j1"))
+        })
+        .unwrap()
+        .id;
+    // Once the quiet reply is in, the agent is idling on the open job.
+    while provider.seen().len() < 2 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    harness.cancel(job);
+    let outcome = tokio::time::timeout(Duration::from_secs(5), call.outcome())
+        .await
+        .expect("cancelling the job ends the wait");
+    assert_eq!(
+        outcome,
+        CallOutcome::Returned {
+            terminal: REPLY.into(),
+            data: json!({"text": "The build was cancelled."}),
+        }
+    );
+    let seen = provider.seen();
+    let Some(Message::User { content, .. }) = seen[2].messages.last() else {
+        panic!("expected a notice");
+    };
+    assert!(content.contains(r#""status":"cancelled""#), "{content}");
+}
