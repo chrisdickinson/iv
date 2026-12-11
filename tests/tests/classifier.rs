@@ -305,3 +305,25 @@ return stdout.trim();"#;
     assert!(result.contains("denied: no shell from scripts"), "{result}");
     assert_eq!(tool_result(&judge, 1)["total"], 1);
 }
+
+#[tokio::test]
+async fn test_list_modules_describes_the_imports() {
+    let coder = coder("list_modules", json!({}));
+    let linked = link(
+        "cls-modules",
+        vec![],
+        &coder,
+        &Arc::new(ScriptedProvider::new([])),
+    );
+    let listed: Value = serde_json::from_str(&run(&linked, &coder, "go", None).await).unwrap();
+    let modules = listed["modules"].as_array().unwrap();
+    let names: Vec<&str> = modules
+        .iter()
+        .map(|m| m["module"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["iv:w/sh", "iv:w/code"]);
+    let bash = &modules[0]["tools"][0];
+    assert_eq!(bash["name"], "bash");
+    assert_eq!(bash["parameters"]["required"], json!(["command"]));
+    assert_eq!(bash["returns"]["required"], json!(["stdout", "stderr"]));
+}

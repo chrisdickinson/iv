@@ -1,6 +1,12 @@
 //! The `js` interface's implementation: `run_js` runs JavaScript a model
 //! writes, as a [`SCRIPT`](crate::SCRIPT) node runs its source, with the
-//! tools of the world its binding names as `iv:<world>/<profile>` imports.
+//! tools of the world its binding names as `iv:<world>/<profile>` imports;
+//! `list_modules` describes those imports, so a model can write against a
+//! world it doesn't otherwise see.
+//!
+//! The script itself touches nothing: it runs in Wasm with no preopened
+//! directories or Node APIs, and acts only through the tools it imports,
+//! each running wherever its own profile does (its substrate).
 //!
 //! The source is compiled when it's called, so a new script costs a compile
 //! (cached by source); calls it makes to tools go through the world's
@@ -12,7 +18,7 @@ use async_trait::async_trait;
 use ivagent::interface::Request;
 use ivagent::tools::patch::Agents;
 use ivagent::world::ToolImpl;
-use ivagent::{Provided, WorldContext};
+use ivagent::{Provided, ProviderPath, WorldContext};
 use ivcore::{ActionContext, Schema};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -36,17 +42,73 @@ pub fn provide(request: &Request<'_>, runtime: WorldContext<'_>) -> anyhow::Resu
         world: settings.world,
         agents: runtime.agents.clone(),
     });
+    let list = Arc::new(ListModules {
+        world: run.world.clone(),
+        agents: run.agents.clone(),
+    });
     Ok(request
         .tools
         .iter()
-        .filter(|&&tool| tool == "run_js")
-        .map(|&tool| Provided {
-            name: tool.to_owned(),
-            parameters: Schema::object([("source", Schema::string())]),
-            returns: Schema::any(),
-            implementation: run.clone(),
+        .filter_map(|&tool| {
+            let (parameters, implementation): (Schema, Arc<dyn ToolImpl>) = match tool {
+                "run_js" => (Schema::object([("source", Schema::string())]), run.clone()),
+                "list_modules" => (Schema::object([]), list.clone()),
+                _ => return None,
+            };
+            Some(Provided {
+                name: tool.to_owned(),
+                parameters,
+                returns: Schema::any(),
+                implementation,
+            })
         })
         .collect())
+}
+
+/// `list_modules`: what a script may import, each profile of the world as
+/// `iv:<world>/<profile>` with its tools' descriptions and schemas, by
+/// the names scripts import them as (before any renaming).
+struct ListModules {
+    world: String,
+    agents: Arc<Agents>,
+}
+
+#[async_trait]
+impl ToolImpl for ListModules {
+    async fn invoke(&self, _ctx: &ActionContext, _arguments: Value) -> anyhow::Result<Value> {
+        let world = self.agents.world(&self.world)?;
+        let mut modules = Vec::new();
+        for (name, linked) in &world.profiles {
+            let profile = linked.instantiate(&ProviderPath::default())?;
+            let tools: Vec<Value> = linked
+                .selected()
+                .into_iter()
+                .zip(&profile.tools)
+                .map(|(name, tool)| {
+                    let mut entry = json!({
+                        "name": name,
+                        "description": tool.definition.description,
+                        "parameters": tool.definition.parameters,
+                    });
+                    if let Some((spec, _)) = linked.tool(name)
+                        && spec.returns != Schema::any()
+                    {
+                        entry["returns"] = json!(spec.returns);
+                    }
+                    entry
+                })
+                .collect();
+            let mut module = json!({
+                "module": format!("iv:{}/{name}", self.world),
+                "tools": tools,
+            });
+            if let Some(instructions) = profile.instructions {
+                module["instructions"] = json!(instructions);
+            }
+            modules.push(module);
+        }
+        Ok(json!({"modules": modules}))
+    }
 }
 
 struct RunJs {
