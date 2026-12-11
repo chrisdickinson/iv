@@ -379,6 +379,14 @@ impl Facilitator {
                 transcript.push(result.into_message(call)).await?;
             }
         }
+        // Out of turns, open jobs are cancelled, and that ends them like any
+        // other end: the model hears so before it concludes or replies.
+        for job in jobs.running() {
+            job.cancel();
+        }
+        if let Some(notice) = jobs::notice(&jobs.take_ended()) {
+            transcript.push(Message::user(notice)).await?;
+        }
         let budget = format!(
             "You have used your budget of {} turns; you can't call any more tools.",
             self.max_turns

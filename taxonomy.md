@@ -431,9 +431,8 @@ passes to tools: its agent depth, and the intercepts it's inside.
 Open jobs keep a conversation from quiescing: when the model stops calling
 tools with jobs running, the Facilitator idles until one ends, then starts
 the next turn with how it ended. A cancelled job has ended, whoever
-cancelled it: the model with `job_cancel`, or anyone cancelling its frame. Jobs live as long as the Facilitator's run;
-whatever is still running when it ends (the model cancelled none, and the
-turn budget ran out) is cancelled.
+cancelled it: the model with `job_cancel`, or anyone cancelling its frame. When the turn budget runs out, open jobs are
+cancelled, and the model is told so before it replies or concludes.
 
 ---
 
