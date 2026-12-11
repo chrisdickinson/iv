@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use indexmap::IndexMap;
-use ivcore::ActionContext;
+use ivcore::{ActionContext, RecordId};
 use ivllm::ToolDefinition;
 use serde_json::Value;
 
@@ -25,7 +25,18 @@ pub trait ToolImpl: Send + Sync {
     fn yield_after(&self) -> Option<Duration> {
         None
     }
+
+    /// Called as an invocation starts as a job in Root Frame `root`, before
+    /// the tool runs: returns what keeps the frame inheriting from `parent`
+    /// (agent depth, the intercepts it's inside) until the job ends.
+    fn enter_job(&self, parent: &ActionContext, root: RecordId) -> Option<Inherited> {
+        let _ = (parent, root);
+        None
+    }
 }
+
+/// Kept alive as long as a job's Root Frame inherits from its caller.
+pub type Inherited = Box<dyn std::any::Any + Send + Sync>;
 
 #[derive(Clone)]
 pub struct Tool {

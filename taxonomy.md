@@ -423,9 +423,16 @@ and its output go on. The model gets a placeholder naming the job as the
 tool's result, and is told how the job ended in a later message, or by the
 `job_wait` tool.
 
-A conversation that goes quiet with jobs running parks until one ends. Jobs
-live as long as the Facilitator's run; whatever is still running when it
-ends is cancelled.
+A job is a **Root Frame** of its own, calling a one-node patch around the
+tool, so the **Activation Tree** and **Activation Log** show it and
+cancelling the frame stops it. The frame inherits what the calling frame
+passes to tools: its agent depth, and the intercepts it's inside.
+
+Open jobs keep a conversation from quiescing: when the model stops calling
+tools with jobs running, the Facilitator idles until one ends, then starts
+the next turn with how it ended. Jobs live as long as the Facilitator's run;
+whatever is still running when it ends (the model cancelled none, and the
+turn budget ran out) is cancelled.
 
 ---
 

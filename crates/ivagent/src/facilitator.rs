@@ -39,10 +39,6 @@ pub fn image_schema() -> Schema {
     ])
 }
 
-/// How long a conversation that went quiet waits for a running job to end
-/// before telling the model what's still running.
-const PARK: std::time::Duration = std::time::Duration::from_secs(300);
-
 /// How many times the model may fail to satisfy an exit requirement.
 const EXIT_ATTEMPTS: usize = 3;
 
@@ -353,25 +349,10 @@ impl Facilitator {
                     "Your last response had no message text; only your reasoning, which the \
                      user can't see. Write your reply as the message itself."
                 } else if !jobs.running().is_empty() {
-                    // Quiet with jobs running: park until one ends, so the
-                    // next turn opens with its notice. The turn budget
-                    // bounds how long a job nobody cancels holds the call.
-                    jobs.next_end(PARK).await;
-                    let running = jobs.running();
-                    if !jobs.has_unseen_end() {
-                        let ids = running
-                            .iter()
-                            .map(|job| format!("`{}` ({})", job.id, job.tool))
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        transcript
-                            .push(Message::user(format!(
-                                "Still running: {ids}. Wait with `{}`, or stop them with `{}`.",
-                                jobs::WAIT,
-                                jobs::CANCEL
-                            )))
-                            .await?;
-                    }
+                    // Open jobs keep the conversation from quiescing: it
+                    // idles until one ends, and the next turn opens with
+                    // its notice.
+                    jobs.next_end().await;
                     continue;
                 } else {
                     return Ok(());

@@ -24,7 +24,8 @@ use async_trait::async_trait;
 use indexmap::IndexMap;
 use ivcore::schema::{Kind, Object};
 use ivcore::{
-    ActionContext, Behavior, CallOptions, CallOutcome, Emission, Intrinsic, Schema, Signature,
+    ActionContext, Behavior, CallOptions, CallOutcome, Emission, Intrinsic, RecordId, Schema,
+    Signature,
 };
 use serde_json::{Value, json};
 
@@ -33,7 +34,7 @@ use crate::call::{ERROR, SUCCESS};
 use crate::interface::{Provided, Request};
 use crate::link::LinkContext;
 use crate::tools::patch::{Agents, CancelOnDrop, Frame};
-use crate::world::ToolImpl;
+use crate::world::{Inherited, ToolImpl};
 
 /// The intrinsic that continues an intercepted call.
 pub const NEXT: &str = "iv:next";
@@ -245,6 +246,7 @@ impl Stack {
             Some(&(_, yield_after)) => Arc::new(Yielding {
                 yield_after,
                 inner: wrapped,
+                agents: self.agents.clone(),
             }),
             None => wrapped,
         }
@@ -297,6 +299,7 @@ impl ToolImpl for Checked {
 struct Yielding {
     yield_after: Duration,
     inner: Arc<dyn ToolImpl>,
+    agents: Arc<Agents>,
 }
 
 #[async_trait]
@@ -307,6 +310,13 @@ impl ToolImpl for Yielding {
 
     fn yield_after(&self) -> Option<Duration> {
         Some(self.yield_after)
+    }
+
+    /// A job's frame is the caller's, moved: the same agent depth, inside
+    /// the same intercepts.
+    fn enter_job(&self, parent: &ActionContext, root: RecordId) -> Option<Inherited> {
+        let frame = self.agents.frame(parent.root);
+        Some(Box::new(self.agents.hold(root, frame)))
     }
 }
 

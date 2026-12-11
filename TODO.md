@@ -108,8 +108,11 @@ the answer follows the arrow.
 ## Jobs
 
 - [x] Who decides to background → a `background` middleware's yield deadline, or anyone holding the job; the model only waits, polls or cancels
-- [x] Telling the model → a user message before the next completion; a quiet conversation parks until a job ends
-- [ ] A job as a detached Root Frame, so the Activation Tree and Log show it and harness cancellation reaches it (today: a tokio task the Facilitator's run owns)
+- [x] Telling the model → a user message as soon as the conversation is idle: before the next completion, or at once if it's waiting on jobs
+- [x] Quiescence → open jobs prevent it; the model can `job_cancel` them
+- [x] A job as a Root Frame → a one-node patch around the tool, called with the caller's session; it inherits the caller's `Frame` (depth, intercepts) via `ToolImpl::enter_job`
+- [ ] Should running out of turns wait for open jobs, rather than cancel them? (A server that never exits would hang the call.)
+- [ ] A subagent's progress in its job's output: the sink is task-local, and a patch tool's frame runs in other tasks
 - [ ] Hand the TUI each job (an `AgentEvent`), with a key to detach the selected call
 - [ ] Output rules, e.g. `yield-on match="Listening on"` for servers that never exit
 - [ ] Spill output past a threshold to `$IV_STATE_DIR/jobs/<id>.log`
