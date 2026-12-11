@@ -412,6 +412,30 @@ and what it links against: providers and linked **Worlds**.
 
 ---
 
+## Job
+
+A tool invocation an agent's **Facilitator** stopped waiting on. Every
+invocation of a tool a `background` **Middleware** covers runs as a job from
+the start; the Facilitator waits until it ends or is detached. The tool's
+yield deadline detaches it, as may anything holding the job, so a call can
+be backgrounded after it began. Detaching changes only who waits: the work
+and its output go on. The model gets a placeholder naming the job as the
+tool's result, and is told how the job ended in a later message, or by the
+`job_wait` tool.
+
+A job is a **Root Frame** of its own, calling a one-node patch around the
+tool, so the **Activation Tree** and **Activation Log** show it and
+cancelling the frame stops it. The frame inherits what the calling frame
+passes to tools: its agent depth, and the intercepts it's inside.
+
+Open jobs keep a conversation from quiescing: when the model stops calling
+tools with jobs running, the Facilitator idles until one ends, then starts
+the next turn with how it ended. A cancelled job has ended, whoever
+cancelled it: the model with `job_cancel`, or anyone cancelling its frame. When the turn budget runs out, open jobs are
+cancelled, and the model is told so before it replies or concludes.
+
+---
+
 ## Link
 
 Resolving an **Image**'s imports when a **Runner** starts: binding each slot

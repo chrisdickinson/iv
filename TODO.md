@@ -105,6 +105,22 @@ the answer follows the arrow.
 - [ ] Fold in other policy: Cached Action, budgets (turns, depth, tokens), retries, credential injection
 - [ ] Undeclared tools (a model's invented names): a dispatch step in the Facilitator that repairs names before middleware
 
+## Jobs
+
+- [x] Who decides to background → a `background` middleware's yield deadline, or anyone holding the job; the model only waits, polls or cancels
+- [x] Telling the model → a user message as soon as the conversation is idle: before the next completion, or at once if it's waiting on jobs
+- [x] Quiescence → open jobs prevent it; the model can `job_cancel` them
+- [x] A job as a Root Frame → a one-node patch around the tool, called with the caller's session; it inherits the caller's `Frame` (depth, intercepts) via `ToolImpl::enter_job`
+- [x] Running out of turns → cancels open jobs, which counts as their end; the model hears so before its last reply or conclusion
+- [ ] A subagent's progress in its job's output: the sink is task-local, and a patch tool's frame runs in other tasks
+- [ ] Hand the TUI each job (an `AgentEvent`), with a key to detach the selected call
+- [ ] Output rules, e.g. `yield-on match="Listening on"` for servers that never exit
+- [ ] Spill output past a threshold to `$IV_STATE_DIR/jobs/<id>.log`
+- [ ] Session lifetime: a job that outlives its call, whose end starts a turn in the session
+- [ ] Persist jobs (Postgres) for history; after a restart, tell the model a job was lost, as with unanswered calls
+- [ ] Cap jobs per Root Frame
+- [ ] Code mode: async, interruptible Wasm (epoch interruption) so a script can be detached and cancelled
+
 ## Nits
 
 - [ ] Select vs. Terminal: Select races at one node; Terminals race as a group. Say so.

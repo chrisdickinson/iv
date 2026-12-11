@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use crate::Services;
 use crate::agent::AgentError;
 use crate::attach::{AttachFailure, Scope};
+use crate::jobs::{self, Jobs, Ran};
 use crate::store::{AgentEvent, NewConversation};
 use crate::world::{World, WorldBinding, WorldSpec};
 
@@ -81,7 +82,15 @@ impl Facilitator {
     /// system prompt. Fails if two profiles define the same tool or an exit
     /// shadows a tool.
     pub fn new(parts: FacilitatorParts<'_>, services: Services) -> Result<Self, AgentError> {
-        let (spec, binding) = parts.world.bind()?;
+        let (mut spec, binding) = parts.world.bind()?;
+        if binding.yields() {
+            for tool in jobs::definitions() {
+                if spec.find(&tool.name).is_some() {
+                    return Err(AgentError::ShadowedJobTool(tool.name));
+                }
+                spec.tools.push(tool);
+            }
+        }
         if let Some(exit) = parts
             .exits
             .iter()
@@ -192,7 +201,9 @@ impl Intrinsic for Facilitator {
                 images,
             })
             .await?;
-        self.converse(&ctx, &mut transcript).await?;
+        // Jobs live as long as this run: dropping them aborts what's left.
+        let jobs = Arc::new(Jobs::default());
+        self.converse(&ctx, &jobs, &mut transcript).await?;
 
         if self.exits.is_empty() {
             guard.disarm();
@@ -304,9 +315,13 @@ impl Facilitator {
     async fn converse(
         &self,
         ctx: &ActionContext,
+        jobs: &Arc<Jobs>,
         transcript: &mut Transcript<'_>,
     ) -> anyhow::Result<()> {
         for _ in 0..self.max_turns {
+            if let Some(notice) = jobs::notice(&jobs.take_ended()) {
+                transcript.push(Message::user(notice)).await?;
+            }
             let response = self
                 .complete(
                     &transcript.messages,
@@ -333,6 +348,12 @@ impl Facilitator {
                 } else if silent && self.exits.is_empty() {
                     "Your last response had no message text; only your reasoning, which the \
                      user can't see. Write your reply as the message itself."
+                } else if !jobs.running().is_empty() {
+                    // Open jobs keep the conversation from quiescing: it
+                    // idles until one ends, and the next turn opens with
+                    // its notice.
+                    jobs.next_end().await;
+                    continue;
                 } else {
                     return Ok(());
                 };
@@ -341,7 +362,8 @@ impl Facilitator {
                 continue;
             }
             let results =
-                futures::future::join_all(calls.iter().map(|call| self.invoke(ctx, call))).await;
+                futures::future::join_all(calls.iter().map(|call| self.invoke(ctx, jobs, call)))
+                    .await;
             for (call, mut result) in calls.into_iter().zip(results) {
                 // Small models fall into repeating a call (e.g. a formatter)
                 // while saying they'll do something else, and an identical
@@ -356,6 +378,14 @@ impl Facilitator {
                 }
                 transcript.push(result.into_message(call)).await?;
             }
+        }
+        // Out of turns, open jobs are cancelled, and that ends them like any
+        // other end: the model hears so before it concludes or replies.
+        for job in jobs.running() {
+            job.cancel();
+        }
+        if let Some(notice) = jobs::notice(&jobs.take_ended()) {
+            transcript.push(Message::user(notice)).await?;
         }
         let budget = format!(
             "You have used your budget of {} turns; you can't call any more tools.",
@@ -416,7 +446,7 @@ impl Facilitator {
         Ok(response)
     }
 
-    async fn invoke(&self, ctx: &ActionContext, call: &ToolCall) -> ToolResult {
+    async fn invoke(&self, ctx: &ActionContext, jobs: &Arc<Jobs>, call: &ToolCall) -> ToolResult {
         let Some(definition) = self.spec.find(&call.name) else {
             return ToolResult::error(format!("unknown tool `{}`", call.name));
         };
@@ -427,11 +457,35 @@ impl Facilitator {
                 clip(&call.arguments.to_string())
             ));
         }
+        if let Some(result) = jobs::handle(jobs, &call.name, &call.arguments).await {
+            return match result {
+                Ok(value) => ToolResult::ok(value),
+                Err(error) => ToolResult::error(format!("{error:#}")),
+            };
+        }
         let Some(implementation) = self.binding.get(&call.name) else {
             return ToolResult::error(format!("tool `{}` has no implementation", call.name));
         };
         // Intercepts are middleware, linked into the implementation.
-        match implementation.invoke(ctx, call.arguments.clone()).await {
+        let result = match implementation.yield_after() {
+            None => implementation.invoke(ctx, call.arguments.clone()).await,
+            Some(yield_after) => {
+                let ran = jobs
+                    .run(
+                        ctx,
+                        &call.name,
+                        implementation.clone(),
+                        call.arguments.clone(),
+                        yield_after,
+                    )
+                    .await;
+                match ran {
+                    Ran::Done(result) => result,
+                    Ran::Detached(job) => Ok(jobs::placeholder(&job)),
+                }
+            }
+        };
+        match result {
             Ok(value) => ToolResult::ok(value),
             Err(error) => ToolResult::error(format!("{error:#}")),
         }

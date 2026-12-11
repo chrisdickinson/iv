@@ -44,6 +44,8 @@ pub enum AgentError {
     DuplicateTool(#[from] DuplicateTool),
     #[error("exit tool `{0}` shadows a tool in the agent's world")]
     ShadowedExit(String),
+    #[error("tool `{0}` in the agent's world shadows a job tool, which its background tools need")]
+    ShadowedJobTool(String),
     #[error("unknown provider `{0}`")]
     UnknownProvider(String),
     #[error("unknown world `{0}`")]

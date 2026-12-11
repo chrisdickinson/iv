@@ -215,6 +215,30 @@ impl Agents {
     }
 }
 
+/// Forgets what a root frame inherited when dropped; an owned
+/// [`FrameGuard`], for a job's frame.
+pub(crate) struct HeldFrame {
+    agents: Arc<Agents>,
+    root: RecordId,
+}
+
+impl Agents {
+    /// Records what `root` inherits until the returned value drops.
+    pub(crate) fn hold(self: &Arc<Self>, root: RecordId, frame: Frame) -> HeldFrame {
+        self.frames().insert(root, frame);
+        HeldFrame {
+            agents: self.clone(),
+            root,
+        }
+    }
+}
+
+impl Drop for HeldFrame {
+    fn drop(&mut self) {
+        self.agents.frames().remove(&self.root);
+    }
+}
+
 /// Forgets what a root frame inherited when its call ends.
 pub(crate) struct FrameGuard<'a> {
     agents: &'a Agents,

@@ -12,6 +12,7 @@ pub mod facilitator;
 pub mod history;
 pub mod image;
 pub mod interface;
+pub mod jobs;
 pub mod link;
 pub mod mcp;
 pub mod middleware;
