@@ -2,12 +2,12 @@
 class Iv < Formula
   desc "Agent harness"
   homepage "https://github.com/chrisdickinson/iv"
-  version "0.1.0"
+  # macOS builds are Apple silicon only; on_linux replaces these.
+  url "https://github.com/chrisdickinson/iv/releases/download/v0.1.0/iv-v0.1.0-aarch64-apple-darwin.tar.gz"
+  sha256 "f43b929e04b79867c7b0c51c13256d388f715ef2ad6c0c892fad62a7e20f0e00"
 
   on_macos do
     depends_on arch: :arm64
-    url "https://github.com/chrisdickinson/iv/releases/download/v0.1.0/iv-v0.1.0-aarch64-apple-darwin.tar.gz"
-    sha256 "f43b929e04b79867c7b0c51c13256d388f715ef2ad6c0c892fad62a7e20f0e00"
   end
 
   on_linux do
