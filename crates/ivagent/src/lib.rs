@@ -9,6 +9,7 @@ pub mod agent;
 pub mod attach;
 pub mod call;
 pub mod facilitator;
+pub mod history;
 pub mod image;
 pub mod interface;
 pub mod link;
@@ -37,7 +38,10 @@ pub use interface::{
     Factory, Interface, Linked, Mismatch, ProfileError, ProfileSpec, Provided, Rename, Selection,
     ToolSpec,
 };
-pub use link::{IntrinsicFactory, LinkContext, LinkedWorld, ProviderBinding, Registry};
+pub use link::{
+    IntrinsicFactory, LinkContext, LinkedWorld, ProviderBinding, Registry, WorldContext,
+    WorldFactory,
+};
 pub use middleware::{
     Caller, Layer, LayerKind, MIDDLEWARE_INTERFACE, Middleware, NEXT, Selector, Site, Stack,
 };

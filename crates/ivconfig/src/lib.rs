@@ -686,7 +686,7 @@ mod tests {
         let config = Config::parse(
             r#"
 provider local
-interface shell {
+interface runner {
     binding {
         param allow "array" items="string"
     }
@@ -700,8 +700,8 @@ interface shell {
 agent a {
     provider "local"
     world {
-        profile shell {
-            interface "shell"
+        profile runner {
+            interface "runner"
             binding {
                 allow "ls"
             }
@@ -730,7 +730,7 @@ provider local {
             middleware: Arc::new([]),
         };
         let mut registry = Registry::builtin();
-        registry.register("shell", tools::command::provide);
+        registry.register("runner", tools::command::provide);
         let error = assemble(&config, &runner, &services, &registry).unwrap_err();
         let ConfigError::Link(failure) = error else {
             panic!("{error:?}");
@@ -741,7 +741,7 @@ provider local {
         );
         assert_eq!(
             failure.problems[0].to_string(),
-            "world `a`: profile `shell` doesn't satisfy interface `shell` (1 problem):\n  tool `run`, \
+            "world `a`: profile `runner` doesn't satisfy interface `runner` (1 problem):\n  tool `run`, \
              parameter `args`: the spec allows string; the implementation accepts only \
              array<string>"
         );

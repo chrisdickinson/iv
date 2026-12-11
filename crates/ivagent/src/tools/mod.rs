@@ -4,6 +4,7 @@ pub mod command;
 pub mod fs;
 pub mod nvim;
 pub mod patch;
+pub mod shell;
 pub mod time;
 
 use std::path::PathBuf;

@@ -555,6 +555,7 @@ impl Image {
         }
         agents.fill(linked.clone());
         agents.fill_patches(patches.clone());
+        agents.fill_worlds(worlds.clone());
         let capabilities = linked
             .keys()
             .map(|name| {
@@ -681,8 +682,11 @@ fn link_profile(
     };
     match config.and_then(|config| config.implementations.get(profile)) {
         Some(remote) => Linked::remote(remote.clone(), &spec),
-        None => deployment
-            .registry
-            .link_world_profile(&spec, deployment.root, agents),
+        None => deployment.registry.link_world_profile(
+            &spec,
+            deployment.root,
+            agents,
+            deployment.services,
+        ),
     }
 }

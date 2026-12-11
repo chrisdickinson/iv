@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use indexmap::IndexMap;
 use ivagent::tools::patch::Agents;
 use ivagent::world::ToolImpl;
-use ivagent::{CallError, ERROR, LinkContext, SUCCESS, ScriptArgs, middleware};
+use ivagent::{CallError, ERROR, LinkContext, LinkedWorld, SUCCESS, ScriptArgs, middleware};
 use ivcore::{ActionContext, Behavior, Emission, Intrinsic, Schema, Signature};
 use serde_json::{Value, json};
 use wasmtime::{
@@ -41,7 +41,7 @@ struct Tool {
 }
 
 /// A linked script.
-struct Script {
+pub(crate) struct Script {
     pre: InstancePre<Guest>,
     input: Schema,
     returns: Schema,
@@ -88,6 +88,60 @@ impl Intrinsic for Script {
     }
 
     async fn run(&self, ctx: ActionContext, input: Value) -> anyhow::Result<Vec<Emission>> {
+        Ok(vec![match self.execute(ctx, &input).await {
+            Ok(result) => Emission::new(SUCCESS, result),
+            Err(message) => Self::error(message),
+        }])
+    }
+}
+
+impl Script {
+    /// Compiles `source`, with each of `world`'s profiles' tools as
+    /// `iv:<world>/<profile>`.
+    pub(crate) fn compile(
+        source: &str,
+        world: Option<(&str, &LinkedWorld)>,
+        input: Schema,
+        returns: Schema,
+        agents: &Arc<Agents>,
+    ) -> anyhow::Result<Self> {
+        let mut tools = IndexMap::new();
+        let mut imports = World::default();
+        if let Some((name, linked)) = world {
+            imports.name = name;
+            for (profile, linked) in &linked.profiles {
+                let mut names = Vec::new();
+                for name in linked.selected() {
+                    if let Some((spec, implementation)) = linked.tool(name) {
+                        names.push(name);
+                        tools.insert(
+                            call_name(profile, name),
+                            Tool {
+                                parameters: spec.parameters.schema.clone(),
+                                returns: spec.returns.clone(),
+                                implementation: implementation.clone(),
+                            },
+                        );
+                    }
+                }
+                imports.profiles.push((profile, names));
+            }
+        }
+        let toolchain = Toolchain::shared()?;
+        let wasm = toolchain.compile(source, &imports)?;
+        let module = Module::new(toolchain.guests(), &wasm).map_err(anyhow::Error::from)?;
+        Ok(Script {
+            pre: linker(toolchain.guests())?.instantiate_pre(&module)?,
+            input,
+            returns,
+            tools: Arc::new(tools),
+            agents: agents.clone(),
+        })
+    }
+
+    /// Runs the script on `input`, returning its result, or the message of
+    /// whatever stopped it.
+    pub(crate) async fn execute(&self, ctx: ActionContext, input: &Value) -> Result<Value, String> {
         let engine = self.pre.module().engine();
         let log = MemoryOutputPipe::new(LOG_CAPACITY);
         let wasi = WasiCtxBuilder::new()
@@ -104,7 +158,7 @@ impl Intrinsic for Script {
                 ctx,
                 tools: self.tools.clone(),
                 agents: self.agents.clone(),
-                input: ascii_json(&input).into_bytes(),
+                input: ascii_json(input).into_bytes(),
                 answer: Vec::new(),
                 outcome: None,
             },
@@ -129,31 +183,27 @@ impl Intrinsic for Script {
             if !printed.is_empty() {
                 message.push_str(&format!("\n{printed}"));
             }
-            return Ok(vec![Self::error(message)]);
+            return Err(message);
         }
-        let emission = match store.into_data().outcome {
+        match store.into_data().outcome {
             None => {
                 let mut message = "the script finished without a result".to_owned();
                 if !printed.is_empty() {
                     message.push_str(&format!(": {printed}"));
                 }
-                Self::error(message)
+                Err(message)
             }
-            Some((true, json)) => match serde_json::from_slice::<Value>(&json) {
-                Ok(result) => match self.returns.validate(&result) {
-                    Ok(()) => Emission::new(SUCCESS, result),
-                    Err(error) => Self::error(format!(
-                        "the script returned a result its type rejects ({error})"
-                    )),
-                },
-                Err(error) => Self::error(format!("the script returned malformed JSON ({error})")),
-            },
-            Some((false, json)) => Self::error(
-                serde_json::from_slice::<String>(&json)
-                    .unwrap_or_else(|_| String::from_utf8_lossy(&json).into_owned()),
-            ),
-        };
-        Ok(vec![emission])
+            Some((true, json)) => {
+                let result = serde_json::from_slice::<Value>(&json)
+                    .map_err(|error| format!("the script returned malformed JSON ({error})"))?;
+                self.returns.validate(&result).map_err(|error| {
+                    format!("the script returned a result its type rejects ({error})")
+                })?;
+                Ok(result)
+            }
+            Some((false, json)) => Err(serde_json::from_slice::<String>(&json)
+                .unwrap_or_else(|_| String::from_utf8_lossy(&json).into_owned())),
+        }
     }
 }
 
@@ -161,42 +211,22 @@ impl Intrinsic for Script {
 /// its world's profiles' tools as `iv:<world>/<profile>`.
 pub fn script(args: &Value, ctx: &LinkContext<'_>) -> anyhow::Result<Arc<dyn Intrinsic>> {
     let args: ScriptArgs = serde_json::from_value(args.clone())?;
-    let mut tools = IndexMap::new();
-    let mut world = World::default();
-    if let Some(name) = &args.world {
-        let linked = ctx
-            .worlds
-            .get(name)
-            .ok_or_else(|| CallError::UnknownWorld(name.clone()))?;
-        world.name = name;
-        for (profile, linked) in &linked.profiles {
-            let mut names = Vec::new();
-            for name in linked.selected() {
-                if let Some((spec, implementation)) = linked.tool(name) {
-                    names.push(name);
-                    tools.insert(
-                        call_name(profile, name),
-                        Tool {
-                            parameters: spec.parameters.schema.clone(),
-                            returns: spec.returns.clone(),
-                            implementation: implementation.clone(),
-                        },
-                    );
-                }
-            }
-            world.profiles.push((profile, names));
-        }
-    }
-    let toolchain = Toolchain::shared()?;
-    let wasm = toolchain.compile(&args.source, &world)?;
-    let module = Module::new(toolchain.guests(), &wasm).map_err(anyhow::Error::from)?;
-    Ok(Arc::new(Script {
-        pre: linker(toolchain.guests())?.instantiate_pre(&module)?,
-        input: args.input,
-        returns: args.returns,
-        tools: Arc::new(tools),
-        agents: ctx.agents.clone(),
-    }))
+    let world = match &args.world {
+        Some(name) => Some((
+            name.as_str(),
+            ctx.worlds
+                .get(name)
+                .ok_or_else(|| CallError::UnknownWorld(name.clone()))?,
+        )),
+        None => None,
+    };
+    Ok(Arc::new(Script::compile(
+        &args.source,
+        world,
+        args.input,
+        args.returns,
+        ctx.agents,
+    )?))
 }
 
 /// Returns WASI and the `iv` imports `iv:host` declares.

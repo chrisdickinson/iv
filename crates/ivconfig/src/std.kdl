@@ -111,6 +111,54 @@ interface command {
     }
 }
 
+// A shell, unrestricted: gate `bash` with an intercept, e.g. a classifier
+// patch whose agent reads the session's `history`.
+interface shell {
+    binding {
+        param timeout_secs "integer" optional=#true description="The longest a script may run; 300 by default."
+    }
+    config {
+        param root "string" optional=#true description="The directory scripts run in; the runner's root by default."
+        param shell "string" optional=#true description="The interpreter, run as `<shell> -c <command>`; `bash` by default."
+    }
+    instructions "`{{tool.bash}}` runs a bash script in the workspace root."
+    tool bash {
+        description "Runs a bash script in the workspace root and returns its exit status and output. Long output is cut in the middle."
+        param command "string" description="The script, e.g. `cargo test -p ivagent 2>&1 | tail -20`."
+        param timeout_secs "integer" optional=#true description="Stop it after this many seconds; it can't exceed the configured limit."
+        returns "object" {
+            param status "integer" optional=#true description="The exit status; absent if a signal ended it."
+            param stdout "string"
+            param stderr "string"
+        }
+    }
+}
+
+// JavaScript a model writes, compiled to Wasm and sandboxed like a `script`
+// node, which imports a world's tools. Its implementation is ivscript's.
+interface js {
+    binding {
+        param world "string" description="The world whose tools scripts may import."
+    }
+    config
+    instructions """
+        `{{tool.run_js}}` runs JavaScript that can call tools of world `{{binding.world}}`: \
+            import a profile's tools from `iv:{{binding.world}}/<profile>`, each an async \
+            function from arguments to result. Use it to chain several tool calls or to \
+            process their results in one step.
+        """
+    tool run_js {
+        description """
+            Runs a JavaScript module and returns its result. Write statements and \
+                `return` a JSON value, or `export default` a function. Imports go first, \
+                e.g. `import { read_file } from "iv:{{binding.world}}/files";`. There are no \
+                Node APIs; a new script takes a few seconds to compile.
+            """
+        param source "string" description="The JavaScript source."
+        returns "any"
+    }
+}
+
 // The Neovim the harness runs in, over its RPC socket. Windows are named by
 // their ids, which stay the same while they're open, and tabs by number.
 interface nvim {
@@ -189,5 +237,47 @@ interface middleware {
         description "Continues the intercepted tool call with `arguments` and returns its result."
         param arguments "any" optional=#true description="Changed arguments to call the tool with; the original ones if omitted."
         returns "any"
+    }
+}
+
+// The transcript a tool call was made in: inside a patch an `intercept`
+// calls, the intercepted call's; elsewhere, the caller's own. It's the
+// session's, if the call has one, or else the calling agent's conversation.
+// Entries are numbered from 0, oldest first.
+interface history {
+    binding
+    config
+    instructions """
+        `{{tool.read}}` and `{{tool.search}}` read the conversation that led to the tool \
+            call you're judging: the user's requests, replies, and earlier tool calls \
+            (`→ name(arguments)`) and their results.
+        """
+    tool read {
+        description "Reads entries of the conversation: from `offset`, or the newest ones without it."
+        param offset "integer" optional=#true description="The first entry to read, counting from 0."
+        param limit "integer" optional=#true description="How many entries to read; 50 by default, at most 500."
+        returns "object" {
+            param total "integer" description="How many entries the conversation has."
+            param entries "array" items="object" {
+                param index "integer"
+                param role "string" description="`user`, `assistant`, or `tool`."
+                param text "string"
+                param agent "string" optional=#true description="The agent that held the conversation, in a session."
+            }
+        }
+    }
+    tool search {
+        description "Returns the newest entries of the conversation whose text matches a regular expression, oldest first."
+        param pattern "string" description="A regular expression (Rust syntax); prefix `(?i)` to ignore case."
+        param limit "integer" optional=#true description="The most entries to return; 50 by default, at most 500."
+        returns "object" {
+            param total "integer" description="How many entries match."
+            param entries "array" items="object" {
+                param index "integer"
+                param role "string" description="`user`, `assistant`, or `tool`."
+                param text "string"
+                param agent "string" optional=#true description="The agent that held the conversation, in a session."
+            }
+        }
     }
 }

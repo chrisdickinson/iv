@@ -357,6 +357,14 @@ pub fn intercepted(agents: &Agents, ctx: &ActionContext) -> anyhow::Result<Value
     Ok(intercept_input(&pending.site, pending.arguments.clone()))
 }
 
+/// Returns the context of the call intercepted by the innermost patch
+/// around `ctx`, if it's inside one: what a classifier judges a call by.
+pub fn intercepted_context(agents: &Agents, ctx: &ActionContext) -> Option<ActionContext> {
+    innermost(agents, ctx)
+        .ok()
+        .map(|pending| pending.ctx.clone())
+}
+
 fn innermost(agents: &Agents, ctx: &ActionContext) -> anyhow::Result<Arc<Pending>> {
     agents
         .frame(ctx.root)
@@ -428,26 +436,23 @@ pub(crate) fn next(_args: &Value, ctx: &LinkContext<'_>) -> anyhow::Result<Arc<d
 
 /// Implements the `middleware` interface: `call` continues the intercepted
 /// call, so an agent inside an intercepting patch can.
-pub(crate) struct MiddlewareFactory {
-    pub(crate) agents: Arc<Agents>,
-}
-
-impl crate::interface::Factory for MiddlewareFactory {
-    fn provide(&self, request: &Request<'_>) -> anyhow::Result<Vec<Provided>> {
-        Ok(request
-            .tools
-            .iter()
-            .filter(|tool| **tool == "call")
-            .map(|tool| Provided {
-                name: (*tool).to_owned(),
-                parameters: continuation_input(),
-                returns: Schema::any(),
-                implementation: Arc::new(CallTool {
-                    agents: self.agents.clone(),
-                }),
-            })
-            .collect())
-    }
+pub(crate) fn provide(
+    request: &Request<'_>,
+    runtime: crate::link::WorldContext<'_>,
+) -> anyhow::Result<Vec<Provided>> {
+    Ok(request
+        .tools
+        .iter()
+        .filter(|tool| **tool == "call")
+        .map(|tool| Provided {
+            name: (*tool).to_owned(),
+            parameters: continuation_input(),
+            returns: Schema::any(),
+            implementation: Arc::new(CallTool {
+                agents: runtime.agents.clone(),
+            }),
+        })
+        .collect())
 }
 
 struct CallTool {

@@ -162,6 +162,15 @@ impl ConversationStore for PgStore {
         Ok(row.map(|(id,)| id.into()))
     }
 
+    async fn started_by(&self, record: RecordId) -> anyhow::Result<Option<ConversationId>> {
+        let row: Option<(Uuid,)> =
+            sqlx::query_as("select id from conversations where record_id = $1 limit 1")
+                .bind(record.as_uuid())
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row.map(|(id,)| id.into()))
+    }
+
     async fn messages(&self, conversation: ConversationId) -> anyhow::Result<Vec<Message>> {
         let rows: Vec<(sqlx::types::Json<Message>,)> =
             sqlx::query_as("select body from messages where conversation_id = $1 order by seq")

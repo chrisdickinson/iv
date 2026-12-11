@@ -123,8 +123,8 @@ impl ToolImpl for Run {
     }
 }
 
-/// What `run` returns.
-fn returns() -> Schema {
+/// What `run` returns, and `shell`'s `bash`.
+pub(crate) fn returns() -> Schema {
     Schema::try_from(json!({
         "type": "object",
         "properties": {
@@ -163,7 +163,7 @@ fn instead(program: &str, args: &[String]) -> &'static str {
 }
 
 /// Returns `bytes` as text, eliding its middle if it exceeds `OUTPUT_LIMIT`.
-fn clip(bytes: &[u8]) -> String {
+pub(crate) fn clip(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
     if text.len() <= OUTPUT_LIMIT {
         return text.into_owned();
