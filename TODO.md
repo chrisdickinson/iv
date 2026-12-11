@@ -105,6 +105,19 @@ the answer follows the arrow.
 - [ ] Fold in other policy: Cached Action, budgets (turns, depth, tokens), retries, credential injection
 - [ ] Undeclared tools (a model's invented names): a dispatch step in the Facilitator that repairs names before middleware
 
+## Jobs
+
+- [x] Who decides to background → a `background` middleware's yield deadline, or anyone holding the job; the model only waits, polls or cancels
+- [x] Telling the model → a user message before the next completion; a quiet conversation parks until a job ends
+- [ ] A job as a detached Root Frame, so the Activation Tree and Log show it and harness cancellation reaches it (today: a tokio task the Facilitator's run owns)
+- [ ] Hand the TUI each job (an `AgentEvent`), with a key to detach the selected call
+- [ ] Output rules, e.g. `yield-on match="Listening on"` for servers that never exit
+- [ ] Spill output past a threshold to `$IV_STATE_DIR/jobs/<id>.log`
+- [ ] Session lifetime: a job that outlives its call, whose end starts a turn in the session
+- [ ] Persist jobs (Postgres) for history; after a restart, tell the model a job was lost, as with unanswered calls
+- [ ] Cap jobs per Root Frame
+- [ ] Code mode: async, interruptible Wasm (epoch interruption) so a script can be detached and cancelled
+
 ## Nits
 
 - [ ] Select vs. Terminal: Select races at one node; Terminals race as a group. Say so.

@@ -168,7 +168,14 @@ trigger voice {
 // `approve`). They wrap in the order listed, outermost first. Whatever the
 // patch's `success` gets must satisfy the tool's declared `returns`.
 //
+// A `background` selects the same way, for agents' calls only: an agent
+// waits `yield_secs=` on a covered call, then gets a placeholder naming a
+// job while the call keeps running. It hears when the job ends, and gets
+// `job_wait`, `job_output`, `job_cancel` and `job_list` tools. The first
+// `background` covering a tool wins.
+//
 // middleware {
 //     intercept world="code" profile="cargo" invoke="approve"
 //     intercept caller="agent" interface="fs" invoke="truncate"
+//     background interface="command" yield_secs=10
 // }
