@@ -8,21 +8,32 @@
 //! nothing is lost. The model gets a placeholder result naming the job and
 //! hears about its end in a later message, or through `job_wait`.
 //!
+//! A job is a Root Frame of its own, calling a one-node patch around the
+//! tool, so the Activation Tree and Log show it and harness cancellation
+//! reaches it. It inherits what the calling frame would pass to a tool
+//! (agent depth, the intercepts it's inside) through
+//! [`ToolImpl::enter_job`].
+//!
 //! A conversation's jobs live as long as its Facilitator's run: dropping
-//! [`Jobs`] aborts whatever is still running (a `command`'s process is
+//! [`Jobs`] cancels whatever is still running (a `command`'s process is
 //! killed on drop).
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use ivcore::schema::Kind;
-use ivcore::{ActionContext, Schema};
+use ivcore::{
+    ActionContext, CallOptions, CallOutcome, Emission, HarnessHandle, Intrinsic, OUT, Patch,
+    RecordId, Schema, Signature,
+};
 use ivllm::ToolDefinition;
 use serde_json::{Value, json};
-use tokio::sync::{Notify, watch};
-use tokio::task::AbortHandle;
+use tokio::sync::{Notify, oneshot, watch};
 
+use crate::agent::START;
+use crate::call::SUCCESS;
 use crate::world::ToolImpl;
 
 tokio::task_local! {
@@ -98,7 +109,9 @@ pub struct Job {
     detached: watch::Sender<bool>,
     /// Whether the model has been told how the job ended.
     announced: AtomicBool,
-    task: Mutex<Option<AbortHandle>>,
+    /// The job's Root Frame.
+    pub root: RecordId,
+    harness: HarnessHandle,
 }
 
 impl Job {
@@ -116,10 +129,10 @@ impl Job {
         self.outcome.borrow().clone()
     }
 
-    /// Aborts the job if it's still running.
+    /// Cancels the job's Root Frame if it's still running.
     pub fn cancel(&self) {
-        if let Some(task) = self.lock_task().take() {
-            task.abort();
+        if self.outcome().is_none() {
+            self.harness.cancel(self.root);
         }
         self.outcome.send_if_modified(|outcome| {
             outcome.is_none() && {
@@ -166,12 +179,6 @@ impl Job {
             "output_bytes": self.output.len(),
         })
     }
-
-    fn lock_task(&self) -> std::sync::MutexGuard<'_, Option<AbortHandle>> {
-        self.task
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
 }
 
 /// What came of waiting on an invocation.
@@ -192,8 +199,9 @@ pub struct Jobs {
 }
 
 impl Jobs {
-    /// Runs `implementation` as a job, waiting until it ends or is
-    /// detached. `yield_after` detaches it after that long.
+    /// Runs `implementation` as a job in a Root Frame of its own, waiting
+    /// until it ends or is detached. `yield_after` detaches it after that
+    /// long.
     pub async fn run(
         self: &Arc<Self>,
         ctx: &ActionContext,
@@ -202,27 +210,52 @@ impl Jobs {
         arguments: Value,
         yield_after: Duration,
     ) -> Ran {
+        let id = format!("j{}", self.next.fetch_add(1, Ordering::Relaxed) + 1);
+        let output = Arc::<Output>::default();
+        let (ready, start) = oneshot::channel();
+        let patch = match patch(Invoke {
+            implementation: implementation.clone(),
+            output: output.clone(),
+            start: Mutex::new(Some(start)),
+        }) {
+            Ok(patch) => patch,
+            Err(error) => return Ran::Done(Err(error)),
+        };
+        let options = CallOptions {
+            session: ctx.session,
+            caller: Some(format!("job {id} of {}", ctx.record)),
+        };
+        let call = match ctx.harness.call(&patch, START, arguments, options) {
+            Ok(call) => call,
+            Err(error) => return Ran::Done(Err(error.into())),
+        };
+        // The frame inherits before the tool starts, and until it ends.
+        let inherited = implementation.enter_job(ctx, call.root);
+        let _ = ready.send(());
+
         let job = Arc::new(Job {
-            id: format!("j{}", self.next.fetch_add(1, Ordering::Relaxed) + 1),
+            id,
             tool: tool.to_owned(),
             started: Instant::now(),
-            output: Arc::default(),
+            output,
             outcome: watch::Sender::new(None),
             detached: watch::Sender::new(false),
             announced: AtomicBool::new(false),
-            task: Mutex::new(None),
+            root: call.root,
+            harness: ctx.harness.clone(),
         });
         self.lock().push(job.clone());
-
-        let task = {
-            let ctx = ctx.clone();
+        {
             let job = job.clone();
             let jobs = Arc::downgrade(self);
-            tokio::spawn(OUTPUT.scope(job.output.clone(), async move {
-                let outcome = match implementation.invoke(&ctx, arguments).await {
-                    Ok(value) => Outcome::Returned(value),
-                    Err(error) => Outcome::Failed(format!("{error:#}")),
+            tokio::spawn(async move {
+                let outcome = match call.outcome().await {
+                    CallOutcome::Returned { data, .. } => Outcome::Returned(data),
+                    CallOutcome::Failed { error, .. } => Outcome::Failed(error),
+                    CallOutcome::Cancelled => Outcome::Cancelled,
+                    CallOutcome::Exhausted => Outcome::Failed("ended without a result".into()),
                 };
+                drop(inherited);
                 job.outcome.send_if_modified(|current| {
                     current.is_none() && {
                         *current = Some(outcome);
@@ -234,9 +267,8 @@ impl Jobs {
                 {
                     jobs.ended.notify_waiters();
                 }
-            }))
-        };
-        *job.lock_task() = Some(task.abort_handle());
+            });
+        }
 
         let mut detached = job.detached.subscribe();
         tokio::select! {
@@ -293,8 +325,8 @@ impl Jobs {
         job.announce();
     }
 
-    /// Waits until a detached job ends, or `timeout` passes.
-    pub async fn next_end(&self, timeout: Duration) {
+    /// Waits until a detached job ends.
+    pub async fn next_end(&self) {
         let ended = self.ended.notified();
         tokio::pin!(ended);
         // Register before checking, so an end in between isn't missed.
@@ -302,7 +334,7 @@ impl Jobs {
         if self.has_unseen_end() {
             return;
         }
-        let _ = tokio::time::timeout(timeout, ended).await;
+        ended.await;
     }
 
     /// Whether a detached job has ended without the model being told.
@@ -324,6 +356,50 @@ impl Drop for Jobs {
         for job in self.lock().iter() {
             job.cancel();
         }
+    }
+}
+
+/// A job's patch: `start` → `invoke` → `success`, all `any`. The tool's
+/// arguments were checked against its declaration before the call.
+fn patch(invoke: Invoke) -> anyhow::Result<Arc<Patch>> {
+    let mut builder = Patch::builder("job");
+    builder
+        .hook(START, Schema::any())
+        .intrinsic("invoke", Arc::new(invoke))
+        .terminal(SUCCESS, Schema::any())
+        .edge(START, OUT, "invoke")
+        .edge("invoke", OUT, SUCCESS);
+    Ok(builder.build()?)
+}
+
+/// Invokes a job's tool, with its output going to the job.
+struct Invoke {
+    implementation: Arc<dyn ToolImpl>,
+    output: Arc<Output>,
+    /// Resolved once the frame has inherited from its caller.
+    start: Mutex<Option<oneshot::Receiver<()>>>,
+}
+
+#[async_trait]
+impl Intrinsic for Invoke {
+    fn signature(&self) -> Signature {
+        Signature::direct(Schema::any(), Schema::any())
+    }
+
+    async fn run(&self, ctx: ActionContext, input: Value) -> anyhow::Result<Vec<Emission>> {
+        let start = self
+            .start
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(start) = start {
+            // Dropped unsent only if the job never started.
+            start.await?;
+        }
+        let value = OUTPUT
+            .scope(self.output.clone(), self.implementation.invoke(&ctx, input))
+            .await?;
+        Ok(vec![Emission::new(OUT, value)])
     }
 }
 
@@ -587,7 +663,9 @@ mod tests {
         };
         assert_eq!(job.output.read(0, 100), "started\n");
         assert_eq!(jobs.running().len(), 1);
-        jobs.next_end(Duration::from_secs(5)).await;
+        tokio::time::timeout(Duration::from_secs(5), jobs.next_end())
+            .await
+            .unwrap();
         let ended = jobs.take_ended();
         assert_eq!(ended.len(), 1);
         assert!(matches!(&ended[0].1, Outcome::Returned(value) if value == "slept"));
@@ -617,5 +695,84 @@ mod tests {
         assert!(matches!(run.await.unwrap(), Ran::Detached(_)));
         job.cancel();
         assert!(matches!(job.finished().await, Outcome::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn test_a_job_is_a_root_frame_the_harness_can_cancel() {
+        let jobs = Arc::new(Jobs::default());
+        let ctx = ctx();
+        let tool = Arc::new(Sleep(Duration::from_secs(60)));
+        let Ran::Detached(job) = jobs
+            .run(&ctx, "sleep", tool, json!({}), Duration::from_millis(1))
+            .await
+        else {
+            panic!("expected the call to yield");
+        };
+        let mut tree = ctx.harness.tree();
+        let root = tree
+            .wait_for(|tree| tree.records.iter().any(|record| record.id == job.root))
+            .await
+            .unwrap()
+            .records
+            .iter()
+            .find(|record| record.id == job.root)
+            .cloned()
+            .unwrap();
+        assert_eq!(root.parent, None);
+        assert_eq!(
+            root.caller.as_deref(),
+            Some(format!("job j1 of {}", ctx.record).as_str())
+        );
+        ctx.harness.cancel(job.root);
+        assert!(matches!(job.finished().await, Outcome::Cancelled));
+    }
+
+    /// Reports the agent depth its frame inherited.
+    struct Depth(Arc<crate::tools::patch::Agents>);
+
+    #[async_trait]
+    impl ToolImpl for Depth {
+        async fn invoke(&self, ctx: &ActionContext, _arguments: Value) -> anyhow::Result<Value> {
+            Ok(json!(self.0.frame(ctx.root).depth))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_a_job_inherits_its_callers_frame() {
+        use crate::middleware::{Caller, Layer, LayerKind, Selector, Site, Stack};
+        use crate::tools::patch::{Agents, Frame};
+
+        let agents = Arc::new(Agents::new(Default::default()));
+        let layers = [Layer {
+            only: Selector::default(),
+            kind: LayerKind::Background {
+                yield_after: Duration::from_secs(5),
+            },
+        }];
+        let site = Site {
+            world: "w".into(),
+            profile: "p".into(),
+            interface: "i".into(),
+            tool: "depth".into(),
+        };
+        let tool = Stack::new(&layers, &agents).wrap(
+            &site,
+            Caller::Agent,
+            Arc::new(Depth(agents.clone())),
+            &Schema::any(),
+        );
+        let ctx = ctx();
+        let _caller = agents.enter(
+            ctx.root,
+            Frame {
+                depth: 3,
+                ..Frame::default()
+            },
+        );
+        let jobs = Arc::new(Jobs::default());
+        let ran = jobs
+            .run(&ctx, "depth", tool, json!({}), Duration::from_secs(5))
+            .await;
+        assert!(matches!(ran, Ran::Done(Ok(depth)) if depth == 3));
     }
 }
