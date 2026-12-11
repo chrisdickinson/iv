@@ -114,9 +114,7 @@ interface command {
 // A shell, unrestricted: gate `bash` with an intercept, e.g. a classifier
 // patch whose agent reads the session's `history`.
 interface shell {
-    binding {
-        param timeout_secs "integer" optional=#true description="The longest a script may run; 300 by default."
-    }
+    binding
     config {
         param root "string" optional=#true description="The directory scripts run in; the runner's root by default."
         param shell "string" optional=#true description="The interpreter, run as `<shell> -c <command>`; `bash` by default."
@@ -125,7 +123,6 @@ interface shell {
     tool bash {
         description "Runs a bash script in the workspace root and returns its exit status and output. Long output is cut in the middle."
         param command "string" description="The script, e.g. `cargo test -p ivagent 2>&1 | tail -20`."
-        param timeout_secs "integer" optional=#true description="Stop it after this many seconds; it can't exceed the configured limit."
         returns "object" {
             param status "integer" optional=#true description="The exit status; absent if a signal ended it."
             param stdout "string"
