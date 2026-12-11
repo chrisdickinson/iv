@@ -12,8 +12,9 @@ use ivcore::{ActionContext, Schema};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::command::{clip, returns};
+use super::command::{clip, drain, returns};
 use crate::interface::{Provided, Request};
+use crate::jobs;
 use crate::world::ToolImpl;
 
 #[derive(Clone, Debug, Deserialize)]
@@ -63,7 +64,7 @@ impl ToolImpl for Bash {
             .ok_or_else(|| anyhow::anyhow!("`command` must be a string"))?;
         // Dropping the call (cancellation) kills the shell. Long-running
         // scripts are left to the Facilitator's backgrounding.
-        let child = tokio::process::Command::new(&self.shell)
+        let mut child = tokio::process::Command::new(&self.shell)
             .arg("-c")
             .arg(command)
             .current_dir(&self.root)
@@ -72,12 +73,19 @@ impl ToolImpl for Bash {
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()?;
-        let output = child.wait_with_output().await?;
+        // Both streams also go to the job's output as they arrive, so a
+        // detached script's progress can be read before it ends.
+        let sink = jobs::output();
+        let (stdout, stderr) = tokio::try_join!(
+            drain(child.stdout.take(), sink.clone()),
+            drain(child.stderr.take(), sink),
+        )?;
+        let status = child.wait().await?;
         let mut result = json!({
-            "stdout": clip(&output.stdout),
-            "stderr": clip(&output.stderr),
+            "stdout": clip(&stdout),
+            "stderr": clip(&stderr),
         });
-        if let Some(status) = output.status.code() {
+        if let Some(status) = status.code() {
             result["status"] = json!(status);
         }
         Ok(result)

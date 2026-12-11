@@ -135,7 +135,7 @@ impl ToolImpl for Run {
 }
 
 /// Reads `stream` to its end, copying each chunk to `sink`.
-async fn drain(
+pub(crate) async fn drain(
     stream: Option<impl AsyncRead + Unpin>,
     sink: Option<Arc<jobs::Output>>,
 ) -> std::io::Result<Vec<u8>> {

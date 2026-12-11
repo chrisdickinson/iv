@@ -177,5 +177,5 @@ trigger voice {
 // middleware {
 //     intercept world="code" profile="cargo" invoke="approve"
 //     intercept caller="agent" interface="fs" invoke="truncate"
-//     background interface="command" yield_secs=10
+//     background interface="shell" yield_secs=10
 // }
