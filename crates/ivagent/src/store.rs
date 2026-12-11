@@ -56,6 +56,9 @@ pub trait ConversationStore: Send + Sync {
         agent: &str,
     ) -> anyhow::Result<Option<ConversationId>>;
 
+    /// Returns the conversation the facilitator record `record` started.
+    async fn started_by(&self, record: RecordId) -> anyhow::Result<Option<ConversationId>>;
+
     async fn messages(&self, conversation: ConversationId) -> anyhow::Result<Vec<Message>>;
 
     async fn append(&self, conversation: ConversationId, message: &Message) -> anyhow::Result<()>;
@@ -104,6 +107,7 @@ struct Memory {
 #[derive(Debug)]
 struct Conversation {
     agent: String,
+    record: RecordId,
     session: Option<SessionId>,
     status: ConversationStatus,
     messages: Vec<(Message, DateTime<Utc>)>,
@@ -162,6 +166,7 @@ impl ConversationStore for MemoryStore {
             id,
             Conversation {
                 agent: new.agent.to_owned(),
+                record: new.record,
                 session: new.session,
                 status: ConversationStatus::InProgress,
                 messages: Vec::new(),
@@ -185,6 +190,15 @@ impl ConversationStore for MemoryStore {
                     && conversation.agent == agent
                     && conversation.status == ConversationStatus::Inactive
             })
+            .map(|(id, _)| *id))
+    }
+
+    async fn started_by(&self, record: RecordId) -> anyhow::Result<Option<ConversationId>> {
+        Ok(self
+            .lock()
+            .conversations
+            .iter()
+            .find(|(_, conversation)| conversation.record == record)
             .map(|(id, _)| *id))
     }
 

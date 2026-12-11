@@ -39,14 +39,18 @@
 
 mod compile;
 mod runtime;
+mod tool;
 mod toolchain;
 
 pub use compile::{Build, CompileError, World};
 pub use ivagent::{SCRIPT, ScriptArgs};
 pub use runtime::script;
+pub use tool::JS_INTERFACE;
 pub use toolchain::{TOOLCHAIN_ENV, Toolchain, ToolchainError};
 
-/// Registers [`SCRIPT`] in `registry`.
+/// Registers [`SCRIPT`], and the `js` interface's `run_js`, in `registry`.
 pub fn register(registry: &mut ivagent::Registry) -> &mut ivagent::Registry {
-    registry.register_intrinsic(SCRIPT, script)
+    registry
+        .register_intrinsic(SCRIPT, script)
+        .register_world(JS_INTERFACE, tool::provide)
 }

@@ -16,9 +16,10 @@ use crate::Services;
 use crate::agent::{self, AGENT_INTERFACE, AgentError, FACILITATOR, RENDER};
 use crate::attach::Remote;
 use crate::call::{self, CALL};
+use crate::history::{self, HISTORY_INTERFACE};
 use crate::image::Capability;
-use crate::interface::{Factory, Linked, ProfileError, ProfileSpec};
-use crate::middleware::{self, MIDDLEWARE_INTERFACE, MiddlewareFactory, NEXT};
+use crate::interface::{Factory, Linked, ProfileError, ProfileSpec, Provided, Request};
+use crate::middleware::{self, MIDDLEWARE_INTERFACE, NEXT};
 use crate::object::{self, OBJECT};
 use crate::text::ProviderPath;
 use crate::tools;
@@ -87,11 +88,56 @@ where
     }
 }
 
+/// What a [`WorldFactory`] builds against: the runtime its tools run in.
+#[derive(Clone, Copy)]
+pub struct WorldContext<'a> {
+    /// The runtime's agents, patches, and (once linked) worlds.
+    pub agents: &'a Arc<Agents>,
+    pub services: &'a Services,
+}
+
+/// Builds implementations of an interface's tools that need the runtime,
+/// e.g. to call its patches or read its conversations, so they link only
+/// into worlds.
+pub trait WorldFactory: Send + Sync {
+    fn provide(
+        &self,
+        request: &Request<'_>,
+        runtime: WorldContext<'_>,
+    ) -> anyhow::Result<Vec<Provided>>;
+}
+
+impl<F> WorldFactory for F
+where
+    F: Fn(&Request<'_>, WorldContext<'_>) -> anyhow::Result<Vec<Provided>> + Send + Sync,
+{
+    fn provide(
+        &self,
+        request: &Request<'_>,
+        runtime: WorldContext<'_>,
+    ) -> anyhow::Result<Vec<Provided>> {
+        self(request, runtime)
+    }
+}
+
+/// A [`WorldFactory`] bound to its runtime.
+struct Bound<'a> {
+    factory: &'a dyn WorldFactory,
+    runtime: WorldContext<'a>,
+}
+
+impl Factory for Bound<'_> {
+    fn provide(&self, request: &Request<'_>) -> anyhow::Result<Vec<Provided>> {
+        self.factory.provide(request, self.runtime)
+    }
+}
+
 /// Implementations of what specs import: profile factories and remotes by
 /// interface name, and intrinsic factories by name.
 #[derive(Clone, Default)]
 pub struct Registry {
     profiles: IndexMap<String, Arc<dyn Factory>>,
+    world_profiles: IndexMap<String, Arc<dyn WorldFactory>>,
     remotes: IndexMap<String, Arc<dyn Remote>>,
     intrinsics: IndexMap<String, Arc<dyn IntrinsicFactory>>,
 }
@@ -99,7 +145,14 @@ pub struct Registry {
 impl fmt::Debug for Registry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Registry")
-            .field("profiles", &self.profiles.keys().collect::<Vec<_>>())
+            .field(
+                "profiles",
+                &self
+                    .profiles
+                    .keys()
+                    .chain(self.world_profiles.keys())
+                    .collect::<Vec<_>>(),
+            )
             .field(
                 "remotes",
                 &self
@@ -114,16 +167,20 @@ impl fmt::Debug for Registry {
 }
 
 impl Registry {
-    /// Returns a registry of the built-ins: the `fs`, `command`, `nvim`, and
-    /// `time` profile factories, and the [`RENDER`], [`FACILITATOR`],
+    /// Returns a registry of the built-ins: the `fs`, `command`, `shell`,
+    /// `nvim`, and `time` profile factories, the `middleware` and `history`
+    /// world factories, and the [`RENDER`], [`FACILITATOR`],
     /// [`CALL`], and [`OBJECT`] intrinsics.
     pub fn builtin() -> Self {
         let mut registry = Self::default();
         registry
             .register("fs", tools::fs::provide)
             .register("command", tools::command::provide)
+            .register("shell", tools::shell::provide)
             .register("nvim", tools::nvim::provide)
             .register("time", tools::time::provide)
+            .register_world(MIDDLEWARE_INTERFACE, middleware::provide)
+            .register_world(HISTORY_INTERFACE, history::provide)
             .register_intrinsic(RENDER, agent::render)
             .register_intrinsic(FACILITATOR, agent::facilitator)
             .register_intrinsic(CALL, call::call)
@@ -139,6 +196,19 @@ impl Registry {
         factory: impl Factory + 'static,
     ) -> &mut Self {
         self.profiles.insert(interface.into(), Arc::new(factory));
+        self
+    }
+
+    /// Registers the world factory for `interface`, in place of any profile
+    /// factory.
+    pub fn register_world(
+        &mut self,
+        interface: impl Into<String>,
+        factory: impl WorldFactory + 'static,
+    ) -> &mut Self {
+        let interface = interface.into();
+        self.profiles.shift_remove(&interface);
+        self.world_profiles.insert(interface, Arc::new(factory));
         self
     }
 
@@ -179,24 +249,25 @@ impl Registry {
         Linked::link(factory.as_ref(), profile, base)
     }
 
-    /// Links `profile` as [`Registry::link_profile`] does, except that an
-    /// agent's interface (`agent:<name>`) without a remote calls that agent
-    /// of `agents`.
+    /// Links `profile` as [`Registry::link_profile`] does, except that a
+    /// world factory may implement it, and an agent's interface
+    /// (`agent:<name>`) without a remote calls that agent of `agents`.
     pub fn link_world_profile(
         &self,
         profile: &ProfileSpec,
         base: &Path,
         agents: &Arc<Agents>,
+        services: &Services,
     ) -> Result<Linked, ProfileError> {
         let interface = &profile.interface.name;
-        if interface == MIDDLEWARE_INTERFACE && !self.remotes.contains_key(interface) {
-            return Linked::link(
-                &MiddlewareFactory {
-                    agents: agents.clone(),
-                },
-                profile,
-                base,
-            );
+        if !self.remotes.contains_key(interface)
+            && let Some(factory) = self.world_profiles.get(interface)
+        {
+            let bound = Bound {
+                factory: factory.as_ref(),
+                runtime: WorldContext { agents, services },
+            };
+            return Linked::link(&bound, profile, base);
         }
         match interface.strip_prefix(AGENT_INTERFACE) {
             Some(agent) if !self.remotes.contains_key(interface) => Linked::link(

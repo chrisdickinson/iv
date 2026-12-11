@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 
 use crate::agent::START;
 use crate::interface::{Factory, Provided, Request};
+use crate::link::LinkedWorld;
 use crate::middleware::Pending;
 use crate::world::{Tool, ToolImpl, ToolProfile};
 
@@ -121,6 +122,8 @@ pub struct Agents {
     patches: OnceLock<IndexMap<String, Arc<Patch>>>,
     /// The image's named patches, which intercepts call.
     named: OnceLock<IndexMap<String, Arc<Patch>>>,
+    /// The linked worlds, for tools that run code against one.
+    worlds: OnceLock<IndexMap<String, LinkedWorld>>,
     /// What each running root frame inherited from the call that started
     /// it, by its root frame.
     frames: Mutex<HashMap<RecordId, Frame>>,
@@ -151,6 +154,7 @@ impl Agents {
             hooks,
             patches: OnceLock::new(),
             named: OnceLock::new(),
+            worlds: OnceLock::new(),
             frames: Mutex::default(),
         }
     }
@@ -163,6 +167,19 @@ impl Agents {
     /// Fills the table of named patches. Later calls are ignored.
     pub fn fill_patches(&self, patches: IndexMap<String, Arc<Patch>>) {
         let _ = self.named.set(patches);
+    }
+
+    /// Fills the table of linked worlds. Later calls are ignored.
+    pub fn fill_worlds(&self, worlds: IndexMap<String, LinkedWorld>) {
+        let _ = self.worlds.set(worlds);
+    }
+
+    /// Returns the linked world `name`, once worlds are linked.
+    pub fn world(&self, name: &str) -> anyhow::Result<&LinkedWorld> {
+        self.worlds
+            .get()
+            .and_then(|worlds| worlds.get(name))
+            .ok_or_else(|| anyhow::anyhow!("world `{name}` isn't linked"))
     }
 
     fn patch(&self, agent: &str) -> anyhow::Result<&Arc<Patch>> {

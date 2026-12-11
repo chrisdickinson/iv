@@ -93,6 +93,9 @@ the answer follows the arrow.
 - [x] Recursion → an intercept skips calls from inside a call it started
 - [x] Typing `next` → runtime only: `next.success` is `any`; the tool's `returns` is checked when the patch reaches `success`. Typed per-tool linking was rejected: only a patch pinned to very specific tools could use it
 - [x] Let a `script` continue the call → `import { next } from "iv:middleware"`: `next(args)`, or `next()` for the original arguments; a script's `world=`/`profile=` are optional
+- [x] Classify calls against the session → an intercept whose agent holds `history` (`read`/`search` the intercepted call's transcript); `shell`'s `bash` and `js`'s `run_js` have no allowlist of their own
+  - [ ] A rules pre-filter (a `script` node ahead of the agent) for calls that are plainly fine, so not every `ls` costs a model turn
+  - [ ] `history` reads a whole transcript per call; page in the store if sessions get long
 - [ ] Tracing: spans from the **Activation Log** (intercepts are root frames) and an OTLP exporter in ivcli, not a patch
   - [ ] Propagate `traceparent` to MCP servers in `_meta`
   - [ ] Provider spans (gen_ai conventions) around `complete`
