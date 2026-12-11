@@ -10,8 +10,10 @@ use async_trait::async_trait;
 use ivcore::{ActionContext, Schema};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::interface::{Provided, Request};
+use crate::jobs;
 use crate::world::ToolImpl;
 
 /// The most bytes of each output stream `run` returns, split between the
@@ -99,7 +101,7 @@ impl ToolImpl for Run {
                  command. Commands must start with one of: {allowed}. {instead}"
             );
         }
-        let child = tokio::process::Command::new(program)
+        let mut child = tokio::process::Command::new(program)
             .args(rest)
             .current_dir(&self.0.root)
             .env("CARGO_TERM_COLOR", "never")
@@ -108,18 +110,49 @@ impl ToolImpl for Run {
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()?;
-        let output = tokio::time::timeout(self.0.timeout, child.wait_with_output())
+        // Both streams also go to the job's output as they arrive, so a
+        // detached run's progress can be read before it ends.
+        let sink = jobs::output();
+        let stdout = drain(child.stdout.take(), sink.clone());
+        let stderr = drain(child.stderr.take(), sink);
+        let run = async {
+            let (stdout, stderr) = tokio::try_join!(stdout, stderr)?;
+            anyhow::Ok((child.wait().await?, stdout, stderr))
+        };
+        let (status, stdout, stderr) = tokio::time::timeout(self.0.timeout, run)
             .await
             .map_err(|_| anyhow::anyhow!("timed out after {:?}", self.0.timeout))??;
         let mut result = json!({
-            "stdout": clip(&output.stdout),
-            "stderr": clip(&output.stderr),
+            "stdout": clip(&stdout),
+            "stderr": clip(&stderr),
         });
         // A process killed by a signal has no status.
-        if let Some(status) = output.status.code() {
+        if let Some(status) = status.code() {
             result["status"] = json!(status);
         }
         Ok(result)
+    }
+}
+
+/// Reads `stream` to its end, copying each chunk to `sink`.
+async fn drain(
+    stream: Option<impl AsyncRead + Unpin>,
+    sink: Option<Arc<jobs::Output>>,
+) -> std::io::Result<Vec<u8>> {
+    let mut all = Vec::new();
+    let Some(mut stream) = stream else {
+        return Ok(all);
+    };
+    let mut chunk = [0; 8192];
+    loop {
+        let read = stream.read(&mut chunk).await?;
+        if read == 0 {
+            return Ok(all);
+        }
+        if let Some(sink) = &sink {
+            sink.write(&chunk[..read]);
+        }
+        all.extend_from_slice(&chunk[..read]);
     }
 }
 

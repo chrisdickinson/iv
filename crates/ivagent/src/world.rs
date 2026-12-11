@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use indexmap::IndexMap;
@@ -17,6 +18,13 @@ pub trait ToolImpl: Send + Sync {
     /// Invokes the tool with `arguments`, which have already been validated
     /// against the tool's parameter schema. Errors are reported to the model.
     async fn invoke(&self, ctx: &ActionContext, arguments: Value) -> anyhow::Result<Value>;
+
+    /// How long an agent's Facilitator waits on an invocation before
+    /// detaching it as a job (see [`crate::jobs`]), or `None` to wait until
+    /// it ends. The runner's `background` middleware sets this.
+    fn yield_after(&self) -> Option<Duration> {
+        None
+    }
 }
 
 #[derive(Clone)]
@@ -123,6 +131,13 @@ impl WorldSpec {
 impl WorldBinding {
     pub fn get(&self, name: &str) -> Option<&Arc<dyn ToolImpl>> {
         self.implementations.get(name)
+    }
+
+    /// Whether any tool may be detached as a job.
+    pub fn yields(&self) -> bool {
+        self.implementations
+            .values()
+            .any(|implementation| implementation.yield_after().is_some())
     }
 
     /// Attaches every remote profile in `scope`, returning every problem.

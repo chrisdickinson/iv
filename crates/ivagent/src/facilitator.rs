@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use crate::Services;
 use crate::agent::AgentError;
 use crate::attach::{AttachFailure, Scope};
+use crate::jobs::{self, Jobs, Ran};
 use crate::store::{AgentEvent, NewConversation};
 use crate::world::{World, WorldBinding, WorldSpec};
 
@@ -37,6 +38,10 @@ pub fn image_schema() -> Schema {
         ("data", Schema::string().describe("Standard base64.")),
     ])
 }
+
+/// How long a conversation that went quiet waits for a running job to end
+/// before telling the model what's still running.
+const PARK: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// How many times the model may fail to satisfy an exit requirement.
 const EXIT_ATTEMPTS: usize = 3;
@@ -81,7 +86,15 @@ impl Facilitator {
     /// system prompt. Fails if two profiles define the same tool or an exit
     /// shadows a tool.
     pub fn new(parts: FacilitatorParts<'_>, services: Services) -> Result<Self, AgentError> {
-        let (spec, binding) = parts.world.bind()?;
+        let (mut spec, binding) = parts.world.bind()?;
+        if binding.yields() {
+            for tool in jobs::definitions() {
+                if spec.find(&tool.name).is_some() {
+                    return Err(AgentError::ShadowedJobTool(tool.name));
+                }
+                spec.tools.push(tool);
+            }
+        }
         if let Some(exit) = parts
             .exits
             .iter()
@@ -192,7 +205,9 @@ impl Intrinsic for Facilitator {
                 images,
             })
             .await?;
-        self.converse(&ctx, &mut transcript).await?;
+        // Jobs live as long as this run: dropping them aborts what's left.
+        let jobs = Arc::new(Jobs::default());
+        self.converse(&ctx, &jobs, &mut transcript).await?;
 
         if self.exits.is_empty() {
             guard.disarm();
@@ -304,9 +319,13 @@ impl Facilitator {
     async fn converse(
         &self,
         ctx: &ActionContext,
+        jobs: &Arc<Jobs>,
         transcript: &mut Transcript<'_>,
     ) -> anyhow::Result<()> {
         for _ in 0..self.max_turns {
+            if let Some(notice) = jobs::notice(&jobs.take_ended()) {
+                transcript.push(Message::user(notice)).await?;
+            }
             let response = self
                 .complete(
                     &transcript.messages,
@@ -333,6 +352,27 @@ impl Facilitator {
                 } else if silent && self.exits.is_empty() {
                     "Your last response had no message text; only your reasoning, which the \
                      user can't see. Write your reply as the message itself."
+                } else if !jobs.running().is_empty() {
+                    // Quiet with jobs running: park until one ends, so the
+                    // next turn opens with its notice. The turn budget
+                    // bounds how long a job nobody cancels holds the call.
+                    jobs.next_end(PARK).await;
+                    let running = jobs.running();
+                    if !jobs.has_unseen_end() {
+                        let ids = running
+                            .iter()
+                            .map(|job| format!("`{}` ({})", job.id, job.tool))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        transcript
+                            .push(Message::user(format!(
+                                "Still running: {ids}. Wait with `{}`, or stop them with `{}`.",
+                                jobs::WAIT,
+                                jobs::CANCEL
+                            )))
+                            .await?;
+                    }
+                    continue;
                 } else {
                     return Ok(());
                 };
@@ -341,7 +381,8 @@ impl Facilitator {
                 continue;
             }
             let results =
-                futures::future::join_all(calls.iter().map(|call| self.invoke(ctx, call))).await;
+                futures::future::join_all(calls.iter().map(|call| self.invoke(ctx, jobs, call)))
+                    .await;
             for (call, mut result) in calls.into_iter().zip(results) {
                 // Small models fall into repeating a call (e.g. a formatter)
                 // while saying they'll do something else, and an identical
@@ -416,7 +457,7 @@ impl Facilitator {
         Ok(response)
     }
 
-    async fn invoke(&self, ctx: &ActionContext, call: &ToolCall) -> ToolResult {
+    async fn invoke(&self, ctx: &ActionContext, jobs: &Arc<Jobs>, call: &ToolCall) -> ToolResult {
         let Some(definition) = self.spec.find(&call.name) else {
             return ToolResult::error(format!("unknown tool `{}`", call.name));
         };
@@ -427,11 +468,35 @@ impl Facilitator {
                 clip(&call.arguments.to_string())
             ));
         }
+        if let Some(result) = jobs::handle(jobs, &call.name, &call.arguments).await {
+            return match result {
+                Ok(value) => ToolResult::ok(value),
+                Err(error) => ToolResult::error(format!("{error:#}")),
+            };
+        }
         let Some(implementation) = self.binding.get(&call.name) else {
             return ToolResult::error(format!("tool `{}` has no implementation", call.name));
         };
         // Intercepts are middleware, linked into the implementation.
-        match implementation.invoke(ctx, call.arguments.clone()).await {
+        let result = match implementation.yield_after() {
+            None => implementation.invoke(ctx, call.arguments.clone()).await,
+            Some(yield_after) => {
+                let ran = jobs
+                    .run(
+                        ctx,
+                        &call.name,
+                        implementation.clone(),
+                        call.arguments.clone(),
+                        yield_after,
+                    )
+                    .await;
+                match ran {
+                    Ran::Done(result) => result,
+                    Ran::Detached(job) => Ok(jobs::placeholder(&job)),
+                }
+            }
+        };
+        match result {
             Ok(value) => ToolResult::ok(value),
             Err(error) => ToolResult::error(format!("{error:#}")),
         }

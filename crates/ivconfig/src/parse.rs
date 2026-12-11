@@ -4,6 +4,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use indexmap::{IndexMap, IndexSet};
 use ivagent::mcp::oauth::{Browser, OAuth, SystemBrowser};
@@ -1463,6 +1464,9 @@ impl Source<'_> {
     /// Parses `middleware { intercept … }`: each intercept selects
     /// invocations by `world=`, `profile=`, `interface=`, `tool=` and
     /// `caller=` ("agent" or "patch"), and `invoke=`s a patch of the image.
+    /// A `background` selects the same way (agents' calls only) and lets an
+    /// agent stop waiting on a covered call after `yield_secs=`, leaving it
+    /// running as a job.
     fn middleware(&self, node: &KdlNode) -> Result<Vec<Layer>, ConfigError> {
         if !node.entries().is_empty() {
             return Err(self.error(
@@ -1472,38 +1476,37 @@ impl Source<'_> {
         }
         node.iter_children()
             .map(|child| {
-                if child.name().value() != "intercept" {
-                    return Err(self.error(
-                        child,
-                        format!(
-                            "middleware has unknown child `{}` (expected `intercept`)",
-                            child.name().value()
-                        ),
-                    ));
-                }
+                let kind = child.name().value();
+                let keys: &[&str] = match kind {
+                    "intercept" => &["world", "profile", "interface", "tool", "caller", "invoke"],
+                    "background" => &["world", "profile", "interface", "tool", "yield_secs"],
+                    _ => {
+                        return Err(self.error(
+                            child,
+                            format!(
+                                "middleware has unknown child `{kind}` (expected `intercept` \
+                                 or `background`)"
+                            ),
+                        ));
+                    }
+                };
                 if child.children().is_some() {
-                    return Err(self.error(child, "`intercept` takes only properties"));
+                    return Err(self.error(child, format!("`{kind}` takes only properties")));
                 }
-                let (args, props) = self.entries(
-                    child,
-                    &["world", "profile", "interface", "tool", "caller", "invoke"],
-                )?;
+                let (args, props) = self.entries(child, keys)?;
                 if !args.is_empty() {
-                    return Err(self.error(child, "`intercept` takes only properties"));
+                    return Err(self.error(child, format!("`{kind}` takes only properties")));
                 }
                 let get = |key: &str| -> Result<Option<String>, ConfigError> {
                     props
                         .get(key)
                         .map(|value| {
                             value.as_string().map(str::to_owned).ok_or_else(|| {
-                                self.error(child, format!("`intercept {key}=` must be a string"))
+                                self.error(child, format!("`{kind} {key}=` must be a string"))
                             })
                         })
                         .transpose()
                 };
-                let patch = get("invoke")?.ok_or_else(|| {
-                    self.error(child, "`intercept` needs `invoke=`, the patch it calls")
-                })?;
                 let caller = match get("caller")?.as_deref() {
                     None => None,
                     Some("agent") => Some(Caller::Agent),
@@ -1515,6 +1518,29 @@ impl Source<'_> {
                         ));
                     }
                 };
+                let kind = if kind == "background" {
+                    let secs = props
+                        .get("yield_secs")
+                        .ok_or_else(|| {
+                            self.error(child, "`background` needs `yield_secs=`, how long to wait")
+                        })?
+                        .as_float()
+                        .or_else(|| props["yield_secs"].as_integer().map(|secs| secs as f64))
+                        .filter(|secs| secs.is_finite() && *secs >= 0.0)
+                        .ok_or_else(|| {
+                            self.error(
+                                child,
+                                "`background yield_secs=` must be a non-negative number",
+                            )
+                        })?;
+                    LayerKind::Background {
+                        yield_after: Duration::from_secs_f64(secs),
+                    }
+                } else {
+                    LayerKind::Patch(get("invoke")?.ok_or_else(|| {
+                        self.error(child, "`intercept` needs `invoke=`, the patch it calls")
+                    })?)
+                };
                 Ok(Layer {
                     only: Selector {
                         world: get("world")?,
@@ -1523,7 +1549,7 @@ impl Source<'_> {
                         tool: get("tool")?,
                         caller,
                     },
-                    kind: LayerKind::Patch(patch),
+                    kind,
                 })
             })
             .collect()

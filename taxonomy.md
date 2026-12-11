@@ -412,6 +412,23 @@ and what it links against: providers and linked **Worlds**.
 
 ---
 
+## Job
+
+A tool invocation an agent's **Facilitator** stopped waiting on. Every
+invocation of a tool a `background` **Middleware** covers runs as a job from
+the start; the Facilitator waits until it ends or is detached. The tool's
+yield deadline detaches it, as may anything holding the job, so a call can
+be backgrounded after it began. Detaching changes only who waits: the work
+and its output go on. The model gets a placeholder naming the job as the
+tool's result, and is told how the job ended in a later message, or by the
+`job_wait` tool.
+
+A conversation that goes quiet with jobs running parks until one ends. Jobs
+live as long as the Facilitator's run; whatever is still running when it
+ends is cancelled.
+
+---
+
 ## Link
 
 Resolving an **Image**'s imports when a **Runner** starts: binding each slot

@@ -18,6 +18,7 @@
 //! aren't sent to the approver.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use indexmap::IndexMap;
@@ -107,13 +108,26 @@ pub enum LayerKind {
     /// Calls the named patch of the image.
     Patch(String),
     Custom(Arc<dyn Middleware>),
+    /// Lets an agent's Facilitator stop waiting on a covered invocation
+    /// after `yield_after`, leaving it running as a job (see
+    /// [`crate::jobs`]). It applies only to agents' calls: a patch already
+    /// runs work concurrently with Fanout and Select.
+    Background {
+        yield_after: Duration,
+    },
 }
 
 impl std::fmt::Debug for Layer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut debug = f.debug_struct("Layer");
-        if let LayerKind::Patch(patch) = &self.kind {
-            debug.field("invoke", patch);
+        match &self.kind {
+            LayerKind::Patch(patch) => {
+                debug.field("invoke", patch);
+            }
+            LayerKind::Background { yield_after } => {
+                debug.field("background", yield_after);
+            }
+            LayerKind::Custom(_) => {}
         }
         debug.field("only", &self.only).finish()
     }
@@ -152,7 +166,10 @@ pub fn intercept_input(site: &Site, arguments: Value) -> Value {
 /// The runner's layers, built against a runtime's agents and patches.
 #[derive(Clone)]
 pub struct Stack {
-    layers: Vec<(Selector, Arc<dyn Middleware>)>,
+    /// Each layer with its place in the runner's list.
+    layers: Vec<(usize, Selector, Arc<dyn Middleware>)>,
+    /// `background` layers, in order; the first covering a tool wins.
+    background: Vec<(Selector, Duration)>,
     agents: Arc<Agents>,
 }
 
@@ -162,7 +179,7 @@ impl Stack {
             layers: layers
                 .iter()
                 .enumerate()
-                .map(|(id, layer)| {
+                .filter_map(|(id, layer)| {
                     let middleware: Arc<dyn Middleware> = match &layer.kind {
                         LayerKind::Patch(patch) => Arc::new(PatchIntercept {
                             id,
@@ -170,8 +187,18 @@ impl Stack {
                             agents: agents.clone(),
                         }),
                         LayerKind::Custom(middleware) => middleware.clone(),
+                        LayerKind::Background { .. } => return None,
                     };
-                    (layer.only.clone(), middleware)
+                    Some((id, layer.only.clone(), middleware))
+                })
+                .collect(),
+            background: layers
+                .iter()
+                .filter_map(|layer| match layer.kind {
+                    LayerKind::Background { yield_after } => {
+                        Some((layer.only.clone(), yield_after))
+                    }
+                    _ => None,
                 })
                 .collect(),
             agents: agents.clone(),
@@ -190,27 +217,37 @@ impl Stack {
         let mut wrapped = implementation;
         let mut any = false;
         // Innermost first, so the first listed ends up outermost.
-        for (id, (selector, middleware)) in self.layers.iter().enumerate().rev() {
+        for (id, selector, middleware) in self.layers.iter().rev() {
             if !selector.matches(site, caller) {
                 continue;
             }
             any = true;
             wrapped = Arc::new(Layered {
-                id,
+                id: *id,
                 site: site.clone(),
                 middleware: middleware.clone(),
                 next: wrapped,
                 agents: self.agents.clone(),
             });
         }
-        if !any {
-            return wrapped;
+        if any {
+            wrapped = Arc::new(Checked {
+                tool: site.tool.clone(),
+                returns: returns.clone(),
+                inner: wrapped,
+            });
         }
-        Arc::new(Checked {
-            tool: site.tool.clone(),
-            returns: returns.clone(),
-            inner: wrapped,
-        })
+        let background = self
+            .background
+            .iter()
+            .find(|(selector, _)| caller == Caller::Agent && selector.matches(site, caller));
+        match background {
+            Some(&(_, yield_after)) => Arc::new(Yielding {
+                yield_after,
+                inner: wrapped,
+            }),
+            None => wrapped,
+        }
     }
 }
 
@@ -253,6 +290,23 @@ impl ToolImpl for Checked {
             )
         })?;
         Ok(value)
+    }
+}
+
+/// Marks a tool as one an agent's Facilitator may stop waiting on.
+struct Yielding {
+    yield_after: Duration,
+    inner: Arc<dyn ToolImpl>,
+}
+
+#[async_trait]
+impl ToolImpl for Yielding {
+    async fn invoke(&self, ctx: &ActionContext, arguments: Value) -> anyhow::Result<Value> {
+        self.inner.invoke(ctx, arguments).await
+    }
+
+    fn yield_after(&self) -> Option<Duration> {
+        Some(self.yield_after)
     }
 }
 

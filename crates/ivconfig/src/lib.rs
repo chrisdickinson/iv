@@ -3126,6 +3126,7 @@ middleware {
             .map(|layer| match &layer.kind {
                 LayerKind::Patch(patch) => patch.as_str(),
                 LayerKind::Custom(_) => "custom",
+                LayerKind::Background { .. } => "background",
             })
             .collect();
         assert_eq!(patches, ["approve", "truncate", "pass"]);
@@ -3139,6 +3140,44 @@ middleware {
         );
         assert_eq!(runner.middleware[1].only.caller, Some(Caller::Agent));
         assert_eq!(runner.middleware[2].only, Selector::default());
+    }
+
+    #[test]
+    fn test_runner_parses_background() {
+        let runner = intercepted_runner(
+            r#"
+middleware {
+    background interface="command" yield_secs=10
+    background tool="search" yield_secs=0.5
+}
+"#,
+        );
+        let yields: Vec<_> = runner
+            .middleware
+            .iter()
+            .map(|layer| match layer.kind {
+                LayerKind::Background { yield_after } => yield_after,
+                _ => panic!("expected background layers"),
+            })
+            .collect();
+        assert_eq!(
+            yields,
+            [
+                std::time::Duration::from_secs(10),
+                std::time::Duration::from_millis(500)
+            ]
+        );
+        assert_eq!(
+            runner.middleware[0].only.interface.as_deref(),
+            Some("command")
+        );
+        let error = RunnerConfig::parse(
+            "middleware {\n    background caller=\"agent\" yield_secs=1\n}\n",
+            Path::new("runner.kdl"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("caller"), "{error}");
     }
 
     #[test]
