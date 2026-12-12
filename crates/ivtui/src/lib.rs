@@ -6,7 +6,7 @@
 //! menus of sessions and of running patches.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -16,6 +16,7 @@ use crossterm::event::{
 };
 use futures::StreamExt;
 use indexmap::{IndexMap, IndexSet};
+use ivagent::inbox::Inbox;
 use ivagent::{
     AgentEvent, Capability, ConversationStore, Delivery, IMAGES, Key, Keys, REPLY, START, Session,
     Trigger,
@@ -99,6 +100,7 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
         watch: None,
         live: HashMap::new(),
         running: None,
+        inboxes: HashMap::new(),
         tree: TreeSnapshot::default(),
         scroll: 0,
         seen: (0, 0),
@@ -186,6 +188,9 @@ struct App {
     live: HashMap<RecordId, Live>,
     /// The Root Frame of the call in flight.
     running: Option<RecordId>,
+    /// Running calls' conversations' inboxes, by Root Frame: what the user
+    /// says while the session's call runs goes to its inbox.
+    inboxes: HashMap<RecordId, Weak<Inbox>>,
     tree: TreeSnapshot,
     /// Lines scrolled back from the bottom of the transcript.
     scroll: usize,
@@ -471,6 +476,14 @@ impl App {
     }
 
     fn on_agent(&mut self, event: AgentEvent) {
+        if let AgentEvent::Inbox { root, inbox, .. } = &event {
+            // The first conversation in a call is the agent's own; a
+            // subagent's runs in its own Root Frame.
+            self.inboxes
+                .entry(*root)
+                .or_insert_with(|| Arc::downgrade(inbox));
+            return;
+        }
         let AgentEvent::Message {
             conversation,
             session,
@@ -507,6 +520,7 @@ impl App {
         if self.running == Some(root) {
             self.running = None;
         }
+        self.inboxes.remove(&root);
         match outcome {
             CallOutcome::Returned { terminal, .. } if terminal.as_str() == REPLY => {}
             CallOutcome::Returned { terminal, data } => {
@@ -780,11 +794,25 @@ impl App {
             self.input.submit(text);
             return self.fire(index, &args, None, outcomes);
         }
-        if self.running.is_some() {
-            self.note("a call is running; Esc cancels it".to_owned(), true);
+        let (message, images) = self.attachments.resolve(&text);
+        if let Some(root) = self.running {
+            // Said while the call runs: the conversation hears it at its
+            // next turn boundary.
+            let inbox = self.inboxes.get(&root).and_then(Weak::upgrade);
+            match inbox {
+                Some(inbox) if images.is_empty() => {
+                    inbox.say(message);
+                    self.input.submit(text);
+                    self.note("queued for the next turn".to_owned(), false);
+                }
+                Some(_) => self.note(
+                    "images can't be sent while a call runs; Esc cancels it".to_owned(),
+                    true,
+                ),
+                None => self.note("a call is running; Esc cancels it".to_owned(), true),
+            }
             return Ok(());
         }
-        let (message, images) = self.attachments.resolve(&text);
         if !images.is_empty() && !self.images.contains(&self.agent) {
             self.note(
                 format!(
@@ -925,29 +953,9 @@ impl App {
             .filter(|record| record.parent.is_none())
     }
 
-    /// The Root Frame each record runs under.
-    fn root_of(&self) -> HashMap<RecordId, RecordId> {
-        let parents: HashMap<RecordId, Option<RecordId>> = self
-            .tree
-            .records
-            .iter()
-            .map(|record| (record.id, record.parent))
-            .collect();
-        parents
-            .keys()
-            .map(|&id| {
-                let mut root = id;
-                while let Some(Some(parent)) = parents.get(&root) {
-                    root = *parent;
-                }
-                (id, root)
-            })
-            .collect()
-    }
-
     /// The newest running record under `root`: what its call is doing.
     fn activity(&self, root: RecordId) -> Option<&RecordView> {
-        let root_of = self.root_of();
+        let root_of = root_of(&self.tree.records);
         self.tree
             .records
             .iter()
@@ -957,40 +965,6 @@ impl App {
                     && root_of.get(&record.id) == Some(&root)
             })
             .max_by_key(|record| record.seq)
-    }
-
-    /// Running Root Frames, each beneath the call whose tool made it, so a
-    /// subagent sits under the agent that called it.
-    fn patch_tree(&self) -> Vec<(usize, &RecordView)> {
-        let root_of = self.root_of();
-        // A call a tool made names the tool's record as its caller.
-        let parent_of = |record: &RecordView| {
-            let caller = record.caller.as_deref()?.strip_prefix("tool:")?;
-            let caller: RecordId = caller.parse().ok()?;
-            root_of.get(&caller).copied()
-        };
-        let roots: Vec<&RecordView> = self.roots().collect();
-        let mut children: HashMap<Option<RecordId>, Vec<&RecordView>> = HashMap::new();
-        for record in &roots {
-            let parent = parent_of(record).filter(|parent| *parent != record.id);
-            let parent = parent.filter(|parent| roots.iter().any(|root| root.id == *parent));
-            children.entry(parent).or_default().push(record);
-        }
-        let mut out = Vec::new();
-        let mut stack: Vec<(&RecordView, usize)> = children
-            .get(&None)
-            .into_iter()
-            .flatten()
-            .rev()
-            .map(|record| (*record, 0))
-            .collect();
-        while let Some((record, depth)) = stack.pop() {
-            out.push((depth, record));
-            if let Some(kids) = children.get(&Some(record.id)) {
-                stack.extend(kids.iter().rev().map(|kid| (*kid, depth + 1)));
-            }
-        }
-        out
     }
 
     fn rows(&self, kind: Kind) -> Vec<Row> {
@@ -1031,7 +1005,8 @@ impl App {
             right: String::new(),
             pinned: true,
         }];
-        for (depth, record) in self.patch_tree() {
+        let jobs = job_counts(&self.tree.records);
+        for (depth, record) in patch_tree(&self.tree.records) {
             let running = self.activity(record.id).is_some();
             let glyph = if running {
                 SPINNER[self.tick % SPINNER.len()]
@@ -1047,6 +1022,11 @@ impl App {
                 }),
                 Span::raw(record.label.clone()),
             ];
+            match jobs.get(&record.id) {
+                Some(1) => left.push(Span::raw(" · 1 job").dark_gray()),
+                Some(count) => left.push(Span::raw(format!(" · {count} jobs")).dark_gray()),
+                None => {}
+            }
             if Some(record.id) == self.running {
                 left.push(Span::raw(" · this session").dark_gray());
             }
@@ -1132,6 +1112,81 @@ fn age(elapsed: chrono::TimeDelta) -> String {
     }
 }
 
+// MARK: The patch tree
+
+/// The Root Frame each record runs under.
+fn root_of(records: &[RecordView]) -> HashMap<RecordId, RecordId> {
+    let parents: HashMap<RecordId, Option<RecordId>> = records
+        .iter()
+        .map(|record| (record.id, record.parent))
+        .collect();
+    parents
+        .keys()
+        .map(|&id| {
+            let mut root = id;
+            while let Some(Some(parent)) = parents.get(&root) {
+                root = *parent;
+            }
+            (id, root)
+        })
+        .collect()
+}
+
+/// The record whose tool call started a Root Frame: a subagent's or patch
+/// tool's (`tool:<record>`), or a job's (`job:<record>/<id>`).
+fn started_by(record: &RecordView) -> Option<RecordId> {
+    let caller = record.caller.as_deref()?;
+    match caller.strip_prefix("tool:") {
+        Some(record) => record.parse().ok(),
+        None => ivagent::jobs::job_of(caller).map(|(record, _)| record),
+    }
+}
+
+/// Running Root Frames, each beneath the call whose tool made it, so a
+/// subagent or job sits under the agent that called it.
+fn patch_tree(records: &[RecordView]) -> Vec<(usize, &RecordView)> {
+    let root_of = root_of(records);
+    let parent_of =
+        |record: &RecordView| started_by(record).and_then(|caller| root_of.get(&caller).copied());
+    let roots: Vec<&RecordView> = records.iter().filter(|r| r.parent.is_none()).collect();
+    let mut children: HashMap<Option<RecordId>, Vec<&RecordView>> = HashMap::new();
+    for record in &roots {
+        let parent = parent_of(record).filter(|parent| *parent != record.id);
+        let parent = parent.filter(|parent| roots.iter().any(|root| root.id == *parent));
+        children.entry(parent).or_default().push(record);
+    }
+    let mut out = Vec::new();
+    let mut stack: Vec<(&RecordView, usize)> = children
+        .get(&None)
+        .into_iter()
+        .flatten()
+        .rev()
+        .map(|record| (*record, 0))
+        .collect();
+    while let Some((record, depth)) = stack.pop() {
+        out.push((depth, record));
+        if let Some(kids) = children.get(&Some(record.id)) {
+            stack.extend(kids.iter().rev().map(|kid| (*kid, depth + 1)));
+        }
+    }
+    out
+}
+
+/// How many jobs each Root Frame has running: those started by a tool call
+/// in the frame itself, not in frames beneath it.
+fn job_counts(records: &[RecordView]) -> HashMap<RecordId, usize> {
+    let root_of = root_of(records);
+    let mut counts = HashMap::new();
+    for record in records.iter().filter(|record| record.parent.is_none()) {
+        if let Some((caller, _)) = record.caller.as_deref().and_then(ivagent::jobs::job_of)
+            && let Some(&frame) = root_of.get(&caller)
+        {
+            *counts.entry(frame).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1155,6 +1210,64 @@ mod tests {
         assert!(!chord(shifted, key(KeyCode::Char('v'), KeyModifiers::ALT)));
         let f5: Keys = "f5".parse().unwrap();
         assert!(chord(f5, key(KeyCode::F(5), KeyModifiers::NONE)));
+    }
+
+    fn record(parent: Option<RecordId>, caller: Option<String>, label: &str) -> RecordView {
+        RecordView {
+            id: RecordId::generate(),
+            parent,
+            seq: 0,
+            label: label.to_owned(),
+            kind: if parent.is_none() {
+                "root"
+            } else {
+                "intrinsic"
+            },
+            state: RecordState::Running,
+            caller,
+        }
+    }
+
+    #[test]
+    fn jobs_sit_under_and_count_toward_the_frame_that_started_them() {
+        use ivagent::jobs::caller;
+
+        let agent = record(None, Some("tui".into()), "assistant");
+        let facilitator = record(Some(agent.id), None, "facilitator");
+        let build = record(None, Some(caller(facilitator.id, "j1")), "job");
+        let test = record(None, Some(caller(facilitator.id, "j2")), "job");
+        let sub = record(None, Some(format!("tool:{}", facilitator.id)), "researcher");
+        let sub_facilitator = record(Some(sub.id), None, "facilitator");
+        let grep = record(None, Some(caller(sub_facilitator.id, "j1")), "job");
+        let records = [
+            agent.clone(),
+            facilitator,
+            build,
+            test,
+            sub.clone(),
+            sub_facilitator,
+            grep,
+        ];
+
+        let counts = job_counts(&records);
+        assert_eq!(counts.get(&agent.id), Some(&2));
+        // A subagent's jobs are its own, not its caller's.
+        assert_eq!(counts.get(&sub.id), Some(&1));
+
+        let tree: Vec<(usize, &str)> = patch_tree(&records)
+            .into_iter()
+            .map(|(depth, record)| (depth, record.label.as_str()))
+            .collect();
+        assert_eq!(
+            tree,
+            [
+                (0, "assistant"),
+                (1, "job"),
+                (1, "job"),
+                (1, "researcher"),
+                (2, "job"),
+            ]
+        );
     }
 
     #[test]

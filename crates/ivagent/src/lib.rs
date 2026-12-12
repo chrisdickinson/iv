@@ -11,6 +11,7 @@ pub mod call;
 pub mod facilitator;
 pub mod history;
 pub mod image;
+pub mod inbox;
 pub mod interface;
 pub mod jobs;
 pub mod link;

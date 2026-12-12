@@ -88,6 +88,15 @@ pub enum AgentEvent {
         agent: Arc<str>,
         status: ConversationStatus,
     },
+    /// A conversation started running: what the user says while it runs
+    /// goes to `inbox`, which it drains at each turn boundary.
+    Inbox {
+        conversation: ConversationId,
+        session: Option<SessionId>,
+        root: RecordId,
+        agent: Arc<str>,
+        inbox: Arc<crate::inbox::Inbox>,
+    },
 }
 
 // MARK: Memory
