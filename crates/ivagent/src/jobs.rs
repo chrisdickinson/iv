@@ -19,7 +19,7 @@
 //! killed on drop).
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -30,10 +30,11 @@ use ivcore::{
 };
 use ivllm::ToolDefinition;
 use serde_json::{Value, json};
-use tokio::sync::{Notify, oneshot, watch};
+use tokio::sync::{oneshot, watch};
 
 use crate::agent::START;
 use crate::call::SUCCESS;
+use crate::inbox::{Inbox, Item};
 use crate::world::ToolImpl;
 
 tokio::task_local! {
@@ -107,8 +108,14 @@ pub struct Job {
     pub output: Arc<Output>,
     outcome: watch::Sender<Option<Outcome>>,
     detached: watch::Sender<bool>,
-    /// Whether the model has been told how the job ended.
-    announced: AtomicBool,
+    /// Whether the model learned how the job ended by itself (it waited on
+    /// it, or cancelled it), so the inbox needn't tell it.
+    quiet: AtomicBool,
+    /// Where the job posts how it ended, once detached.
+    inbox: Weak<Inbox>,
+    /// Orders detaching against ending, so a job that does both at once
+    /// posts exactly once.
+    ending: Mutex<()>,
     /// The job's Root Frame.
     pub root: RecordId,
     harness: HarnessHandle,
@@ -117,8 +124,48 @@ pub struct Job {
 impl Job {
     /// Stops waiting on the job, if anyone is: the caller gets a placeholder
     /// and the job keeps running.
-    pub fn detach(&self) {
-        self.detached.send_replace(true);
+    pub fn detach(self: &Arc<Self>) {
+        let _ending = self.lock_ending();
+        if !self.detached.send_replace(true)
+            && let Some(outcome) = self.outcome()
+        {
+            // It ended as it was detached: the caller got a placeholder.
+            self.post(outcome);
+        }
+    }
+
+    /// Records how the job ended, posting it to the inbox if detached.
+    fn end(self: &Arc<Self>, outcome: Outcome) {
+        let _ending = self.lock_ending();
+        if self.outcome().is_some() {
+            return;
+        }
+        if self.is_detached() {
+            self.post(outcome.clone());
+        }
+        self.outcome.send_replace(Some(outcome));
+    }
+
+    fn post(self: &Arc<Self>, outcome: Outcome) {
+        if !self.quiet.load(Ordering::SeqCst)
+            && let Some(inbox) = self.inbox.upgrade()
+        {
+            inbox.post(Item::JobEnded(self.clone(), outcome));
+        }
+    }
+
+    /// Marks the job's end as known to the model, withdrawing its notice.
+    fn quiet(&self) {
+        self.quiet.store(true, Ordering::SeqCst);
+        if let Some(inbox) = self.inbox.upgrade() {
+            inbox.withdraw(&self.id);
+        }
+    }
+
+    fn lock_ending(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.ending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub fn is_detached(&self) -> bool {
@@ -129,17 +176,13 @@ impl Job {
         self.outcome.borrow().clone()
     }
 
-    /// Cancels the job's Root Frame if it's still running.
-    pub fn cancel(&self) {
+    /// Cancels the job's Root Frame if it's still running. That ends it:
+    /// a detached job posts that it was cancelled.
+    pub fn cancel(self: &Arc<Self>) {
         if self.outcome().is_none() {
             self.harness.cancel(self.root);
         }
-        self.outcome.send_if_modified(|outcome| {
-            outcome.is_none() && {
-                *outcome = Some(Outcome::Cancelled);
-                true
-            }
-        });
+        self.end(Outcome::Cancelled);
     }
 
     /// Waits for the job to end.
@@ -152,15 +195,9 @@ impl Job {
         ended.clone().expect("waited for an outcome")
     }
 
-    /// Marks the job's end as told to the model, returning whether it
-    /// already was.
-    fn announce(&self) -> bool {
-        self.announced.swap(true, Ordering::SeqCst)
-    }
-
-    /// Whether the job ended without the model being told.
+    /// Whether the job ended without the model learning so by itself.
     fn unseen(&self) -> bool {
-        self.outcome().is_some() && !self.announced.load(Ordering::SeqCst)
+        self.outcome().is_some() && !self.quiet.load(Ordering::SeqCst)
     }
 
     /// `{id, tool, status, elapsed_secs, output_bytes}`, for the model.
@@ -181,6 +218,18 @@ impl Job {
     }
 }
 
+/// The caller a job's Root Frame names: `job:<record>/<id>`, where
+/// `record` is the frame whose tool call started it.
+pub fn caller(record: RecordId, id: &str) -> String {
+    format!("job:{record}/{id}")
+}
+
+/// The record and job id a Root Frame's `caller` names, if it's a job's.
+pub fn job_of(caller: &str) -> Option<(RecordId, &str)> {
+    let (record, id) = caller.strip_prefix("job:")?.split_once('/')?;
+    Some((record.parse().ok()?, id))
+}
+
 /// What came of waiting on an invocation.
 pub enum Ran {
     /// It ended while the caller waited.
@@ -194,8 +243,8 @@ pub enum Ran {
 pub struct Jobs {
     jobs: Mutex<Vec<Arc<Job>>>,
     next: AtomicUsize,
-    /// Signalled whenever a detached job ends.
-    ended: Notify,
+    /// Where detached jobs post how they ended.
+    inbox: Arc<Inbox>,
 }
 
 impl Jobs {
@@ -223,7 +272,7 @@ impl Jobs {
         };
         let options = CallOptions {
             session: ctx.session,
-            caller: Some(format!("job {id} of {}", ctx.record)),
+            caller: Some(caller(ctx.record, &id)),
         };
         let call = match ctx.harness.call(&patch, START, arguments, options) {
             Ok(call) => call,
@@ -240,14 +289,15 @@ impl Jobs {
             output,
             outcome: watch::Sender::new(None),
             detached: watch::Sender::new(false),
-            announced: AtomicBool::new(false),
+            quiet: AtomicBool::new(false),
+            inbox: Arc::downgrade(&self.inbox),
+            ending: Mutex::new(()),
             root: call.root,
             harness: ctx.harness.clone(),
         });
         self.lock().push(job.clone());
         {
             let job = job.clone();
-            let jobs = Arc::downgrade(self);
             tokio::spawn(async move {
                 let outcome = match call.outcome().await {
                     CallOutcome::Returned { data, .. } => Outcome::Returned(data),
@@ -256,22 +306,14 @@ impl Jobs {
                     CallOutcome::Exhausted => Outcome::Failed("ended without a result".into()),
                 };
                 drop(inherited);
-                job.outcome.send_if_modified(|current| {
-                    current.is_none() && {
-                        *current = Some(outcome);
-                        true
-                    }
-                });
-                if job.is_detached()
-                    && let Some(jobs) = jobs.upgrade()
-                {
-                    jobs.ended.notify_waiters();
-                }
+                job.end(outcome);
             });
         }
 
         let mut detached = job.detached.subscribe();
         tokio::select! {
+            // An end and a deadline at once is an ordinary call.
+            biased;
             outcome = job.finished() => {
                 // Nobody detached it, so it was an ordinary call.
                 self.lock().retain(|other| !Arc::ptr_eq(other, &job));
@@ -283,9 +325,9 @@ impl Jobs {
             }
             _ = detached.wait_for(|detached| *detached) => Ran::Detached(job),
             () = tokio::time::sleep(yield_after) => {
+                // If it ends in the same instant, it's still reported as a
+                // job, whose end the inbox then carries.
                 job.detach();
-                // It may have ended in the same instant; then it's still
-                // reported as a job, which is harmless.
                 Ran::Detached(job)
             }
         }
@@ -309,39 +351,9 @@ impl Jobs {
             .collect()
     }
 
-    /// Takes the detached jobs that have ended since the model was last
-    /// told, marking them told.
-    pub fn take_ended(&self) -> Vec<(Arc<Job>, Outcome)> {
-        self.lock()
-            .iter()
-            .filter(|job| job.is_detached())
-            .filter_map(|job| Some((job.clone(), job.outcome()?)))
-            .filter(|(job, _)| !job.announce())
-            .collect()
-    }
-
-    /// Marks `job`'s end as told, as when `job_wait` returns it.
-    pub fn told(&self, job: &Job) {
-        job.announce();
-    }
-
-    /// Waits until a detached job ends.
-    pub async fn next_end(&self) {
-        let ended = self.ended.notified();
-        tokio::pin!(ended);
-        // Register before checking, so an end in between isn't missed.
-        ended.as_mut().enable();
-        if self.has_unseen_end() {
-            return;
-        }
-        ended.await;
-    }
-
-    /// Whether a detached job has ended without the model being told.
-    pub fn has_unseen_end(&self) -> bool {
-        self.lock()
-            .iter()
-            .any(|job| job.is_detached() && job.unseen())
+    /// Where detached jobs post how they ended; the conversation's inbox.
+    pub fn inbox(&self) -> &Arc<Inbox> {
+        &self.inbox
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Arc<Job>>> {
@@ -493,8 +505,8 @@ pub async fn handle(jobs: &Jobs, tool: &str, arguments: &Value) -> Option<anyhow
             })
         }),
         CANCEL => id().map(|job| {
+            job.quiet();
             job.cancel();
-            jobs.told(&job);
             job.summary()
         }),
         LIST => Ok(Value::Array(
@@ -551,7 +563,7 @@ async fn wait(jobs: &Jobs, arguments: &Value) -> anyhow::Result<Value> {
     };
     match ready {
         Some(job) => {
-            jobs.told(&job);
+            job.quiet();
             Ok(ended(&job, &job.outcome().expect("the job ended")))
         }
         None => Ok(json!({
@@ -663,14 +675,14 @@ mod tests {
         };
         assert_eq!(job.output.read(0, 100), "started\n");
         assert_eq!(jobs.running().len(), 1);
-        tokio::time::timeout(Duration::from_secs(5), jobs.next_end())
+        tokio::time::timeout(Duration::from_secs(5), jobs.inbox().arrival())
             .await
             .unwrap();
-        let ended = jobs.take_ended();
-        assert_eq!(ended.len(), 1);
-        assert!(matches!(&ended[0].1, Outcome::Returned(value) if value == "slept"));
-        // Told once.
-        assert!(jobs.take_ended().is_empty());
+        let messages = jobs.inbox().drain();
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].contains(r#""result":"slept""#), "{messages:?}");
+        // Posted once.
+        assert!(jobs.inbox().is_empty());
     }
 
     #[tokio::test]
@@ -697,6 +709,13 @@ mod tests {
         assert!(matches!(job.finished().await, Outcome::Cancelled));
     }
 
+    #[test]
+    fn test_callers_round_trip() {
+        let record = ivcore::RecordId::generate();
+        assert_eq!(job_of(&caller(record, "j3")), Some((record, "j3")));
+        assert_eq!(job_of(&format!("tool:{record}")), None);
+    }
+
     #[tokio::test]
     async fn test_a_job_is_a_root_frame_the_harness_can_cancel() {
         let jobs = Arc::new(Jobs::default());
@@ -721,7 +740,7 @@ mod tests {
         assert_eq!(root.parent, None);
         assert_eq!(
             root.caller.as_deref(),
-            Some(format!("job j1 of {}", ctx.record).as_str())
+            Some(caller(ctx.record, "j1").as_str())
         );
         ctx.harness.cancel(job.root);
         assert!(matches!(job.finished().await, Outcome::Cancelled));

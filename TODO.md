@@ -108,8 +108,10 @@ the answer follows the arrow.
 ## Jobs
 
 - [x] Who decides to background → a `background` middleware's yield deadline, or anyone holding the job; the model only waits, polls or cancels
-- [x] Telling the model → a user message as soon as the conversation is idle: before the next completion, or at once if it's waiting on jobs
-- [x] Quiescence → open jobs prevent it; the model can `job_cancel` them
+- [x] Telling the model → an **Inbox** per conversation, drained at each turn boundary; jobs post their ends, the TUI posts what the user types while a call runs
+- [x] Quiescence → open jobs and a nonempty inbox prevent it; the model can `job_cancel` jobs
+- [x] Count each frame's jobs → the TUI's patches menu (` · 2 jobs`), with jobs nested under the frame that started them
+- [ ] Persist the inbox per session, so an arrival at an idle session starts a turn (with session-lifetime jobs, below)
 - [x] A job as a Root Frame → a one-node patch around the tool, called with the caller's session; it inherits the caller's `Frame` (depth, intercepts) via `ToolImpl::enter_job`
 - [x] Running out of turns → cancels open jobs, which counts as their end; the model hears so before its last reply or conclusion
 - [ ] A subagent's progress in its job's output: the sink is task-local, and a patch tool's frame runs in other tasks

@@ -203,6 +203,14 @@ impl Intrinsic for Facilitator {
             .await?;
         // Jobs live as long as this run: dropping them aborts what's left.
         let jobs = Arc::new(Jobs::default());
+        // A UI posts what the user says meanwhile to the inbox.
+        let _ = self.services.events.send(AgentEvent::Inbox {
+            conversation: transcript.id,
+            session: ctx.session,
+            root: ctx.root,
+            agent: self.agent.clone(),
+            inbox: jobs.inbox().clone(),
+        });
         self.converse(&ctx, &jobs, &mut transcript).await?;
 
         if self.exits.is_empty() {
@@ -319,8 +327,10 @@ impl Facilitator {
         transcript: &mut Transcript<'_>,
     ) -> anyhow::Result<()> {
         for _ in 0..self.max_turns {
-            if let Some(notice) = jobs::notice(&jobs.take_ended()) {
-                transcript.push(Message::user(notice)).await?;
+            // What arrived while the model worked goes in at the turn
+            // boundary.
+            for message in jobs.inbox().drain() {
+                transcript.push(Message::user(message)).await?;
             }
             let response = self
                 .complete(
@@ -348,11 +358,12 @@ impl Facilitator {
                 } else if silent && self.exits.is_empty() {
                     "Your last response had no message text; only your reasoning, which the \
                      user can't see. Write your reply as the message itself."
-                } else if !jobs.running().is_empty() {
-                    // Open jobs keep the conversation from quiescing: it
-                    // idles until one ends, and the next turn opens with
-                    // its notice.
-                    jobs.next_end().await;
+                } else if !jobs.running().is_empty() || !jobs.inbox().is_empty() {
+                    // Open jobs and a nonempty inbox keep the conversation
+                    // from quiescing: it idles until something arrives (a
+                    // job's end, or the user), and the next turn opens with
+                    // it.
+                    jobs.inbox().arrival().await;
                     continue;
                 } else {
                     return Ok(());
@@ -384,8 +395,8 @@ impl Facilitator {
         for job in jobs.running() {
             job.cancel();
         }
-        if let Some(notice) = jobs::notice(&jobs.take_ended()) {
-            transcript.push(Message::user(notice)).await?;
+        for message in jobs.inbox().drain() {
+            transcript.push(Message::user(message)).await?;
         }
         let budget = format!(
             "You have used your budget of {} turns; you can't call any more tools.",

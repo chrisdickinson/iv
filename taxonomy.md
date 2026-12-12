@@ -382,6 +382,18 @@ by name. Agents an agent calls resolve within the image.
 
 ---
 
+## Inbox
+
+What arrives for a conversation's model while it works: how its detached
+**Jobs** ended, and what the user says while it runs (a UI posts it). The
+**Facilitator** drains the inbox at each turn boundary, before it asks the
+provider for the next message, putting each thing the user said in order,
+and the jobs that ended between them as one notice. A conversation doesn't
+quiesce while its inbox holds anything or a job is open; it idles until
+something arrives.
+
+---
+
 ## Interface
 
 A named set of tool definitions plus instructions for their use, with
@@ -428,11 +440,12 @@ tool, so the **Activation Tree** and **Activation Log** show it and
 cancelling the frame stops it. The frame inherits what the calling frame
 passes to tools: its agent depth, and the intercepts it's inside.
 
-Open jobs keep a conversation from quiescing: when the model stops calling
-tools with jobs running, the Facilitator idles until one ends, then starts
-the next turn with how it ended. A cancelled job has ended, whoever
-cancelled it: the model with `job_cancel`, or anyone cancelling its frame. When the turn budget runs out, open jobs are
-cancelled, and the model is told so before it replies or concludes.
+A detached job posts how it ended to its conversation's **Inbox**, unless
+the model already knows: it waited on the job with `job_wait`, or cancelled
+it with `job_cancel`. Open jobs keep a conversation from quiescing. A
+cancelled job has ended, whoever cancelled it. When the turn budget runs
+out, open jobs are cancelled, and the model is told so before it replies or
+concludes.
 
 ---
 
