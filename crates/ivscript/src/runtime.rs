@@ -4,7 +4,7 @@
 //! call), and take its result.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use indexmap::IndexMap;
@@ -14,7 +14,8 @@ use ivagent::{CallError, ERROR, LinkContext, LinkedWorld, SUCCESS, ScriptArgs, m
 use ivcore::{ActionContext, Behavior, Emission, Intrinsic, Schema, Signature};
 use serde_json::{Value, json};
 use wasmtime::{
-    Caller, InstancePre, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder,
+    AsContextMut, Caller, InstancePre, Linker, Memory, Module, Store, StoreLimits,
+    StoreLimitsBuilder, Trap,
 };
 use wasmtime_wasi::p1::WasiP1Ctx;
 use wasmtime_wasi::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
@@ -26,7 +27,8 @@ use crate::toolchain::{EPOCH, Toolchain};
 /// The host call answering `iv:middleware`'s `invocation()`.
 const INVOCATION: &str = "iv:invocation";
 
-/// How long a run may take.
+/// How long a run may compute: time it spends waiting on the tools it
+/// calls, which may be agents taking minutes, doesn't count.
 const TIME_LIMIT: Duration = Duration::from_secs(60);
 /// The most memory a run may have.
 const MEMORY_LIMIT: usize = 1 << 30;
@@ -62,6 +64,9 @@ struct Guest {
     /// What the script finished with: whether it returned, and the JSON of
     /// its result or of its error's message.
     outcome: Option<(bool, Vec<u8>)>,
+    /// When the run's time is up, were it to compute without waiting; each
+    /// call it makes moves this back by as long as the call took.
+    deadline: Instant,
 }
 
 impl Script {
@@ -161,10 +166,11 @@ impl Script {
                 input: ascii_json(input).into_bytes(),
                 answer: Vec::new(),
                 outcome: None,
+                deadline: Instant::now() + TIME_LIMIT,
             },
         );
         store.limiter(|guest| &mut guest.limits);
-        store.set_epoch_deadline((TIME_LIMIT.as_millis() / EPOCH.as_millis()) as u64);
+        store.set_epoch_deadline(ticks(TIME_LIMIT));
         store.epoch_deadline_trap();
         let ran: wasmtime::Result<()> = async {
             let instance = self.pre.instantiate_async(&mut store).await?;
@@ -179,7 +185,15 @@ impl Script {
         if let Err(error) = ran
             && !matches!(error.downcast_ref::<I32Exit>(), Some(I32Exit(0)))
         {
-            let mut message = format!("the script failed: {error}");
+            let mut message = if error.downcast_ref::<Trap>() == Some(&Trap::Interrupt) {
+                format!(
+                    "the script ran out of time: it may compute for {}s, not counting time spent waiting on tools",
+                    TIME_LIMIT.as_secs()
+                )
+            } else {
+                // Debug, as Display omits the trap, leaving only the backtrace.
+                format!("the script failed: {error:?}")
+            };
             if !printed.is_empty() {
                 message.push_str(&format!("\n{printed}"));
             }
@@ -255,10 +269,16 @@ fn linker(engine: &wasmtime::Engine) -> anyhow::Result<Linker<Guest>> {
                 let guest = caller.data();
                 let (ctx, tools, agents) =
                     (guest.ctx.clone(), guest.tools.clone(), guest.agents.clone());
+                let called = Instant::now();
                 let answer = match call(&ctx, &tools, &agents, &request).await {
                     Ok(result) => format!("1{}", ascii_json(&result)),
                     Err(message) => format!("0{}", ascii_json(&Value::String(message))),
                 };
+                // The time limit is the script's own: the wait doesn't count.
+                let guest = caller.data_mut();
+                guest.deadline += called.elapsed();
+                let left = guest.deadline.saturating_duration_since(Instant::now());
+                caller.as_context_mut().set_epoch_deadline(ticks(left));
                 let n = answer.len() as u32;
                 caller.data_mut().answer = answer.into_bytes();
                 wasmtime::Result::Ok(n)
@@ -285,6 +305,11 @@ fn linker(engine: &wasmtime::Engine) -> anyhow::Result<Linker<Guest>> {
         },
     )?;
     Ok(linker)
+}
+
+/// The epochs in `time`, at least one.
+fn ticks(time: Duration) -> u64 {
+    (time.as_millis() / EPOCH.as_millis()).max(1) as u64
 }
 
 fn memory(caller: &mut Caller<'_, Guest>) -> wasmtime::Result<Memory> {
