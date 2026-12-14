@@ -48,8 +48,8 @@ pub enum AgentError {
     ShadowedJobTool(String),
     #[error("unknown provider `{0}`")]
     UnknownProvider(String),
-    #[error("unknown world `{0}`")]
-    UnknownWorld(String),
+    #[error("unknown instance `{0}`")]
+    UnknownInstance(String),
     #[error("{what} has no variant for provider path `{path}` and no fallback")]
     NoVariant { what: String, path: ProviderPath },
     #[error(transparent)]
@@ -140,9 +140,9 @@ pub struct AgentSpec {
     pub system: Text,
     /// Every variant infers the same input schema, the agent's hook schema.
     pub prompt: Text<Template>,
-    /// The world the agent uses, by name; with none, it has no tools but its
-    /// exits.
-    pub world: Option<String>,
+    /// The world instance the agent uses, by name; with none, it has no
+    /// tools but its exits.
+    pub instance: Option<String>,
     /// The exit requirement: the agent concludes with one of these, named
     /// with its arguments.
     pub exits: Vec<ExitSpec>,
@@ -171,7 +171,7 @@ struct FacilitatorArgs {
     provider: String,
     system: Text,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    world: Option<String>,
+    instance: Option<String>,
     exits: Vec<ExitSpec>,
     max_turns: usize,
 }
@@ -219,7 +219,7 @@ impl AgentSpec {
             agent: self.name.clone(),
             provider: self.provider.clone(),
             system: self.system.clone(),
-            world: self.world.clone(),
+            instance: self.instance.clone(),
             exits: self.exits.clone(),
             max_turns: self.max_turns,
         };
@@ -359,11 +359,11 @@ pub(crate) fn facilitator(
         });
     }
     let mut profiles: Vec<ToolProfile> = Vec::new();
-    if let Some(name) = &args.world {
+    if let Some(name) = &args.instance {
         let world = ctx
-            .worlds
+            .instances
             .get(name)
-            .ok_or_else(|| AgentError::UnknownWorld(name.clone()))?;
+            .ok_or_else(|| AgentError::UnknownInstance(name.clone()))?;
         for linked in world.profiles.values() {
             profiles.push(linked.instantiate(path)?);
         }

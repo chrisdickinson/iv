@@ -57,7 +57,7 @@ fn call_spec(profile: &str, tool: &str, hook: Schema) -> PatchSpec {
         to: to.into(),
     };
     let args = CallArgs {
-        world: "w".to_owned(),
+        instance: "w".to_owned(),
         profile: profile.to_owned(),
         tool: tool.to_owned(),
     };
@@ -112,7 +112,7 @@ fn link(
     let ctx = LinkContext {
         services: &services,
         providers: &providers,
-        worlds,
+        instances: worlds,
         agents: &agents,
         image: None,
     };
@@ -171,11 +171,11 @@ fn test_call_rejects_unselected_tool() {
 }
 
 #[test]
-fn test_call_rejects_unknown_world() {
+fn test_call_rejects_unknown_instance() {
     let error = link(&spec("read_file"), &IndexMap::new()).unwrap_err();
     assert_eq!(
         error.to_string(),
-        "node `call` (`iv:call`): unknown world `w`"
+        "node `call` (`iv:call`): unknown instance `w`"
     );
 }
 

@@ -50,8 +50,8 @@ pub struct LinkContext<'a> {
     pub services: &'a Services,
     /// Providers by name.
     pub providers: &'a IndexMap<String, ProviderBinding>,
-    /// Linked worlds by name.
-    pub worlds: &'a IndexMap<String, LinkedWorld>,
+    /// Linked world instances, by instance name.
+    pub instances: &'a IndexMap<String, LinkedWorld>,
     /// The runtime's agents, for the agents that call them.
     pub agents: &'a Arc<Agents>,
     /// The image being linked, recorded on each patch.
@@ -66,11 +66,11 @@ impl LinkContext<'_> {
     }
 }
 
-/// A world whose profiles are linked: agents that share it share their
-/// implementations, and the attachments of remote ones.
+/// An instance of a world, its profiles linked: agents that name it share
+/// their implementations, and the attachments of remote ones.
 #[derive(Clone, Debug, Default)]
 pub struct LinkedWorld {
-    /// The world's profiles, by name, each configured for this world.
+    /// The world's profiles, by name, each configured for this instance.
     pub profiles: IndexMap<String, Linked>,
 }
 

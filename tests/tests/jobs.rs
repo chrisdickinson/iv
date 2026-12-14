@@ -191,6 +191,7 @@ fn test_background_applies_to_agents_only() {
     let stack = Stack::new(&layers, &Arc::new(Agents::new(IndexMap::new())));
     let site = |interface: &str| Site {
         world: "w".to_owned(),
+        instance: "w".to_owned(),
         profile: "p".to_owned(),
         interface: interface.to_owned(),
         tool: "run".to_owned(),

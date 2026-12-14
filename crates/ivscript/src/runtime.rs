@@ -102,7 +102,7 @@ impl Intrinsic for Script {
 
 impl Script {
     /// Compiles `source`, with each of `world`'s profiles' tools as
-    /// `iv:<world>/<profile>`.
+    /// `iv:<instance>/<profile>`.
     pub(crate) fn compile(
         source: &str,
         world: Option<(&str, &LinkedWorld)>,
@@ -222,15 +222,15 @@ impl Script {
 }
 
 /// Constructs [`SCRIPT`](crate::SCRIPT): compiles the script, with each of
-/// its world's profiles' tools as `iv:<world>/<profile>`.
+/// its instance's profiles' tools as `iv:<instance>/<profile>`.
 pub fn script(args: &Value, ctx: &LinkContext<'_>) -> anyhow::Result<Arc<dyn Intrinsic>> {
     let args: ScriptArgs = serde_json::from_value(args.clone())?;
-    let world = match &args.world {
+    let world = match &args.instance {
         Some(name) => Some((
             name.as_str(),
-            ctx.worlds
+            ctx.instances
                 .get(name)
-                .ok_or_else(|| CallError::UnknownWorld(name.clone()))?,
+                .ok_or_else(|| CallError::UnknownInstance(name.clone()))?,
         )),
         None => None,
     };

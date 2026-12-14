@@ -334,8 +334,8 @@ async fn test_patch_tool_calls_subagent() {
 #[tokio::test]
 async fn test_agent_calls_itself_up_to_the_depth_limit() {
     let config = Config::parse(
-        "provider main\nagent r {\n    provider \"main\"\n    world {\n        agent \"r\"\n    \
-         }\n}\n",
+        "provider main\nworld r {\n    agent \"r\"\n}\ninstance r \"r\"\nagent r {\n    provider \
+         \"main\"\n    using \"r\"\n}\n",
         Path::new("iv.kdl"),
     )
     .unwrap();
@@ -377,7 +377,7 @@ async fn test_agent_calls_itself_up_to_the_depth_limit() {
             registry: &Registry::builtin(),
             services: &services,
             providers: &providers,
-            worlds: &IndexMap::new(),
+            instances: &IndexMap::new(),
             root: Path::new("."),
         })
         .unwrap();

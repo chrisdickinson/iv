@@ -122,8 +122,8 @@ pub struct Agents {
     patches: OnceLock<IndexMap<String, Arc<Patch>>>,
     /// The image's named patches, which intercepts call.
     named: OnceLock<IndexMap<String, Arc<Patch>>>,
-    /// The linked worlds, for tools that run code against one.
-    worlds: OnceLock<IndexMap<String, LinkedWorld>>,
+    /// The linked world instances, for tools that run code against one.
+    instances: OnceLock<IndexMap<String, LinkedWorld>>,
     /// What each running root frame inherited from the call that started
     /// it, by its root frame.
     frames: Mutex<HashMap<RecordId, Frame>>,
@@ -154,7 +154,7 @@ impl Agents {
             hooks,
             patches: OnceLock::new(),
             named: OnceLock::new(),
-            worlds: OnceLock::new(),
+            instances: OnceLock::new(),
             frames: Mutex::default(),
         }
     }
@@ -169,17 +169,17 @@ impl Agents {
         let _ = self.named.set(patches);
     }
 
-    /// Fills the table of linked worlds. Later calls are ignored.
-    pub fn fill_worlds(&self, worlds: IndexMap<String, LinkedWorld>) {
-        let _ = self.worlds.set(worlds);
+    /// Fills the table of linked instances. Later calls are ignored.
+    pub fn fill_instances(&self, instances: IndexMap<String, LinkedWorld>) {
+        let _ = self.instances.set(instances);
     }
 
-    /// Returns the linked world `name`, once worlds are linked.
-    pub fn world(&self, name: &str) -> anyhow::Result<&LinkedWorld> {
-        self.worlds
+    /// Returns the linked instance `name`, once instances are linked.
+    pub fn instance(&self, name: &str) -> anyhow::Result<&LinkedWorld> {
+        self.instances
             .get()
-            .and_then(|worlds| worlds.get(name))
-            .ok_or_else(|| anyhow::anyhow!("world `{name}` isn't linked"))
+            .and_then(|instances| instances.get(name))
+            .ok_or_else(|| anyhow::anyhow!("instance `{name}` isn't linked"))
     }
 
     fn patch(&self, agent: &str) -> anyhow::Result<&Arc<Patch>> {

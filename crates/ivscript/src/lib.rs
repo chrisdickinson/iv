@@ -10,7 +10,7 @@
 //! A script is an ES module. Its default export takes the node's input and
 //! returns, or resolves to, its result. A script node names a world, whose
 //! profiles' tools, each a function from arguments to result, it may import
-//! from `iv:<world>/<profile>`:
+//! from `iv:<instance>/<profile>`:
 //!
 //! ```js
 //! import { read_file } from "iv:code/workspace";

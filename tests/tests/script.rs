@@ -66,7 +66,7 @@ fn spec(source: &str) -> PatchSpec {
     };
     let input = Schema::object([("path", Schema::string())]);
     let args = ScriptArgs {
-        world: Some("w".to_owned()),
+        instance: Some("w".to_owned()),
         source: source.to_owned(),
         input: input.clone(),
         returns: Schema::any(),
@@ -117,7 +117,7 @@ fn link(
     let ctx = LinkContext {
         services: &services,
         providers: &providers,
-        worlds,
+        instances: worlds,
         agents: &agents,
         image: None,
     };

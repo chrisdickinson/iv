@@ -89,13 +89,13 @@ enum Command {
     /// OAuth, rather than when an agent first uses them.
     Login {
         /// Only servers implementing this interface, or this
-        /// `world/profile`.
+        /// `instance/profile`.
         name: Option<String>,
     },
     /// Connects to an MCP server the runner names and writes an interface
     /// for its tools into `--config`, or updates the one already there.
     Import {
-        /// An interface the runner implements, or a `world/profile`.
+        /// An interface the runner implements, or an `instance/profile`.
         name: String,
         /// The interface to write; `name`, or the profile's name, by
         /// default.
@@ -203,7 +203,7 @@ async fn main() -> anyhow::Result<()> {
         middleware: runner.middleware.clone().into(),
     };
     let providers = runner.providers()?;
-    let worlds = runner.world_config(&image)?;
+    let instances = runner.instance_config(&image)?;
     let mut builtin = Registry::builtin();
     ivscript::register(&mut builtin);
     let registry = runner.registry(&builtin);
@@ -211,7 +211,7 @@ async fn main() -> anyhow::Result<()> {
         registry: &registry,
         services: &services,
         providers: &providers,
-        worlds: &worlds,
+        instances: &instances,
         root: &runner.root,
     })?;
     tracing::info!(image = %runtime.image, "linked");
@@ -324,9 +324,9 @@ async fn login(runner: &RunnerConfig, image: &Image, name: Option<&str>) -> anyh
             (interface.clone(), Arc::new(server) as Arc<dyn Remote>)
         })
         .collect();
-    for (world, config) in runner.world_config(image)? {
+    for (instance, config) in runner.instance_config(image)? {
         for (profile, remote) in config.implementations {
-            remotes.push((format!("{world}/{profile}"), remote));
+            remotes.push((format!("{instance}/{profile}"), remote));
         }
     }
     remotes.retain(|(label, _)| name.is_none_or(|name| name == label));

@@ -640,15 +640,16 @@ impl Linked {
             .unwrap_or_default()
     }
 
-    /// Wraps each of the profile's tools, a profile of `world`, in the
-    /// layers of `stack` covering it.
-    pub fn wrap(&mut self, stack: &Stack, world: &str) {
+    /// Wraps each of the profile's tools, a profile of `world` linked into
+    /// `instance`, in the layers of `stack` covering it.
+    pub fn wrap(&mut self, stack: &Stack, world: &str, instance: &str) {
         let Ok(selected) = self.profile.check() else {
             return;
         };
         for (index, spec) in selected.iter().enumerate() {
             let site = Site {
                 world: world.to_owned(),
+                instance: instance.to_owned(),
                 profile: self.profile.name.clone(),
                 interface: self.profile.interface.name.clone(),
                 tool: spec.name.clone(),

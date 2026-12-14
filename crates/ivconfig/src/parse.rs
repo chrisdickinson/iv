@@ -10,10 +10,10 @@ use indexmap::{IndexMap, IndexSet};
 use ivagent::mcp::oauth::{Browser, OAuth, SystemBrowser};
 use ivagent::mcp::{Auth, McpServer, Transport};
 use ivagent::{
-    AGENT_INTERFACE, CallArgs, Caller, Capability, ERROR, ExitSpec, Image, Interface, Layer,
-    LayerKind, ObjectArgs, Parameters, ProfileSpec, ProviderPath, REPLY, Reason, Remote, Rename,
-    Requirement, SUCCESS, ScriptArgs, Selection, Selector, Slot, Template, Text, ToolSpec,
-    WorldConfig,
+    AGENT_INTERFACE, CallArgs, Caller, Capability, ERROR, ExitSpec, Image, ImageInstance,
+    InstanceConfig, InstanceScope, Interface, Layer, LayerKind, ObjectArgs, Parameters,
+    ProfileSpec, ProviderPath, REPLY, Reason, Remote, Rename, Requirement, SUCCESS, ScriptArgs,
+    Selection, Selector, Slot, Template, Text, ToolSpec,
 };
 use ivagent::{Delivery, TriggerSpec};
 use ivcore::schema::{Kind, Object};
@@ -100,13 +100,13 @@ pub(crate) fn config(text: &str, path: &Path) -> Result<Config, ConfigError> {
     let mut default_agent = None;
     let mut slots = IndexMap::new();
     let mut worlds = IndexMap::new();
-    let mut inline = Vec::new();
+    let mut instances = IndexMap::new();
     let mut agents = IndexMap::new();
     let mut patch_nodes = Vec::new();
     for node in doc.nodes() {
         match node.name().value() {
             "interface" => {}
-            // Parsed last: their nodes name worlds and agents.
+            // Parsed last: their nodes name instances and agents.
             "patch" => patch_nodes.push(node),
             "database_url" => {
                 return Err(source.error(
@@ -126,8 +126,7 @@ pub(crate) fn config(text: &str, path: &Path) -> Result<Config, ConfigError> {
                     node,
                     format!(
                         "profiles live in worlds now: move profile `{name}` into a world, e.g. \
-                         `world \"tools\" {{ profile \"{name}\" {{ … }} }}`, or an agent's \
-                         `world {{ }}`"
+                         `world \"tools\" {{ profile \"{name}\" {{ … }} }}`"
                     ),
                 ));
             }
@@ -144,20 +143,20 @@ pub(crate) fn config(text: &str, path: &Path) -> Result<Config, ConfigError> {
                 let world = source.world(node, &name, &interfaces)?;
                 source.insert(&mut worlds, node, "world", name, world)?;
             }
+            "instance" => {
+                let name = source.name(node)?;
+                let instance = source.instance(node, &name)?;
+                source.insert(&mut instances, node, "instance", name, instance)?;
+            }
             "agent" => {
                 let name = source.name(node)?;
-                let (agent, world) = source.agent(node, &name, &interfaces)?;
-                inline.extend(world);
+                let agent = source.agent(node, &name)?;
                 source.insert(&mut agents, node, "agent", name, agent)?;
             }
             other => {
                 return Err(source.error(node, format!("unknown top-level node `{other}`")));
             }
         }
-    }
-    // Inline worlds follow top-level ones, so a clash names the inline one.
-    for (name, node, world) in inline {
-        source.insert(&mut worlds, node, "world", name, world)?;
     }
     let mut patches = IndexMap::new();
     for node in patch_nodes {
@@ -168,7 +167,7 @@ pub(crate) fn config(text: &str, path: &Path) -> Result<Config, ConfigError> {
                 format!("patch `{name}` shares its name with an agent"),
             ));
         }
-        let patch = source.patch(node, &name, &worlds, &agents)?;
+        let patch = source.patch(node, &name, &worlds, &instances, &agents)?;
         source.insert(&mut patches, node, "patch", name, patch)?;
     }
     Ok(Config {
@@ -176,6 +175,7 @@ pub(crate) fn config(text: &str, path: &Path) -> Result<Config, ConfigError> {
         slots,
         interfaces,
         worlds,
+        instances,
         agents,
         patches,
     })
@@ -195,7 +195,7 @@ pub(crate) fn runner(text: &str, path: &Path) -> Result<RunnerConfig, ConfigErro
     let mut root = None;
     let mut providers = IndexMap::new();
     let mut implementations = IndexMap::new();
-    let mut worlds = IndexMap::new();
+    let mut instances = IndexMap::new();
     let mut triggers = IndexMap::new();
     let mut middleware = None;
     for node in doc.nodes() {
@@ -217,15 +217,25 @@ pub(crate) fn runner(text: &str, path: &Path) -> Result<RunnerConfig, ConfigErro
                 return Err(source.error(
                     node,
                     format!(
-                        "profiles live in worlds: configure profile `{name}` in its world, e.g. \
-                         `world \"tools\" {{ profile \"{name}\" {{ … }} }}`"
+                        "profiles live in worlds: configure profile `{name}` in an instance of \
+                         its world, e.g. `instance \"tools\" {{ profile \"{name}\" {{ … }} }}`"
                     ),
                 ));
             }
+            "instance" => {
+                let name = source.name(node)?;
+                let instance = source.runner_instance(node, &name)?;
+                source.insert(&mut instances, node, "instance", name, instance)?;
+            }
             "world" => {
                 let name = source.name(node)?;
-                let world = source.runner_world(node, &name)?;
-                source.insert(&mut worlds, node, "world", name, world)?;
+                return Err(source.error(
+                    node,
+                    format!(
+                        "the runner configures instances, not worlds: `instance \"{name}\" {{ … }}` \
+                         configures the image's instance `{name}`"
+                    ),
+                ));
             }
             "root" => root = Some(PathBuf::from(source.string(node)?)),
             "provider" => {
@@ -263,58 +273,59 @@ pub(crate) fn runner(text: &str, path: &Path) -> Result<RunnerConfig, ConfigErro
         triggers,
         browser: Arc::new(SystemBrowser::default()),
         middleware: middleware.unwrap_or_default(),
-        worlds: RunnerWorlds {
+        instances: RunnerInstances {
             path: path.to_owned(),
             text: text.into(),
-            worlds,
+            instances,
         },
     })
 }
 
-/// The runner's `world` nodes, their profiles' config kept unparsed until
-/// the image they configure gives its schemas.
+/// The runner's `instance` nodes, their profiles' config kept unparsed
+/// until the image they configure gives its schemas.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct RunnerWorlds {
+pub(crate) struct RunnerInstances {
     path: PathBuf,
     text: Arc<str>,
-    worlds: IndexMap<String, RunnerWorld>,
+    instances: IndexMap<String, RunnerInstance>,
 }
 
-/// A runner's `world` node: its profiles' config nodes and the MCP servers
-/// implementing its profiles, by profile.
+/// A runner's `instance` node: its profiles' config nodes and the MCP
+/// servers implementing its profiles, by profile.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct RunnerWorld {
+pub(crate) struct RunnerInstance {
     profiles: IndexMap<String, KdlNode>,
     implementations: IndexMap<String, Transport>,
 }
 
-impl RunnerWorlds {
-    /// Returns the MCP server implementing `world`'s `profile`, if any.
-    pub(crate) fn implementation(&self, world: &str, profile: &str) -> Option<&Transport> {
-        self.worlds.get(world)?.implementations.get(profile)
+impl RunnerInstances {
+    /// Returns the MCP server implementing `instance`'s `profile`, if any.
+    pub(crate) fn implementation(&self, instance: &str, profile: &str) -> Option<&Transport> {
+        self.instances.get(instance)?.implementations.get(profile)
     }
 
-    /// Returns how the runner configures each world's profiles, each shaped
-    /// by the schema `image` gives its interface, with MCP servers spawned
-    /// in `root`. A world or profile the image lacks is shaped without a
-    /// schema, so linking reports it.
+    /// Returns how the runner configures each instance's profiles, each
+    /// shaped by the schema `image` gives its interface, with MCP servers
+    /// spawned in `root`. An instance or profile the image lacks is shaped
+    /// without a schema, so linking reports it.
     pub(crate) fn config(
         &self,
         image: &Image,
         root: &Path,
         browser: &Arc<dyn Browser>,
-    ) -> Result<IndexMap<String, WorldConfig>, ConfigError> {
+    ) -> Result<IndexMap<String, InstanceConfig>, ConfigError> {
         let source = Source {
             path: &self.path,
             text: &self.text,
         };
-        let mut worlds = IndexMap::with_capacity(self.worlds.len());
-        for (world, runner) in &self.worlds {
-            let mut config = WorldConfig::default();
+        let mut instances = IndexMap::with_capacity(self.instances.len());
+        for (instance, runner) in &self.instances {
+            let mut config = InstanceConfig::default();
             for (name, node) in &runner.profiles {
                 let interface = image
-                    .worlds
-                    .get(world)
+                    .instances
+                    .get(instance)
+                    .and_then(|instance| image.worlds.get(&instance.world))
                     .and_then(|profiles| profiles.get(name))
                     .and_then(|profile| image.interfaces.get(&profile.interface));
                 let (schema, binding) = interface.map_or((None, None), |interface| {
@@ -322,7 +333,7 @@ impl RunnerWorlds {
                 });
                 source.misplaced(node, binding, |key| {
                     format!(
-                        "world `{world}` profile `{name}`: `{key}` is bound by the image (in \
+                        "instance `{instance}` profile `{name}`: `{key}` is bound by the image (in \
                          iv.kdl's `binding {{ }}`), so the runner can't configure it"
                     )
                 })?;
@@ -341,9 +352,9 @@ impl RunnerWorlds {
                         as Arc<dyn Remote>,
                 );
             }
-            worlds.insert(world.clone(), config);
+            instances.insert(instance.clone(), config);
         }
-        Ok(worlds)
+        Ok(instances)
     }
 }
 
@@ -1396,21 +1407,21 @@ impl Source<'_> {
     }
 }
 
-// MARK: Worlds
+// MARK: Instances
 
 impl Source<'_> {
-    /// Parses a runner's `world` node: `profile <name> { }` configures one
-    /// of its profiles, and `implement <profile> { }` implements one with an
-    /// MCP server.
-    fn runner_world(&self, node: &KdlNode, name: &str) -> Result<RunnerWorld, ConfigError> {
-        let owner = format!("world `{name}`");
+    /// Parses a runner's `instance` node: `profile <name> { }` configures
+    /// one of its profiles, and `implement <profile> { }` implements one
+    /// with an MCP server.
+    fn runner_instance(&self, node: &KdlNode, name: &str) -> Result<RunnerInstance, ConfigError> {
+        let owner = format!("instance `{name}`");
         if node.entries().len() > 1 {
             return Err(self.error(
                 node,
                 format!("{owner} takes only its name; its profiles go in children"),
             ));
         }
-        let mut world = RunnerWorld::default();
+        let mut world = RunnerInstance::default();
         for child in node.iter_children() {
             match child.name().value() {
                 "profile" => {
@@ -1462,7 +1473,7 @@ impl Source<'_> {
 
 impl Source<'_> {
     /// Parses `middleware { intercept … }`: each intercept selects
-    /// invocations by `world=`, `profile=`, `interface=`, `tool=` and
+    /// invocations by `world=`, `instance=`, `profile=`, `interface=`, `tool=` and
     /// `caller=` ("agent" or "patch"), and `invoke=`s a patch of the image.
     /// A `background` selects the same way (agents' calls only) and lets an
     /// agent stop waiting on a covered call after `yield_secs=`, leaving it
@@ -1478,8 +1489,23 @@ impl Source<'_> {
             .map(|child| {
                 let kind = child.name().value();
                 let keys: &[&str] = match kind {
-                    "intercept" => &["world", "profile", "interface", "tool", "caller", "invoke"],
-                    "background" => &["world", "profile", "interface", "tool", "yield_secs"],
+                    "intercept" => &[
+                        "world",
+                        "instance",
+                        "profile",
+                        "interface",
+                        "tool",
+                        "caller",
+                        "invoke",
+                    ],
+                    "background" => &[
+                        "world",
+                        "instance",
+                        "profile",
+                        "interface",
+                        "tool",
+                        "yield_secs",
+                    ],
                     _ => {
                         return Err(self.error(
                             child,
@@ -1544,6 +1570,7 @@ impl Source<'_> {
                 Ok(Layer {
                     only: Selector {
                         world: get("world")?,
+                        instance: get("instance")?,
                         profile: get("profile")?,
                         interface: get("interface")?,
                         tool: get("tool")?,
@@ -1574,7 +1601,7 @@ impl Source<'_> {
             } else {
                 format!("{key} ")
             };
-            format!("world \"{world}\" {{ profile \"{name}\" {{ {key}… }} }}")
+            format!("instance \"<name>\" {{ profile \"{name}\" {{ {key}… }} }}")
         };
         // The interface, if it's known, says where a misplaced key belongs.
         let named = interfaces.get(
@@ -1836,25 +1863,25 @@ impl Source<'_> {
 
 // MARK: Agents
 
-/// An agent's inline world: its name, its node, and its profiles.
-type InlineWorld<'n> = (String, &'n KdlNode, World);
-
 impl Source<'_> {
-    /// Parses an agent, with its inline world, if it has one: the world's
-    /// name, which defaults to the agent's, its node, and its entries.
-    fn agent<'n>(
-        &self,
-        node: &'n KdlNode,
-        name: &str,
-        interfaces: &IndexMap<String, Arc<Interface>>,
-    ) -> Result<(AgentConfig, Option<InlineWorld<'n>>), ConfigError> {
+    /// Parses an agent. `using` names the instance whose tools it holds.
+    fn agent(&self, node: &KdlNode, name: &str) -> Result<AgentConfig, ConfigError> {
         let owner = format!("agent `{name}`");
         let mut exits = Vec::new();
         for child in node.iter_children() {
             match child.name().value() {
                 "exit" => exits.push(self.exit(child, &owner)?),
-                "provider" | "system" | "prompt" | "world" | "using" | "max_turns"
-                | "description" => {}
+                "provider" | "system" | "prompt" | "using" | "max_turns" | "description" => {}
+                "world" => {
+                    return Err(self.error(
+                        child,
+                        format!(
+                            "{owner}: agents no longer hold a world; define it at the top level \
+                             and name an instance of it, e.g. `world \"{name}\" {{ … }}`, \
+                             `instance \"{name}\" \"{name}\"`, and `using \"{name}\"`"
+                        ),
+                    ));
+                }
                 other => {
                     return Err(
                         self.error(child, format!("{owner} has unknown child node `{other}`"))
@@ -1862,50 +1889,54 @@ impl Source<'_> {
                 }
             }
         }
-        let inline = match self.child(node, "world")? {
-            None => None,
-            Some(world) => {
-                let world_name = match world.entries() {
-                    [] => name.to_owned(),
-                    [_] => self.name(world)?,
-                    _ => {
-                        return Err(self.error(
-                            world,
-                            format!(
-                                "{owner}: `world` takes at most a name, and lists what the agent \
-                                 can use in a block, e.g. `world {{ profile \"workspace\" }}`"
-                            ),
-                        ));
-                    }
-                };
-                let entries = self.world(world, &world_name, interfaces)?;
-                Some((world_name, world, entries))
-            }
-        };
-        let world = match (self.child_string(node, "using")?, &inline) {
-            (Some(_), Some((_, world, _))) => {
-                return Err(self.error(
-                    world,
-                    format!("{owner} has both `using` and `world`; use one"),
-                ));
-            }
-            (Some(using), None) => Some(using),
-            (None, Some((world_name, _, _))) => Some(world_name.clone()),
-            (None, None) => None,
-        };
         let prompt = self.prompt(node, &owner)?;
-        let agent = AgentConfig {
+        Ok(AgentConfig {
             provider: self.required_string(node, "provider")?,
             system: self.child_text(node, "system", &owner)?.unwrap_or_default(),
             prompt,
-            world,
+            instance: self.child_string(node, "using")?,
             exits,
             max_turns: self
                 .child_int(node, "max_turns")?
                 .unwrap_or(DEFAULT_MAX_TURNS),
             description: self.child_text(node, "description", &owner)?,
+        })
+    }
+
+    /// Parses `instance <name> "<world>" scope="…"`: an instance of a
+    /// world, which agents name with `using` and patches with `instance=`.
+    fn instance(&self, node: &KdlNode, name: &str) -> Result<ImageInstance, ConfigError> {
+        let owner = format!("instance `{name}`");
+        if node.children().is_some() {
+            return Err(self.error(node, format!("{owner} takes no children")));
+        }
+        let (args, props) = self.entries(node, &["scope"])?;
+        let world = match args.as_slice() {
+            [_, world] => world.as_string().map(str::to_owned),
+            _ => None,
+        }
+        .ok_or_else(|| {
+            self.error(
+                node,
+                format!(
+                    "{owner} names the world it instantiates: `instance \"{name}\" \"<world>\"`"
+                ),
+            )
+        })?;
+        let scope = match props.get("scope").map(|value| value.as_string()) {
+            None => InstanceScope::default(),
+            Some(Some(scope)) => scope.parse().map_err(|_| {
+                self.error(
+                    node,
+                    format!(
+                        "{owner}: `scope=` is \"call\", \"tree\", \"session\" or \"runner\", \
+                         not `{scope}`"
+                    ),
+                )
+            })?,
+            Some(None) => return Err(self.error(node, format!("{owner}: `scope=` is a string"))),
         };
-        Ok((agent, inline))
+        Ok(ImageInstance { world, scope })
     }
 
     /// Returns an agent's prompt, checking that every variant infers the
@@ -2085,6 +2116,7 @@ impl Source<'_> {
         node: &KdlNode,
         name: &str,
         worlds: &IndexMap<String, World>,
+        instances: &IndexMap<String, ImageInstance>,
         agents: &IndexMap<String, AgentConfig>,
     ) -> Result<PatchConfig, ConfigError> {
         let owner = format!("patch `{name}`");
@@ -2156,7 +2188,8 @@ impl Source<'_> {
                     }
                 }
                 "call" => {
-                    let props = self.entries_named(child, &["world", "profile", "tool"], &owner)?;
+                    let props =
+                        self.entries_named(child, &["instance", "profile", "tool"], &owner)?;
                     let prop = |key: &str| {
                         props
                             .get(key)
@@ -2167,28 +2200,28 @@ impl Source<'_> {
                             })
                     };
                     let args = CallArgs {
-                        world: prop("world")?,
+                        instance: prop("instance")?,
                         profile: prop("profile")?,
                         tool: prop("tool")?,
                     };
-                    let profile = worlds
-                        .get(&args.world)
+                    let world = instances
+                        .get(&args.instance)
+                        .and_then(|instance| worlds.get(&instance.world))
                         .ok_or_else(|| {
                             self.error(
                                 child,
-                                format!("{owner} names unknown world `{}`", args.world),
-                            )
-                        })?
-                        .get(&args.profile)
-                        .ok_or_else(|| {
-                            self.error(
-                                child,
-                                format!(
-                                    "{owner}: world `{}` has no profile `{}`",
-                                    args.world, args.profile
-                                ),
+                                format!("{owner} names unknown instance `{}`", args.instance),
                             )
                         })?;
+                    let profile = world.get(&args.profile).ok_or_else(|| {
+                        self.error(
+                            child,
+                            format!(
+                                "{owner}: instance `{}` has no profile `{}`",
+                                args.instance, args.profile
+                            ),
+                        )
+                    })?;
                     if !profile.check()?.iter().any(|tool| tool.name == args.tool) {
                         return Err(self.error(
                             child,
@@ -2206,25 +2239,26 @@ impl Source<'_> {
                             child,
                             format!(
                                 "{owner} takes no `profile=`: it imports a profile's tools from \
-                                 `iv:<world>/<profile>`"
+                                 `iv:<instance>/<profile>`"
                             ),
                         ));
                     }
-                    let props = self.entries_named(child, &["world"], &owner)?;
-                    let world = props
-                        .get("world")
+                    let props = self.entries_named(child, &["instance"], &owner)?;
+                    let instance = props
+                        .get("instance")
                         .map(|value| {
                             value.as_string().map(str::to_owned).ok_or_else(|| {
-                                self.error(child, format!("{owner}: `world=` is a string"))
+                                self.error(child, format!("{owner}: `instance=` is a string"))
                             })
                         })
                         .transpose()?;
-                    if let Some(world) = &world
-                        && !worlds.contains_key(world)
+                    if let Some(instance) = &instance
+                        && !instances.contains_key(instance)
                     {
-                        return Err(
-                            self.error(child, format!("{owner} names unknown world `{world}`"))
-                        );
+                        return Err(self.error(
+                            child,
+                            format!("{owner} names unknown instance `{instance}`"),
+                        ));
                     }
                     let parameters = self.params(child, &owner)?;
                     if !parameters.descriptions.is_empty() {
@@ -2254,7 +2288,7 @@ impl Source<'_> {
                             )
                         })?;
                     let args = ScriptArgs {
-                        world,
+                        instance,
                         source,
                         input: parameters.schema,
                         returns,

@@ -100,7 +100,12 @@ pub fn import(
                 Some(last) => last + 1,
                 None => nodes
                     .iter()
-                    .position(|node| matches!(node.name().value(), "world" | "agent" | "patch"))
+                    .position(|node| {
+                        matches!(
+                            node.name().value(),
+                            "world" | "instance" | "agent" | "patch"
+                        )
+                    })
                     .unwrap_or(nodes.len()),
             };
             nodes.insert(at, node.clone());

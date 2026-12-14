@@ -132,28 +132,28 @@ interface shell {
 }
 
 // JavaScript a model writes, compiled to Wasm and sandboxed like a `script`
-// node, which imports a world's tools. Its implementation is ivscript's.
+// node, which imports an instance's tools. Its implementation is ivscript's.
 interface js {
     binding {
-        param world "string" description="The world whose tools scripts may import."
+        param instance "string" description="The world instance whose tools scripts may import."
     }
     config
     instructions """
-        `{{tool.run_js}}` runs JavaScript that can call tools of world `{{binding.world}}`: \
-            import a profile's tools from `iv:{{binding.world}}/<profile>`, each an async \
+        `{{tool.run_js}}` runs JavaScript that can call tools of `{{binding.instance}}`: \
+            import a profile's tools from `iv:{{binding.instance}}/<profile>`, each an async \
             function from arguments to result. Use it to chain several tool calls or to \
             process their results in one step.
         """
     tool list_modules {
         instructions "`{{tool.list_modules}}` lists what scripts can import, with each tool's parameters."
-        description "Lists the modules JavaScript scripts can import: each `iv:{{binding.world}}/<profile>`, with its tools' descriptions, parameters, and results."
+        description "Lists the modules JavaScript scripts can import: each `iv:{{binding.instance}}/<profile>`, with its tools' descriptions, parameters, and results."
         returns "any"
     }
     tool run_js {
         description """
             Runs a JavaScript module and returns its result. Write statements and \
                 `return` a JSON value, or `export default` a function. Imports go first, \
-                e.g. `import { read_file } from "iv:{{binding.world}}/files";`. There are no \
+                e.g. `import { read_file } from "iv:{{binding.instance}}/files";`. There are no \
                 Node APIs; a new script takes a few seconds to compile.
             """
         param source "string" description="The JavaScript source."
@@ -281,5 +281,41 @@ interface history {
                 param agent "string" optional=#true description="The agent that held the conversation, in a session."
             }
         }
+    }
+}
+
+// Makes and disposes of world instances, on whatever backs them: a VM, a
+// container, a cloud machine, or a clone of a directory. The harness calls
+// it; models don't see it. It declares no `config`, so each implementation
+// takes its own (an image, a region, limits). Nothing calls it yet: a
+// runner's `instance` names no factory, and every instance is the host.
+//
+// The harness mints `instance` and records it before `request`, so a crash
+// between the two leaves something `dispose` can find: an implementation
+// should label what it makes with it. `dispose` must accept an instance it
+// doesn't know, and one already gone.
+interface factory {
+    binding
+    tool request {
+        description "Starts making an instance of a world. Returns quickly; `ready` waits for it."
+        param instance "string" description="The id the harness minted for the instance."
+        param world "string" description="The world it instantiates."
+        returns "object" {
+            param handle "any" description="Opaque state the harness stores and passes back."
+        }
+    }
+    tool ready {
+        description "Waits until the instance can be reached, then says how: an MCP server per profile, by profile name, or one for every profile."
+        param instance "string"
+        param handle "any"
+        returns "object" {
+            param servers "any" description="By profile, or `*`: `{url}` for streamable HTTP, or `{command}` (an array of strings) for stdio."
+        }
+    }
+    tool dispose {
+        description "Releases the instance and everything made for it."
+        param instance "string"
+        param handle "any"
+        returns "object" open=#true
     }
 }

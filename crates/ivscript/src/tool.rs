@@ -1,6 +1,6 @@
 //! The `js` interface's implementation: `run_js` runs JavaScript a model
 //! writes, as a [`SCRIPT`](crate::SCRIPT) node runs its source, with the
-//! tools of the world its binding names as `iv:<world>/<profile>` imports;
+//! tools of the world its binding names as `iv:<instance>/<profile>` imports;
 //! `list_modules` describes those imports, so a model can write against a
 //! world it doesn't otherwise see.
 //!
@@ -31,15 +31,15 @@ pub const JS_INTERFACE: &str = "js";
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Settings {
-    /// The world whose tools scripts may import.
-    world: String,
+    /// The world instance whose tools scripts may import.
+    instance: String,
 }
 
 /// Implements `js`.
 pub fn provide(request: &Request<'_>, runtime: WorldContext<'_>) -> anyhow::Result<Vec<Provided>> {
     let settings: Settings = request.config()?;
     let run = Arc::new(RunJs {
-        world: settings.world,
+        world: settings.instance,
         agents: runtime.agents.clone(),
     });
     let list = Arc::new(ListModules {
@@ -66,7 +66,7 @@ pub fn provide(request: &Request<'_>, runtime: WorldContext<'_>) -> anyhow::Resu
 }
 
 /// `list_modules`: what a script may import, each profile of the world as
-/// `iv:<world>/<profile>` with its tools' descriptions and schemas, by
+/// `iv:<instance>/<profile>` with its tools' descriptions and schemas, by
 /// the names scripts import them as (before any renaming).
 struct ListModules {
     world: String,
@@ -76,7 +76,7 @@ struct ListModules {
 #[async_trait]
 impl ToolImpl for ListModules {
     async fn invoke(&self, _ctx: &ActionContext, _arguments: Value) -> anyhow::Result<Value> {
-        let world = self.agents.world(&self.world)?;
+        let world = self.agents.instance(&self.world)?;
         let mut modules = Vec::new();
         for (name, linked) in &world.profiles {
             let profile = linked.instantiate(&ProviderPath::default())?;
@@ -124,7 +124,7 @@ impl ToolImpl for RunJs {
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("`source` must be a string"))?,
         );
-        let world = self.agents.world(&self.world)?.clone();
+        let world = self.agents.instance(&self.world)?.clone();
         let name = self.world.clone();
         let agents = self.agents.clone();
         // Compiling runs the toolchain, which blocks for a while.

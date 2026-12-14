@@ -22,6 +22,7 @@ world code {
         except "write_file" "edit_file" "delete_file"
     }
 }
+instance code "code"
 agent reviewer {
     provider "main"
     system "Review code."
@@ -35,7 +36,7 @@ patch review {
         param path "string"
         out "read"
     }
-    call read world="code" profile="files" tool="read_file" {
+    call read instance="code" profile="files" tool="read_file" {
         success "ask"
         error "failed"
     }
@@ -79,7 +80,7 @@ fn link(root: &Path, provider: Arc<ScriptedProvider>) -> Runtime {
             registry: &Registry::builtin(),
             services: &services,
             providers: &providers,
-            worlds: &IndexMap::new(),
+            instances: &IndexMap::new(),
             root,
         })
         .unwrap()
@@ -164,7 +165,7 @@ fn test_patch_edges_are_type_checked_when_linked() {
             registry: &Registry::builtin(),
             services: &services,
             providers: &providers,
-            worlds: &IndexMap::new(),
+            instances: &IndexMap::new(),
             root: Path::new("."),
         })
         .unwrap_err();

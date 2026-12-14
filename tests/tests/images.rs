@@ -43,7 +43,7 @@ async fn call(capabilities: &[Capability], provider: Arc<ScriptedProvider>) -> C
             registry: &Registry::builtin(),
             services: &services,
             providers: &providers,
-            worlds: &IndexMap::new(),
+            instances: &IndexMap::new(),
             root: &scratch("images"),
         })
         .unwrap();

@@ -33,8 +33,8 @@ pub use attach::{AttachFailure, AttachProblem, Attachment, Connection, Offer, Re
 pub use call::{CALL, CallArgs, CallError, ERROR, SUCCESS};
 pub use facilitator::{Facilitator, FacilitatorParts, IMAGES, REPLY, image_schema};
 pub use image::{
-    Capability, Deployment, Image, ImageAgent, ImageError, ImageProfile, LinkFailure, LinkProblem,
-    Reason, Requirement, Runtime, Slot, WorldConfig,
+    Capability, Deployment, Image, ImageAgent, ImageError, ImageInstance, ImageProfile,
+    InstanceConfig, InstanceScope, LinkFailure, LinkProblem, Reason, Requirement, Runtime, Slot,
 };
 pub use interface::{
     Factory, Interface, Linked, Mismatch, ProfileError, ProfileSpec, Provided, Rename, Selection,

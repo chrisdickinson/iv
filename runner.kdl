@@ -3,14 +3,14 @@
 
 database_url "postgres://iv:iv@localhost:54329/iv"
 
-// Configures iv.kdl's worlds' profiles by name, with keys from their
-// interface's `config` (its `binding` is the image's). Unconfigured profiles
-// get their defaults: `fs` and `command` profiles default `root` to the
-// runner's root. Each world is configured apart, so two worlds can use the
-// same interface with different roots. A world's `implement <profile>`
-// implements one of its profiles with an MCP server (see below), agents'
-// `agent:<name>` profiles included.
-world code {
+// Configures the profiles of iv.kdl's world instances by name, with keys
+// from their interface's `config` (its `binding` is the image's).
+// Unconfigured profiles get their defaults: `fs` and `command` profiles
+// default `root` to the runner's root. Each instance is configured apart, so
+// two instances of one world can have different roots. An instance's
+// `implement <profile>` implements one of its profiles with an MCP server
+// (see below), agents' `agent:<name>` profiles included.
+instance code {
     profile deps {
         root "~/.cargo/registry/src"
     }
@@ -144,8 +144,8 @@ trigger voice {
 }
 
 // An MCP server can implement an interface in place of the built-in one, in
-// every world (or one profile of one world, with `implement <profile>` in its
-// `world` block), spawned (`command "npx" "-y" "…"`, with optional `env
+// every instance (or one profile of one instance, with `implement <profile>`
+// in its `instance` block), spawned (`command "npx" "-y" "…"`, with optional `env
 // KEY="…"`) or remote (`mcp "https://…"`). A remote server may take `auth
 // "bearer" env="TOKEN_VAR"`, or `auth "oauth"`: iv discovers the server's
 // authorization server, registers itself (or uses `client_id=`, with
@@ -153,7 +153,7 @@ trigger voice {
 // `redirect_port=` are optional. Grants are saved under $IV_STATE_DIR (default
 // ~/.local/state/iv) and refreshed. `iv login` authorizes ahead of a run. Its
 // tools are checked against the interface when an agent first uses them.
-// `ivcli import <interface>` (or `<world>/<profile>`) writes an interface for
+// `ivcli import <interface>` (or `<instance>/<profile>`) writes an interface for
 // the server's tools into iv.kdl, or updates the one there in place.
 //
 // implement "issues" {
@@ -162,8 +162,9 @@ trigger voice {
 // }
 
 // Middleware: intercepts between iv.kdl's declared tools and their
-// implementations. Each selects calls by `world=`, `profile=`, `interface=`,
-// `tool=` and `caller=` ("agent" or "patch"), unset matching anything, and
+// implementations. Each selects calls by `world=` (every instance of a
+// world), `instance=`, `profile=`, `interface=`, `tool=` and `caller=`
+// ("agent" or "patch"), unset matching anything, and
 // `invoke=`s a patch of the image in place of the tool (see iv.kdl's
 // `approve`). They wrap in the order listed, outermost first. Whatever the
 // patch's `success` gets must satisfy the tool's declared `returns`.
@@ -175,7 +176,7 @@ trigger voice {
 // `background` covering a tool wins.
 //
 // middleware {
-//     intercept world="code" profile="cargo" invoke="approve"
+//     intercept instance="code" profile="cargo" invoke="approve"
 //     intercept caller="agent" interface="fs" invoke="truncate"
 //     background interface="shell" yield_secs=10
 // }

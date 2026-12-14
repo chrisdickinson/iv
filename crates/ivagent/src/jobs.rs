@@ -770,6 +770,7 @@ mod tests {
         }];
         let site = Site {
             world: "w".into(),
+            instance: "w".into(),
             profile: "p".into(),
             interface: "i".into(),
             tool: "depth".into(),

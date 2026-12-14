@@ -123,6 +123,27 @@ the answer follows the arrow.
 - [ ] Cap jobs per Root Frame
 - [ ] Code mode: async, interruptible Wasm (epoch interruption) so a script can be detached and cancelled
 
+## Instances
+
+- [x] Separate a world (a type) from its instances → `instance <name> "<world>" scope=…`; agents and patches name instances
+- [x] Drop agents' inline `world { }` and implicit instances: a world no instance names fails the build
+- [x] The runner configures instances (`instance <name> { profile … }`), not worlds
+- [x] Middleware selects a world (`world=`, every instance of it) or one instance (`instance=`); `start` gets both
+- [x] Factory interface in the prelude: `request`, `ready`, `dispose`
+- [ ] Bind instances on `Frame`: `call` mints on every entry, `tree` on the first and inherits below; today every instance links once
+  - [ ] Jobs inherit the binding through `ToolImpl::enter_job`, so a job's frame owns what it mints
+  - [ ] Scripts' `iv:<instance>/<profile>` and `call instance=` resolve against the calling frame's binding
+- [ ] Runner `instance { factory "<instance>/<profile>"; max N }`: which profile makes it, and a cap shared with jobs per Root Frame
+  - [ ] Where the factory's own world lives: a runner-only world, or an image world the runner implements
+  - [ ] Link refuses a factory that's itself instanced by a factory, and a non-deterministic `dispose` (an agent)
+- [ ] Attach an instance's profiles to the servers `ready` returns, with `Scope::Instance(id)`; built-in profiles run in the box as `iv serve <interface>`
+- [ ] Persist instances (Postgres): minted id, world, handle, owner, state; sweep with `dispose` at startup, as abandoned records are
+- [ ] `caller="factory"` for middleware, so an approval can gate `request` and never `dispose`
+- [ ] An instance's end (out of memory, a wall-clock limit) posts to its conversation's **Inbox**
+- [ ] Capability requests: an image says what an instance must guarantee (`isolated`, no network), the runner what its factory provides; link checks
+- [ ] Forking an instance from another (`factory_fork`), for N copies of one state
+- [ ] `session` scope needs persisted sessions and a TTL
+
 ## Nits
 
 - [ ] Select vs. Terminal: Select races at one node; Terminals race as a group. Say so.
