@@ -1,5 +1,9 @@
 # taxonomy
 
+The definition languages have references of their own:
+[iv.kdl](docs/iv-kdl.md) (what the harness is) and
+[runner.kdl](docs/runner-kdl.md) (where it runs).
+
 <!-- keep this document alphabetized. -->
 
 ## Action
@@ -398,7 +402,7 @@ A harness as data, built from `iv.kdl`: provider slots with their
 requirements, the interfaces its profiles use, its profiles with their
 **Binding**s, and its agents' patches. Everything external is an **Import**. An image is JSON with a format
 version and the SHA-256 of its content, which names it; a **Runner** checks
-both before linking it.
+both before linking it. See the [iv.kdl reference](docs/iv-kdl.md).
 
 ---
 
@@ -443,7 +447,9 @@ session that owns it is both.
 - `runner`: one for the runner's lifetime.
 
 Without a **Factory**, an instance is the host the runner runs on, and its
-profiles are linked once, whatever its scope.
+profiles are linked once, whatever its scope. See
+[`instance` in iv.kdl](docs/iv-kdl.md#instance) and
+[in runner.kdl](docs/runner-kdl.md#instance).
 
 ---
 
@@ -618,7 +624,8 @@ with `param` schemas; `call`, a **Call Action**; `render`, an **Intrinsic**
 (`iv:object`) that renders a template per `field` into an object of strings;
 `agent <id> "<agent>"`, the agent's internal patch, whose outputs are its
 exits; and the joins `wait` and `select`. Edges are type-checked when the
-image is linked.
+image is linked. Each node kind is described in the
+[iv.kdl reference](docs/iv-kdl.md#patch).
 
 ---
 
@@ -672,7 +679,8 @@ Unlike a **Conditional Action**, a Router always emits.
 The process that links an **Image** and runs root frames. It owns everything
 tied to a deployment (`runner.kdl`): the provider filling each slot, each
 profile's **Configuration**, its **Middleware**, the database, credentials,
-and the directory relative profile paths resolve against.
+and the directory relative profile paths resolve against. See the
+[runner.kdl reference](docs/runner-kdl.md).
 
 ---
 

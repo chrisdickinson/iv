@@ -1,0 +1,233 @@
+# runner.kdl
+
+<!-- keep this document alphabetized. -->
+
+`runner.kdl` says where the harness runs: the providers that fill
+[iv.kdl](iv-kdl.md)'s slots, each instance's profile
+[**Configuration**](../taxonomy.md#configuration), MCP servers, middleware,
+triggers, and the database. A [**Runner**](../taxonomy.md#runner) reads it
+and [**Link**](../taxonomy.md#link)s an [**Image**](../taxonomy.md#image)
+against it. Each entry below is one node, named by its path: `instance
+profile` is a `profile` inside an `instance`.
+
+What the harness *is* (agents, interfaces, worlds, instances, patches) is
+iv.kdl's, and runner.kdl refuses it with a pointer there.
+
+---
+
+## database_url
+
+The Postgres database that persists conversations and the
+[**Activation Log**](../taxonomy.md#activation-log). `DATABASE_URL` or
+`--database-url` overrides it; `--memory` runs without one.
+
+```kdl
+database_url "postgres://iv:iv@localhost:54329/iv"
+```
+
+---
+
+## implement
+
+Implements an [**Interface**](../taxonomy.md#interface) with an
+[**MCP Server**](../taxonomy.md#mcp-server), in every instance, in place of
+any built-in implementation. Spawned over stdio in the runner's root:
+
+- `command "<program>" "<arg>" …`, with optional `env KEY="…"`
+
+or reached over streamable HTTP:
+
+- `mcp "https://…"`, with optional `auth`: `"bearer" env="TOKEN_VAR"`, or
+  `"oauth"` (with optional `client_id=`, `client_secret_env=`, `scope=` and
+  `redirect_port=`)
+
+Its tools are checked against the interface when they
+[**Attach**](../taxonomy.md#attach). `ivcli import <interface>` writes an
+interface for the server's tools into iv.kdl; `ivcli login` authorizes ahead
+of a run.
+
+```kdl
+implement voice {
+    command "target/iv-voice"
+}
+implement issues {
+    mcp "https://mcp.example.com/issues"
+    auth "oauth"
+}
+```
+
+---
+
+## instance
+
+Configures one of the image's [**Instances**](../taxonomy.md#instance), by
+name. Each instance is configured apart, so two instances of one world can
+have different roots. Children: [`profile`](#instance-profile) and
+[`implement`](#instance-implement). Unconfigured profiles get their
+defaults, e.g. `root` is the runner's root.
+
+```kdl
+instance code {
+    profile deps {
+        root "~/.cargo/registry/src"
+    }
+}
+```
+
+Not yet: naming a [**Factory**](../taxonomy.md#factory) that makes the
+instance's substrate. Today every instance is the runner's host.
+
+---
+
+## instance implement
+
+Implements one profile of the instance with an MCP server, as a top-level
+[`implement`](#implement) does an interface. `ivcli import
+<instance>/<profile>` and `ivcli login <instance>/<profile>` name it.
+
+```kdl
+instance code {
+    implement tracker {
+        mcp "https://mcp.example.com/issues"
+        auth "bearer" env="ISSUES_TOKEN"
+    }
+}
+```
+
+---
+
+## instance profile
+
+The profile's [**Configuration**](../taxonomy.md#configuration): keys from
+its interface's `config`, checked when the image links. A key the interface
+binds in iv.kdl is refused here. Relative paths resolve against the
+runner's [`root`](#root).
+
+```kdl
+instance research {
+    profile reader {
+        root "docs"
+    }
+}
+```
+
+---
+
+## middleware
+
+[**Middleware**](../taxonomy.md#middleware): layers between the image's
+declared tools and their implementations, wrapped in the order listed,
+outermost first. Children: [`intercept`](#middleware-intercept) and
+[`background`](#middleware-background). Both select calls by `world=` (every
+instance of a world), `instance=`, `profile=`, `interface=` and `tool=`
+(its interface name), unset matching anything.
+
+```kdl
+middleware {
+    intercept instance="code" profile="cargo" invoke="approve"
+    intercept caller="agent" interface="fs" invoke="truncate"
+    background interface="shell" yield_secs=10
+}
+```
+
+---
+
+## middleware background
+
+Lets an agent stop waiting on a covered call after `yield_secs=`: it gets a
+placeholder naming a [**Job**](../taxonomy.md#job) while the call runs on,
+hears through its [**Inbox**](../taxonomy.md#inbox) when it ends, and gets
+`job_wait`, `job_output`, `job_cancel` and `job_list`. Agents' calls only;
+the first `background` covering a tool wins.
+
+```kdl
+background interface="shell" yield_secs=10
+```
+
+---
+
+## middleware intercept
+
+Calls a patch of the image (`invoke=`) in place of each tool it selects.
+`caller=` narrows it to `"agent"` (a model's calls) or `"patch"` (Call
+Actions and scripts). The patch's `start` hook gets `{world, instance,
+profile, interface, tool, arguments}`; its terminals are `success` (the
+tool's result) and `error`, and a `next` node continues the call.
+
+```kdl
+intercept world="sandbox" caller="agent" invoke="approve"
+```
+
+---
+
+## provider
+
+Fills iv.kdl's provider slot of the same name with a
+[**Provider**](../taxonomy.md#provider). Every provider takes:
+
+- `kind`: `"openai"` (chat completions, e.g. LM Studio), `"anthropic"`,
+  `"bedrock"`, `"mistral"`, or `"apple"` (the on-device model)
+- `path`: the provider path that selects [text](iv-kdl.md#text) variants
+- `capabilities`: what the model handles, checked against the slot's
+  requirements: `tools`, `structured_output`, `image`, and
+  `context_size <tokens>`, as arguments, properties or children
+
+Each kind takes its own keys:
+
+| kind | keys |
+| --- | --- |
+| `openai` | `base_url`, `model`, `api_key_env`, `max_tokens`, `temperature`, `reasoning_effort`, `send_reasoning` |
+| `anthropic` | `base_url`, `model`, `api_key_env`, `max_tokens`, `effort`, `fallbacks` |
+| `bedrock` | `model`, `region`, `profile`, `max_tokens`, `effort`, `additional_model_request_fields`, `cache` |
+| `mistral` | `base_url`, `model`, `api_key_env`, `max_tokens`, `temperature`, `reasoning_effort` |
+| `apple` | `command`, `socket`, `max_tokens`, `temperature` |
+
+API keys come from the environment (`api_key_env`), never from this file.
+
+```kdl
+provider main {
+    kind "openai"
+    capabilities "tools" "structured_output"
+    base_url "http://localhost:1234/v1"
+    model "thinkingmachines/inkling-2-mini"
+    path "thinkingmachines:inkling:2-mini"
+    reasoning_effort "low"
+}
+```
+
+---
+
+## root
+
+The directory relative profile paths, and spawned MCP servers, resolve
+against: relative to this file. This file's directory by default.
+
+```kdl
+root ".."
+```
+
+---
+
+## trigger
+
+Calls an agent or patch from the TUI, as a command (`/tidy some text`) or
+with keys, passing the prompt's contents to a hook taking `{text}` or an
+object with one string property.
+
+- `patch`: the agent or patch to call
+- `hook`: which hook; the patch's only hook, or an agent's `start`, by
+  default
+- `command`: one word, e.g. `"/tidy"`
+- `keys`: with `ctrl-` or `alt-`, or `f3` to `f24`
+- `into`: where the result goes: `"input"`, `"replace"`, `"send"`, or
+  `"note"` (the default)
+- `finish`: what to call instead when it fires again while its call runs
+
+```kdl
+trigger tidy {
+    patch "tidy"
+    command "/tidy"
+    keys "ctrl-alt-t"
+    into "replace"
+}
+```
