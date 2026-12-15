@@ -31,7 +31,6 @@ use crate::{
 const PRELUDE: &str = include_str!("std.kdl");
 
 const DEFAULT_PROMPT: &str = "{{message}}";
-const DEFAULT_MAX_TURNS: usize = 16;
 
 /// Parses `text`, read from `path`, into a configuration.
 pub(crate) fn config(text: &str, path: &Path) -> Result<Config, ConfigError> {
@@ -1876,9 +1875,9 @@ impl Source<'_> {
                     return Err(self.error(
                         child,
                         format!(
-                            "{owner}: agents no longer hold a world; define it at the top level \
-                             and name an instance of it, e.g. `world \"{name}\" {{ … }}`, \
-                             `instance \"{name}\" \"{name}\"`, and `using \"{name}\"`"
+                            "{owner}: an agent can't hold a world; define it at the top level and \
+                             name an instance of it, e.g. `world \"{name}\" {{ … }}`, `instance \
+                             \"{name}\" \"{name}\"`, and `using \"{name}\"`"
                         ),
                     ));
                 }
@@ -1896,11 +1895,31 @@ impl Source<'_> {
             prompt,
             instance: self.child_string(node, "using")?,
             exits,
-            max_turns: self
-                .child_int(node, "max_turns")?
-                .unwrap_or(DEFAULT_MAX_TURNS),
+            max_turns: self.max_turns(node, &owner)?,
             description: self.child_text(node, "description", &owner)?,
         })
+    }
+
+    /// Parses an agent's `max_turns`: a count, or `unlimited`, the default.
+    fn max_turns(&self, node: &KdlNode, owner: &str) -> Result<Option<usize>, ConfigError> {
+        let Some(child) = self.child(node, "max_turns")? else {
+            return Ok(None);
+        };
+        let value = self.value(child)?;
+        if value.as_string() == Some("unlimited") {
+            return Ok(None);
+        }
+        value
+            .as_integer()
+            .and_then(|turns| usize::try_from(turns).ok())
+            .filter(|turns| *turns > 0)
+            .map(Some)
+            .ok_or_else(|| {
+                self.error(
+                    child,
+                    format!("{owner}: `max_turns` is a positive integer, or `unlimited`"),
+                )
+            })
     }
 
     /// Parses `instance <name> "<world>" scope="…"`: an instance of a

@@ -332,8 +332,10 @@ provider, then intercepts returned messages to handle tool use. Checks each
 tool call's arguments against the tool's parameters, invokes tools from an
 attached world binding, then sends tool result messages back to the provider.
 Unknown tools, invalid arguments, denied calls, and failed invocations are all
-sent back as error results; none of them fails the Facilitator. A conversation
-that does not quiesce within a turn limit does fail it.
+sent back as error results; none of them fails the Facilitator. Turns are
+unlimited unless the agent sets `max_turns`; past it, a model still calling
+tools is told to wrap up: an agent with exits concludes, and one without
+replies without tools.
 
 Intercepts reach it as **Middleware** linked into its world binding.
 

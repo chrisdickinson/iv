@@ -158,7 +158,8 @@ pub struct AgentConfig {
     pub instance: Option<String>,
     /// The exit requirement: tools the agent must conclude by calling.
     pub exits: Vec<ExitSpec>,
-    pub max_turns: usize,
+    /// How many turns the agent may take; unlimited when `None`.
+    pub max_turns: Option<usize>,
     /// Describes the agent to callers, as its interface's tool, resolved for
     /// each caller's provider.
     pub description: Option<Text>,
@@ -3002,9 +3003,9 @@ agent z {
         .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "parsing `iv.kdl`: line 4: agent `a`: agents no longer hold a world; define it at the \
-             top level and name an instance of it, e.g. `world \"a\" { … }`, `instance \"a\" \
-             \"a\"`, and `using \"a\"`"
+            "parsing `iv.kdl`: line 4: agent `a`: an agent can't hold a world; define it at the top \
+             level and name an instance of it, e.g. `world \"a\" { … }`, `instance \"a\" \"a\"`, \
+             and `using \"a\"`"
         );
     }
 
@@ -3022,6 +3023,25 @@ agent z {
         assert_eq!(image.instances["a"].scope, ivagent::InstanceScope::Tree);
         assert_eq!(image.instances["b"].scope, ivagent::InstanceScope::Call);
         assert_eq!(image.instances["b"].world, "tools");
+    }
+
+    #[test]
+    fn test_max_turns_defaults_to_unlimited() {
+        let turns = |line: &str| {
+            Config::parse(
+                &format!("provider main\nagent a {{\n    provider \"main\"\n    {line}\n}}\n"),
+                Path::new("iv.kdl"),
+            )
+            .map(|config| config.agents["a"].max_turns)
+        };
+        assert_eq!(turns("").unwrap(), None);
+        assert_eq!(turns("max_turns unlimited").unwrap(), None);
+        assert_eq!(turns("max_turns 8").unwrap(), Some(8));
+        assert_eq!(
+            turns("max_turns 0").unwrap_err().to_string(),
+            "parsing `iv.kdl`: line 4: agent `a`: `max_turns` is a positive integer, or \
+             `unlimited`"
+        );
     }
 
     #[test]

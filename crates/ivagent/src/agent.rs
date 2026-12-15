@@ -72,7 +72,8 @@ pub struct Agent {
     /// The exit requirement. Each tool becomes a Terminal Action; with none,
     /// the agent has a single `reply` terminal.
     pub exits: Vec<ToolDefinition>,
-    pub max_turns: usize,
+    /// How many turns the agent may take; unlimited when `None`.
+    pub max_turns: Option<usize>,
 }
 
 impl Agent {
@@ -146,7 +147,9 @@ pub struct AgentSpec {
     /// The exit requirement: the agent concludes with one of these, named
     /// with its arguments.
     pub exits: Vec<ExitSpec>,
-    pub max_turns: usize,
+    /// How many turns the agent may take; unlimited when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turns: Option<usize>,
 }
 
 /// A tool an agent concludes by calling.
@@ -173,7 +176,8 @@ struct FacilitatorArgs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     instance: Option<String>,
     exits: Vec<ExitSpec>,
-    max_turns: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_turns: Option<usize>,
 }
 
 impl AgentSpec {

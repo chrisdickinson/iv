@@ -65,7 +65,7 @@ profile time {
             ],
         },
         exits: Vec::new(),
-        max_turns: 4,
+        max_turns: Some(4),
     }
     .build(services)
     .unwrap();
@@ -116,7 +116,7 @@ async fn test_agent_exits_through_named_terminal() {
             description: "Submits a name.".to_owned(),
             parameters: Schema::object([("name", Schema::string())]),
         }],
-        max_turns: 4,
+        max_turns: Some(4),
     }
     .build(services)
     .unwrap();
@@ -173,7 +173,7 @@ async fn test_agent_retries_invalid_exit_arguments() {
             description: "Submits a name.".to_owned(),
             parameters: Schema::object([("name", Schema::string())]),
         }],
-        max_turns: 4,
+        max_turns: Some(4),
     }
     .build(services)
     .unwrap();
@@ -219,7 +219,7 @@ async fn test_session_resumes_inactive_conversation() {
         prompt: "{{message}}".parse().unwrap(),
         world: World::default(),
         exits: Vec::new(),
-        max_turns: 4,
+        max_turns: Some(4),
     }
     .build(services)
     .unwrap();
@@ -268,7 +268,7 @@ async fn test_patch_tool_calls_subagent() {
             description: "Answers.".to_owned(),
             parameters: Schema::object([("text", Schema::string())]),
         }],
-        max_turns: 4,
+        max_turns: Some(4),
     }
     .build(services.clone())
     .unwrap();
@@ -297,7 +297,7 @@ async fn test_patch_tool_calls_subagent() {
             ],
         },
         exits: Vec::new(),
-        max_turns: 4,
+        max_turns: Some(4),
     }
     .build(services)
     .unwrap();
@@ -459,7 +459,7 @@ profile time {
             ],
         },
         exits: Vec::new(),
-        max_turns: 1,
+        max_turns: Some(1),
     }
     .build(services)
     .unwrap();
@@ -504,7 +504,7 @@ async fn test_failed_conversation_is_resumable() {
         prompt: "{{message}}".parse().unwrap(),
         world: World::default(),
         exits: Vec::new(),
-        max_turns: 4,
+        max_turns: Some(4),
     }
     .build(services)
     .unwrap();
@@ -579,7 +579,7 @@ async fn test_resume_answers_interrupted_tool_calls() {
         prompt: "{{message}}".parse().unwrap(),
         world: World::default(),
         exits: Vec::new(),
-        max_turns: 4,
+        max_turns: Some(4),
     }
     .build(services)
     .unwrap();
@@ -639,7 +639,7 @@ async fn test_agent_continues_after_truncated_response() {
         prompt: "{{message}}".parse().unwrap(),
         world: World::default(),
         exits: Vec::new(),
-        max_turns: 4,
+        max_turns: Some(4),
     }
     .build(services)
     .unwrap();
@@ -692,7 +692,7 @@ async fn test_agent_asks_for_text_when_reply_is_only_reasoning() {
         prompt: "{{message}}".parse().unwrap(),
         world: World::default(),
         exits: Vec::new(),
-        max_turns: 4,
+        max_turns: Some(4),
     }
     .build(services)
     .unwrap();
@@ -774,7 +774,7 @@ profile files {
             ],
         },
         exits: Vec::new(),
-        max_turns: 4,
+        max_turns: Some(4),
     }
     .build(services)
     .unwrap();

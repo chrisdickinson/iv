@@ -36,8 +36,9 @@ agent researcher {
 }
 ```
 
-Agents no longer hold an inline `world { }`: define the world at the top
-level and name an [`instance`](#instance) of it.
+An agent's tools come from the [`instance`](#instance) it names with
+[`using`](#agent-using); the instance's [`world`](#world) is defined at the
+top level.
 
 ---
 
@@ -74,11 +75,15 @@ exit report {
 
 ## agent max_turns
 
-How many model turns the conversation may take before the
-[**Facilitator**](../taxonomy.md#facilitator) fails it. 16 by default.
+How many model turns the conversation may take: a positive integer, or
+`unlimited`, the default. Past the limit, a model still calling tools is
+told to wrap up by the [**Facilitator**](../taxonomy.md#facilitator): an
+agent with exits concludes, and one without replies without tools. Open
+[**Jobs**](../taxonomy.md#job) are cancelled first.
 
 ```kdl
 max_turns 80
+max_turns unlimited
 ```
 
 ---

@@ -58,7 +58,8 @@ pub struct Facilitator {
     pub(crate) exits: Vec<ToolDefinition>,
     /// Accepts `{"<exit>": <arguments>}` for each exit.
     pub(crate) conclusion: Schema,
-    pub(crate) max_turns: usize,
+    /// How many turns the conversation may take; unlimited when `None`.
+    pub(crate) max_turns: Option<usize>,
     /// Whether the provider takes images in user messages.
     pub(crate) images: bool,
     pub(crate) services: Services,
@@ -72,7 +73,7 @@ pub struct FacilitatorParts<'a> {
     pub system: &'a str,
     pub world: &'a World,
     pub exits: Vec<ToolDefinition>,
-    pub max_turns: usize,
+    pub max_turns: Option<usize>,
     /// Whether the provider takes images, so a prompt may carry them.
     pub images: bool,
 }
@@ -317,7 +318,8 @@ impl Facilitator {
     }
 
     /// Exchanges messages with the provider until it stops calling tools. If
-    /// it is still calling tools after `max_turns`, tells it to wrap up: an
+    /// it has a turn limit and is still calling tools past it, tells it to
+    /// wrap up: an
     /// agent with exits proceeds to conclude; one without gets a final turn
     /// without tools.
     async fn converse(
@@ -326,7 +328,8 @@ impl Facilitator {
         jobs: &Arc<Jobs>,
         transcript: &mut Transcript<'_>,
     ) -> anyhow::Result<()> {
-        for _ in 0..self.max_turns {
+        let within = |turn: &usize| self.max_turns.is_none_or(|max| *turn < max);
+        for _ in (0..).take_while(within) {
             // What arrived while the model worked goes in at the turn
             // boundary.
             for message in jobs.inbox().drain() {
@@ -398,10 +401,11 @@ impl Facilitator {
         for message in jobs.inbox().drain() {
             transcript.push(Message::user(message)).await?;
         }
-        let budget = format!(
-            "You have used your budget of {} turns; you can't call any more tools.",
-            self.max_turns
-        );
+        let max = self
+            .max_turns
+            .expect("only a limited conversation runs out of turns");
+        let budget =
+            format!("You have used your budget of {max} turns; you can't call any more tools.");
         if !self.exits.is_empty() {
             // `conclude` follows with its own instruction.
             return transcript.push(Message::user(budget)).await;

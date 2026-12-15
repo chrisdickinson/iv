@@ -87,7 +87,7 @@ profile echo {
             ],
         },
         exits: Vec::new(),
-        max_turns: 4,
+        max_turns: Some(4),
     }
     .build(services)
     .unwrap();
@@ -211,7 +211,7 @@ profile echo {
             ],
         },
         exits: Vec::new(),
-        max_turns: 4,
+        max_turns: Some(4),
     }
     .build(services)
     .unwrap();
@@ -332,7 +332,7 @@ profile echo {
             ],
         },
         exits: Vec::new(),
-        max_turns: 4,
+        max_turns: Some(4),
     }
     .build(services)
     .unwrap();
@@ -437,7 +437,7 @@ profile echo {
             ],
         },
         exits: Vec::new(),
-        max_turns: 4,
+        max_turns: Some(4),
     }
     .build(services)
     .unwrap();
