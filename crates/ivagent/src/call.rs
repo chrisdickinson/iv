@@ -28,20 +28,20 @@ pub const SUCCESS: &str = "success";
 pub const ERROR: &str = "error";
 
 /// The arguments of [`CALL`]: the tool, by its interface name, of a profile
-/// of a world.
+/// of a world instance.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CallArgs {
-    pub world: String,
+    pub instance: String,
     pub profile: String,
     pub tool: String,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum CallError {
-    #[error("unknown world `{0}`")]
-    UnknownWorld(String),
-    #[error("world `{world}` has no profile `{profile}`")]
-    UnknownProfile { world: String, profile: String },
+    #[error("unknown instance `{0}`")]
+    UnknownInstance(String),
+    #[error("instance `{instance}` has no profile `{profile}`")]
+    UnknownProfile { instance: String, profile: String },
     #[error("profile `{profile}` doesn't select a tool `{tool}`; it selects {selected}")]
     UnknownTool {
         profile: String,
@@ -103,18 +103,18 @@ impl Intrinsic for Call {
     }
 }
 
-/// Constructs [`CALL`] from the linked world's profile.
+/// Constructs [`CALL`] from the linked instance's profile.
 pub(crate) fn call(args: &Value, ctx: &LinkContext<'_>) -> anyhow::Result<Arc<dyn Intrinsic>> {
     let args: CallArgs = serde_json::from_value(args.clone())?;
     let world = ctx
-        .worlds
-        .get(&args.world)
-        .ok_or_else(|| CallError::UnknownWorld(args.world.clone()))?;
+        .instances
+        .get(&args.instance)
+        .ok_or_else(|| CallError::UnknownInstance(args.instance.clone()))?;
     let linked = world
         .profiles
         .get(&args.profile)
         .ok_or_else(|| CallError::UnknownProfile {
-            world: args.world.clone(),
+            instance: args.instance.clone(),
             profile: args.profile.clone(),
         })?;
     let (spec, implementation) = linked.tool(&args.tool).ok_or_else(|| {

@@ -7,8 +7,8 @@ use std::sync::Arc;
 use indexmap::IndexMap;
 use iv_tests::{ScriptedProvider, scratch};
 use ivagent::{
-    Capability, ConversationStore, Deployment, Layer, MemoryStore, ProviderBinding, ProviderPath,
-    Registry, Runtime, START, Selector, Services, WorldConfig,
+    Capability, ConversationStore, Deployment, InstanceConfig, Layer, MemoryStore, ProviderBinding,
+    ProviderPath, Registry, Runtime, START, Selector, Services,
 };
 use ivconfig::{Config, build};
 use ivcore::{CallOptions, CallOutcome, SessionId};
@@ -26,10 +26,18 @@ world w {
     profile code {
         interface "js"
         binding {
-            world "w"
+            instance "w"
         }
     }
 }
+instance w "w"
+world judge {
+    profile log {
+        interface "history"
+    }
+}
+instance judge "judge"
+
 agent coder {
     provider "main"
     using "w"
@@ -37,11 +45,7 @@ agent coder {
 }
 agent judge {
     provider "small"
-    world {
-        profile log {
-            interface "history"
-        }
-    }
+    using "judge"
     prompt "May `{{tool}}` run? Read the conversation first."
     exit allow {
         description "The call is safe and the user asked for it."
@@ -54,6 +58,7 @@ agent judge {
 patch classify {
     hook start {
         param world "string"
+        param instance "string"
         param profile "string"
         param interface "string"
         param tool "string"
@@ -114,9 +119,9 @@ fn link(
     ]);
     let worlds = IndexMap::from([(
         "w".to_owned(),
-        WorldConfig {
+        InstanceConfig {
             profiles: IndexMap::from([("sh".to_owned(), json!({"root": root}))]),
-            ..WorldConfig::default()
+            ..InstanceConfig::default()
         },
     )]);
     let store = Arc::new(MemoryStore::default());
@@ -133,7 +138,7 @@ fn link(
             registry: &registry,
             services: &services,
             providers: &providers,
-            worlds: &worlds,
+            instances: &worlds,
             root: &root,
         })
         .unwrap();

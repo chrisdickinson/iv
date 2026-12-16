@@ -182,14 +182,63 @@ pub struct Image {
     pub slots: IndexMap<String, Slot>,
     /// The interfaces the profiles use, `agent:<name>` ones included.
     pub interfaces: IndexMap<String, Interface>,
-    /// What agents can use: profiles, by world and then by name. Agents
-    /// that name the same world share it.
+    /// World definitions: profiles, by world and then by name. A world is
+    /// a type; agents and patches use its instances.
     pub worlds: IndexMap<String, IndexMap<String, ImageProfile>>,
+    /// Instances of the worlds, by name. Agents (`using`) and patches
+    /// (`instance=`) name an instance; those naming the same one share its
+    /// substrate.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub instances: IndexMap<String, ImageInstance>,
     pub agents: IndexMap<String, ImageAgent>,
     /// Patches the harness writes, by name. Their nodes may call tools of
     /// the worlds, and agents.
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub patches: IndexMap<String, PatchSpec>,
+}
+
+/// An instance of a world: the world it instantiates and how far it's
+/// shared.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ImageInstance {
+    pub world: String,
+    #[serde(default)]
+    pub scope: InstanceScope,
+}
+
+/// Who shares an instance, and so how long it lives: the frame or session
+/// that owns it is both.
+///
+/// Instances aren't minted per frame yet: without a factory, every instance
+/// is the runner's host, linked once, whatever its scope.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InstanceScope {
+    /// A new instance on every entry into an agent or patch using it,
+    /// nested entries included.
+    Call,
+    /// A new instance on the first entry; everything below that frame
+    /// inherits it.
+    #[default]
+    Tree,
+    /// One instance per session.
+    Session,
+    /// One instance for the runner's lifetime.
+    Runner,
+}
+
+impl FromStr for InstanceScope {
+    type Err = ();
+
+    fn from_str(s: &str) -> Result<Self, ()> {
+        Ok(match s {
+            "call" => Self::Call,
+            "tree" => Self::Tree,
+            "session" => Self::Session,
+            "runner" => Self::Runner,
+            _ => return Err(()),
+        })
+    }
 }
 
 /// A profile in an image: its interface, by name, what it selects, its
@@ -212,8 +261,9 @@ pub struct ImageProfile {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ImageAgent {
     pub slot: String,
+    /// The instance whose tools the agent holds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub world: Option<String>,
+    pub instance: Option<String>,
     pub patch: PatchSpec,
 }
 
@@ -221,7 +271,7 @@ impl From<&AgentSpec> for ImageAgent {
     fn from(spec: &AgentSpec) -> Self {
         Self {
             slot: spec.provider.clone(),
-            world: spec.world.clone(),
+            instance: spec.instance.clone(),
             patch: spec.patch(),
         }
     }
@@ -311,16 +361,16 @@ pub struct Deployment<'a> {
     pub services: &'a Services,
     /// Providers by the slot each fills.
     pub providers: &'a IndexMap<String, ProviderBinding>,
-    /// How the runner configures each world's profiles, by world.
-    pub worlds: &'a IndexMap<String, WorldConfig>,
+    /// How the runner configures each instance's profiles, by instance.
+    pub instances: &'a IndexMap<String, InstanceConfig>,
     /// The directory relative paths in profile config resolve against.
     pub root: &'a Path,
 }
 
-/// How a runner configures one world's profiles. A profile without config
-/// is configured with an empty object.
+/// How a runner configures one instance's profiles. A profile without
+/// config is configured with an empty object.
 #[derive(Clone, Default)]
-pub struct WorldConfig {
+pub struct InstanceConfig {
     /// Configuration by profile.
     pub profiles: IndexMap<String, Value>,
     /// Remotes implementing profiles, by profile, in place of the factory or
@@ -328,9 +378,9 @@ pub struct WorldConfig {
     pub implementations: IndexMap<String, Arc<dyn Remote>>,
 }
 
-impl fmt::Debug for WorldConfig {
+impl fmt::Debug for InstanceConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("WorldConfig")
+        f.debug_struct("InstanceConfig")
             .field("profiles", &self.profiles)
             .field(
                 "implementations",
@@ -398,12 +448,20 @@ pub enum LinkProblem {
         profile: String,
         interface: String,
     },
-    #[error("the runner configures world `{world}`, which the image doesn't have")]
-    UnknownWorld { world: String },
-    #[error("the runner configures profile `{profile}` in world `{world}`, which doesn't have it")]
-    UnknownProfile { world: String, profile: String },
-    #[error("world `{world}`: {source}")]
-    Profile { world: String, source: ProfileError },
+    #[error("instance `{instance}` instantiates world `{world}`, which the image doesn't have")]
+    MissingWorld { instance: String, world: String },
+    #[error("the runner configures instance `{instance}`, which the image doesn't have")]
+    UnknownInstance { instance: String },
+    #[error(
+        "the runner configures profile `{profile}` in instance `{instance}`, whose world doesn't \
+         have it"
+    )]
+    UnknownProfile { instance: String, profile: String },
+    #[error("instance `{instance}`: {source}")]
+    Profile {
+        instance: String,
+        source: ProfileError,
+    },
     #[error("agent `{agent}`: {source}")]
     Agent { agent: String, source: LinkError },
     #[error("patch `{patch}`: {source}")]
@@ -429,12 +487,12 @@ fn path_suffix(path: &ProviderPath) -> String {
 
 impl Image {
     /// Links the image: binds each slot to the deployment's provider and
-    /// checks its capabilities, configures each world's profiles and links
-    /// them to the implementation for their interface, then links each
+    /// checks its capabilities, configures each instance's profiles and
+    /// links them to the implementation for their interface, then links each
     /// agent. Agents call each other by name, through the `agent:<name>`
     /// interfaces, so they link in any order and may call each other in
     /// cycles. Then it links each patch. Every problem is collected; an
-    /// agent whose slot or world failed is skipped.
+    /// agent whose slot or instance failed is skipped.
     pub fn link(&self, deployment: Deployment<'_>) -> Result<Runtime, LinkFailure> {
         let image = self.hash();
         let mut problems = Vec::new();
@@ -458,7 +516,7 @@ impl Image {
             }
         }
 
-        problems.extend(self.unknown_config(deployment.worlds));
+        problems.extend(self.unknown_config(deployment.instances));
         let interfaces: IndexMap<&str, Arc<Interface>> = self
             .interfaces
             .iter()
@@ -472,10 +530,19 @@ impl Image {
         ));
         problems.extend(self.check_middleware(&deployment.services.middleware));
         let stack = Stack::new(&deployment.services.middleware, &agents);
-        let mut worlds = IndexMap::new();
-        let mut failed_worlds = HashSet::new();
-        for (world, world_profiles) in &self.worlds {
-            let config = deployment.worlds.get(world);
+        let mut instances = IndexMap::new();
+        let mut failed_instances = HashSet::new();
+        for (instance, image_instance) in &self.instances {
+            let world = &image_instance.world;
+            let Some(world_profiles) = self.worlds.get(world) else {
+                problems.push(LinkProblem::MissingWorld {
+                    instance: instance.clone(),
+                    world: world.clone(),
+                });
+                failed_instances.insert(instance.as_str());
+                continue;
+            };
+            let config = deployment.instances.get(instance);
             let mut profiles = IndexMap::new();
             for (profile, image_profile) in world_profiles {
                 let linked = match interfaces.get(image_profile.interface.as_str()) {
@@ -493,28 +560,28 @@ impl Image {
                         &agents,
                     )
                     .map_err(|source| LinkProblem::Profile {
-                        world: world.clone(),
+                        instance: instance.clone(),
                         source,
                     }),
                 };
                 match linked {
                     Ok(mut linked) => {
-                        linked.wrap(&stack, world);
+                        linked.wrap(&stack, world, instance);
                         profiles.insert(profile.clone(), linked);
                     }
                     Err(problem) => {
                         problems.push(problem);
-                        failed_worlds.insert(world.as_str());
+                        failed_instances.insert(instance.as_str());
                     }
                 }
             }
-            worlds.insert(world.clone(), LinkedWorld { profiles });
+            instances.insert(instance.clone(), LinkedWorld { profiles });
         }
 
         let ctx = LinkContext {
             services: deployment.services,
             providers: deployment.providers,
-            worlds: &worlds,
+            instances: &instances,
             agents: &agents,
             image: Some(image),
         };
@@ -522,9 +589,9 @@ impl Image {
         for (name, agent) in &self.agents {
             if failed_slots.contains(agent.slot.as_str())
                 || agent
-                    .world
+                    .instance
                     .as_deref()
-                    .is_some_and(|world| failed_worlds.contains(world))
+                    .is_some_and(|instance| failed_instances.contains(instance))
             {
                 continue;
             }
@@ -555,7 +622,7 @@ impl Image {
         }
         agents.fill(linked.clone());
         agents.fill_patches(patches.clone());
-        agents.fill_worlds(worlds.clone());
+        agents.fill_instances(instances.clone());
         let capabilities = linked
             .keys()
             .map(|name| {
@@ -594,6 +661,7 @@ impl Image {
             };
             let sample = Site {
                 world: String::new(),
+                instance: String::new(),
                 profile: String::new(),
                 interface: String::new(),
                 tool: String::new(),
@@ -602,8 +670,8 @@ impl Image {
                 Some(NodeSpec::Hook { schema }) => {
                     if let Err(error) = schema.validate(&intercept_input(&sample, json!({}))) {
                         problem(format!(
-                            "hook `{START}` can't take an intercepted call `{{world, profile, \
-                             interface, tool, arguments}}` ({error})"
+                            "hook `{START}` can't take an intercepted call `{{world, instance, \
+                             profile, interface, tool, arguments}}` ({error})"
                         ));
                     }
                 }
@@ -629,26 +697,30 @@ impl Image {
         problems
     }
 
-    /// Returns a problem for each world the runner configures that the
-    /// image doesn't have, and each profile it configures in a world that
-    /// doesn't have it.
-    fn unknown_config(&self, config: &IndexMap<String, WorldConfig>) -> Vec<LinkProblem> {
+    /// Returns a problem for each instance the runner configures that the
+    /// image doesn't have, and each profile it configures in an instance
+    /// whose world doesn't have it.
+    fn unknown_config(&self, config: &IndexMap<String, InstanceConfig>) -> Vec<LinkProblem> {
         let mut problems = Vec::new();
-        for (world, world_config) in config {
-            let Some(profiles) = self.worlds.get(world) else {
-                problems.push(LinkProblem::UnknownWorld {
-                    world: world.clone(),
+        for (instance, instance_config) in config {
+            let Some(image_instance) = self.instances.get(instance) else {
+                problems.push(LinkProblem::UnknownInstance {
+                    instance: instance.clone(),
                 });
                 continue;
             };
-            for profile in world_config
+            // A missing world is reported where the instance links.
+            let Some(profiles) = self.worlds.get(&image_instance.world) else {
+                continue;
+            };
+            for profile in instance_config
                 .profiles
                 .keys()
-                .chain(world_config.implementations.keys())
+                .chain(instance_config.implementations.keys())
             {
                 if !profiles.contains_key(profile) {
                     problems.push(LinkProblem::UnknownProfile {
-                        world: world.clone(),
+                        instance: instance.clone(),
                         profile: profile.clone(),
                     });
                 }
@@ -658,14 +730,14 @@ impl Image {
     }
 }
 
-/// Configures `profile` with its world's `config` and links it to the
-/// world's remote for it, if any, or else the registry's implementation of
-/// its interface.
+/// Configures `profile` with its instance's `config` and links it to the
+/// instance's remote for it, if any, or else the registry's implementation
+/// of its interface.
 fn link_profile(
     profile: &str,
     image_profile: &ImageProfile,
     interface: &Arc<Interface>,
-    config: Option<&WorldConfig>,
+    config: Option<&InstanceConfig>,
     deployment: &Deployment<'_>,
     agents: &Arc<Agents>,
 ) -> Result<Linked, ProfileError> {

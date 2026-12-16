@@ -44,7 +44,10 @@ pub const MIDDLEWARE_INTERFACE: &str = "middleware";
 /// Where an invocation is going.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Site {
+    /// The world the profile belongs to.
     pub world: String,
+    /// The instance of that world the call goes to.
+    pub instance: String,
     pub profile: String,
     pub interface: String,
     /// The tool's name in its interface, before any renaming.
@@ -78,7 +81,9 @@ pub trait Middleware: Send + Sync {
 /// Which invocations a layer covers. Unset fields match anything.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Selector {
+    /// A world, matching every instance of it.
     pub world: Option<String>,
+    pub instance: Option<String>,
     pub profile: Option<String>,
     pub interface: Option<String>,
     /// A tool's name in its interface.
@@ -90,6 +95,7 @@ impl Selector {
     pub fn matches(&self, site: &Site, caller: Caller) -> bool {
         let is = |want: &Option<String>, have: &str| want.as_deref().is_none_or(|w| w == have);
         is(&self.world, &site.world)
+            && is(&self.instance, &site.instance)
             && is(&self.profile, &site.profile)
             && is(&self.interface, &site.interface)
             && is(&self.tool, &site.tool)
@@ -155,6 +161,7 @@ impl Layer {
 pub fn intercept_input(site: &Site, arguments: Value) -> Value {
     json!({
         "world": site.world,
+        "instance": site.instance,
         "profile": site.profile,
         "interface": site.interface,
         "tool": site.tool,
@@ -527,5 +534,33 @@ struct CallTool {
 impl ToolImpl for CallTool {
     async fn invoke(&self, ctx: &ActionContext, arguments: Value) -> anyhow::Result<Value> {
         continue_call(&self.agents, ctx, &arguments).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_selectors_match_a_world_or_one_instance() {
+        let site = |instance: &str| Site {
+            world: "sandbox".into(),
+            instance: instance.into(),
+            profile: "shell".into(),
+            interface: "shell".into(),
+            tool: "bash".into(),
+        };
+        let world = Selector {
+            world: Some("sandbox".into()),
+            ..Selector::default()
+        };
+        let one = Selector {
+            instance: Some("box".into()),
+            ..Selector::default()
+        };
+        assert!(world.matches(&site("box"), Caller::Agent));
+        assert!(world.matches(&site("scratch"), Caller::Agent));
+        assert!(one.matches(&site("box"), Caller::Agent));
+        assert!(!one.matches(&site("scratch"), Caller::Agent));
     }
 }

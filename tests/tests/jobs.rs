@@ -70,7 +70,7 @@ fn agent(provider: Arc<ScriptedProvider>, build: Build) -> Agent {
             }],
         },
         exits: Vec::new(),
-        max_turns: 6,
+        max_turns: Some(6),
     }
 }
 
@@ -191,6 +191,7 @@ fn test_background_applies_to_agents_only() {
     let stack = Stack::new(&layers, &Arc::new(Agents::new(IndexMap::new())));
     let site = |interface: &str| Site {
         world: "w".to_owned(),
+        instance: "w".to_owned(),
         profile: "p".to_owned(),
         interface: interface.to_owned(),
         tool: "run".to_owned(),
@@ -297,7 +298,7 @@ async fn test_running_out_of_turns_cancels_open_jobs_as_ended() {
         Message::assistant("Out of turns; the build was cancelled."),
     ]));
     let mut builder = agent(provider.clone(), Build(Duration::from_secs(600)));
-    builder.max_turns = 1;
+    builder.max_turns = Some(1);
     let outcome = tokio::time::timeout(Duration::from_secs(5), run(builder))
         .await
         .expect("an open job doesn't hold the call past its budget");

@@ -8,8 +8,8 @@ use async_trait::async_trait;
 use indexmap::IndexMap;
 use iv_tests::{ScriptedProvider, scratch};
 use ivagent::{
-    Caller, Capability, Deployment, Layer, MemoryStore, Middleware, ProviderBinding, ProviderPath,
-    Registry, Runtime, START, Selector, Services, Site, ToolImpl, WorldConfig,
+    Caller, Capability, Deployment, InstanceConfig, Layer, MemoryStore, Middleware,
+    ProviderBinding, ProviderPath, Registry, Runtime, START, Selector, Services, Site, ToolImpl,
 };
 use ivconfig::{Config, build};
 use ivcore::{ActionContext, CallOptions, CallOutcome};
@@ -21,6 +21,7 @@ use tokio::sync::broadcast;
 const START_HOOK: &str = r#"
     hook start {
         param world "string"
+        param instance "string"
         param profile "string"
         param interface "string"
         param tool "string"
@@ -35,6 +36,7 @@ const TRUNCATE: &str = r##"
 patch truncate {
     hook start {
         param world "string"
+        param instance "string"
         param profile "string"
         param interface "string"
         param tool "string"
@@ -43,6 +45,7 @@ patch truncate {
     }
     script trim {
         param world "string"
+        param instance "string"
         param profile "string"
         param interface "string"
         param tool "string"
@@ -69,6 +72,7 @@ patch truncate {
 patch redirect {
     hook start {
         param world "string"
+        param instance "string"
         param profile "string"
         param interface "string"
         param tool "string"
@@ -77,6 +81,7 @@ patch redirect {
     }
     script swap {
         param world "string"
+        param instance "string"
         param profile "string"
         param interface "string"
         param tool "string"
@@ -115,6 +120,15 @@ world w {{
         except "write_file" "edit_file" "delete_file"
     }}
 }}
+instance w "w"
+world approver {{
+    profile files {{
+        interface "fs"
+        except "write_file" "edit_file" "delete_file"
+    }}
+}}
+instance approver "approver"
+
 agent reader {{
     provider "main"
     using "w"
@@ -122,12 +136,7 @@ agent reader {{
 }}
 agent approver {{
     provider "small"
-    world {{
-        profile files {{
-            interface "fs"
-            except "write_file" "edit_file" "delete_file"
-        }}
-    }}
+    using "approver"
     prompt "May `{{{{tool}}}}` run?"
     exit allow {{
         description "Allows the call."
@@ -142,7 +151,7 @@ patch read {{
         param path "string"
         out "call"
     }}
-    call call world="w" profile="files" tool="read_file" {{
+    call call instance="w" profile="files" tool="read_file" {{
         success "success"
         error "error"
     }}
@@ -271,9 +280,9 @@ fn link_with(
     let files = |world: &str| {
         (
             world.to_owned(),
-            WorldConfig {
+            InstanceConfig {
                 profiles: IndexMap::from([("files".to_owned(), json!({"root": root}))]),
-                ..WorldConfig::default()
+                ..InstanceConfig::default()
             },
         )
     };
@@ -291,7 +300,7 @@ fn link_with(
             registry: &registry,
             services: &services,
             providers: &providers,
-            worlds: &worlds,
+            instances: &worlds,
             root,
         })
         .unwrap()

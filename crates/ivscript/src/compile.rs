@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use crate::toolchain::Toolchain;
 
 /// Porffor's runtime root: bare specifiers resolve to `node/<name>.js` under
-/// it, which is how `iv:host` and `iv:<world>/<profile>` are found in the
+/// it, which is how `iv:host` and `iv:<instance>/<profile>` are found in the
 /// module map.
 const RUNTIME_ROOT: &str = "/@porffor-runtime";
 /// The script itself, linked as a user module, outside the runtime root,
@@ -92,7 +92,7 @@ impl Build {
 
 impl Toolchain {
     /// Compiles a script to Wasm, or returns what it was compiled to before.
-    /// `iv:<world>/<profile>` exports each profile's tools.
+    /// `iv:<instance>/<profile>` exports each profile's tools.
     pub fn compile(&self, source: &str, world: &World<'_>) -> anyhow::Result<Vec<u8>> {
         let modules = modules(source, world)?;
         let mut hash = Sha256::new();
@@ -214,7 +214,7 @@ pub fn call_name(profile: &str, tool: &str) -> String {
 
 /// Returns the module map Porffor's compiler reads: the script, with its
 /// default export bound to a name the entry runs, `iv:host`,
-/// `iv:middleware`, and `iv:<world>/<profile>` for each of `world`'s
+/// `iv:middleware`, and `iv:<instance>/<profile>` for each of `world`'s
 /// profiles.
 fn modules(source: &str, world: &World<'_>) -> Result<Value, CompileError> {
     const DEFAULT: &str = "export default";

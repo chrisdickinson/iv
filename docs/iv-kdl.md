@@ -1,0 +1,548 @@
+# iv.kdl
+
+<!-- keep this document alphabetized. -->
+
+`iv.kdl` says what the harness is. `ivcli build` turns it into an
+[**Image**](../taxonomy.md#image); [runner.kdl](runner-kdl.md) says where the
+image runs. Each entry below is one node, named by its path: `agent exit` is
+an `exit` inside an `agent`. Nodes that appear in several places (`param`,
+`returns`, text) have entries of their own.
+
+Anything about the deployment (provider kinds and keys, profile
+[**Configuration**](../taxonomy.md#configuration), the database, MCP
+servers) is the runner's, and iv.kdl refuses it with a pointer to
+runner.kdl.
+
+---
+
+## agent
+
+An [**Agent**](../taxonomy.md#agent): a model, a prompt, the instance whose
+tools it holds, and optionally exits. Agents call each other by name, through
+`agent "<name>"` profiles, so they may call each other in cycles; calls nest
+at most eight deep.
+
+```kdl
+agent researcher {
+    provider "main"
+    description "Answers a question by reading files in the workspace."
+    system "You are a research subagent. Be thorough but brief."
+    prompt "{{question}}"
+    using "research"
+    max_turns 24
+    exit report {
+        param answer "string"
+    }
+}
+```
+
+An agent's tools come from the [`instance`](#instance) it names with
+[`using`](#agent-using); the instance's [`world`](#world) is defined at the
+top level.
+
+---
+
+## agent description
+
+What the agent does, for callers: it's the description of the tool in the
+agent's generated interface, `agent:<name>`. [Text](#text).
+
+```kdl
+description "Answers a question by reading files in the workspace."
+```
+
+---
+
+## agent exit
+
+An [**Exit Requirement**](../taxonomy.md#exit-requirement): one way the agent
+concludes. Once the conversation quiesces, the model must name one exit with
+its arguments; the exit becomes a
+[**Terminal Action**](../taxonomy.md#terminal-action) of the agent's patch,
+and so one of its outputs. Children: `description` ([text](#text)) and
+[`param`](#param)s. An agent without exits has one output, `reply`
+(`{text}`).
+
+```kdl
+exit report {
+    description "Reports findings to the caller."
+    param answer "string" description="The answer, in a few sentences."
+    param sources "array" items="string"
+}
+```
+
+---
+
+## agent max_turns
+
+How many model turns the conversation may take: a positive integer, or
+`unlimited`, the default. Past the limit, a model still calling tools is
+told to wrap up by the [**Facilitator**](../taxonomy.md#facilitator): an
+agent with exits concludes, and one without replies without tools. Open
+[**Jobs**](../taxonomy.md#job) are cancelled first.
+
+```kdl
+max_turns 80
+max_turns unlimited
+```
+
+---
+
+## agent prompt
+
+The [**Prompt**](../taxonomy.md#prompt) template, rendered on every call:
+`{{path}}` substitutes a value of the agent's input, `{{.}}` the whole input.
+The agent's input schema is inferred from it, and every variant must infer
+the same one. `{{message}}` by default.
+
+```kdl
+prompt "Fix {{issue}} in {{repo}}."
+```
+
+---
+
+## agent provider
+
+The [**Provider**](../taxonomy.md#provider) slot the agent runs on: a
+top-level [`provider`](#provider), never a provider itself.
+
+```kdl
+provider "main"
+```
+
+---
+
+## agent system
+
+The system prompt. [Text](#text); empty by default.
+
+```kdl
+system """
+    You are iv, a terse, capable assistant.
+    """
+```
+
+---
+
+## agent using
+
+The [`instance`](#instance) whose tools the agent holds. Agents naming the
+same instance share its profiles and its
+[**Substrate**](../taxonomy.md#substrate). Without `using`, the agent has no
+tools but its exits.
+
+```kdl
+using "code"
+```
+
+---
+
+## default_agent
+
+The agent the TUI opens with. The first agent by default.
+
+```kdl
+default_agent "assistant"
+```
+
+---
+
+## instance
+
+An [**Instance**](../taxonomy.md#instance) of a world:
+`instance <name> "<world>"`. Agents (`using`), patches (`instance=`) and
+scripts (`iv:<instance>/<profile>`) name instances, never worlds; whatever
+names the same instance shares its substrate. Instance names are their own
+namespace, so an instance may share its world's name.
+
+`scope=` says who shares it, and so how long it lives: `"call"` (a new one
+on every entry into an agent or patch using it), `"tree"` (the default: a
+new one on the first entry, inherited below it), `"session"`, or
+`"runner"`. Without a [**Factory**](../taxonomy.md#factory) every instance is
+the runner's host, linked once, whatever its scope.
+
+```kdl
+instance code "code" scope="runner"
+instance box "sandbox"
+instance scratch "sandbox" scope="call"
+```
+
+---
+
+## interface
+
+An [**Interface**](../taxonomy.md#interface): named tool definitions, the
+instructions for using them, and the schemas of its profiles'
+[`binding`](#interface-binding) and [`config`](#interface-config). The
+prelude (`crates/ivconfig/src/std.kdl`) defines the built-in ones (`fs`,
+`command`, `shell`, `time`, `js`, `nvim`, `history`, `middleware`,
+`factory`); iv.kdl may define more, usually written by `ivcli import` from an
+MCP server. Each agent gets one, `agent:<name>`, generated by the build.
+
+```kdl
+interface voice {
+    tool transcribe {
+        description "Listens until the speaker pauses, then returns what they said."
+        param max_seconds "number" optional=#true
+        returns "object" {
+            param text "string"
+        }
+    }
+}
+```
+
+---
+
+## interface binding
+
+The schema of a profile's [**Binding**](../taxonomy.md#binding): build-time
+values given in iv.kdl and baked into the image. Its children are
+[`param`](#param)s. Model-facing text may substitute them as
+`{{binding.<key>}}`. A bare `binding` takes no keys.
+
+```kdl
+binding {
+    param allow "array" items="string" description="The prefixes a command must start with."
+}
+```
+
+---
+
+## interface config
+
+The schema of a profile's [**Configuration**](../taxonomy.md#configuration):
+link-time values the runner gives per instance. Its children are
+[`param`](#param)s; text can't substitute them. A bare `config` takes no
+keys; an interface without `config` takes any. A key is either binding or
+config, never both.
+
+```kdl
+config {
+    param root "string" optional=#true description="The directory the tools are confined to."
+}
+```
+
+---
+
+## interface instructions
+
+[Text](#text) telling the model how to use the interface's tools, added to
+the [**Context**](../taxonomy.md#context) of every agent holding one of its
+profiles. It may substitute `{{tool.<name>}}` (a selected tool's name, after
+renaming) and `{{binding.<key>}}`.
+
+```kdl
+instructions "`{{tool.run}}` runs a command. Allowed: {{binding.allow | code | join}}."
+```
+
+---
+
+## interface tool
+
+A [**Tool Definition**](../taxonomy.md#tool-definition): `description`
+([text](#text)), its own `instructions` (included only when a profile
+selects the tool), [`param`](#param)s, and what it [`returns`](#returns)
+(any value when undeclared). An implementation must accept every argument
+the definition allows, and return only what it declares.
+
+```kdl
+tool read_file {
+    description "Reads a file."
+    param path "string" description="A path relative to the root."
+    returns "string"
+}
+```
+
+---
+
+## param
+
+A [**Parameter**](../taxonomy.md#parameter): a name, a type, and optionally
+`description=` (or a `description` child, with variants), `optional=#true`,
+and `items=` for an array. Types are `"string"`, `"integer"`, `"number"`,
+`"boolean"`, `"array"`, `"object"` (with `param` children; closed unless
+`open=#true`), `"enum"` (with `value` children), and `"any"`. Used by tools,
+exits, hooks, terminals, scripts, bindings and configs.
+
+```kdl
+param mode "enum" {
+    value "fast"
+    value "slow"
+}
+param sources "array" items="string" optional=#true
+param entries "array" items="object" {
+    param path "string"
+}
+```
+
+---
+
+## patch
+
+A [**Patch**](../taxonomy.md#patch) the harness writes: nodes wired together
+without a model choosing the order. Each node lists its
+[**Outputs**](../taxonomy.md#output) as children, each naming the nodes it
+goes to (`success "ask"`; several names start a thread for each). A patch's
+hooks are its inputs and its terminals its outputs. Run one with
+`ivcli call <patch> '<input>'`, from a runner `trigger`, or as an
+intercept.
+
+```kdl
+patch outline {
+    hook start {
+        param path "string"
+        out "read"
+    }
+    call read instance="code" profile="workspace" tool="read_file" {
+        success "done"
+        error "failed"
+    }
+    terminal done {
+        returns "string"
+    }
+    terminal failed {
+        param error "string"
+    }
+}
+```
+
+---
+
+## patch agent
+
+Runs an agent's internal patch: `agent <id> "<agent>"`. Its outputs are the
+agent's exits, or `reply`.
+
+```kdl
+agent research "researcher" {
+    report "success"
+}
+```
+
+---
+
+## patch call
+
+A [**Call Action**](../taxonomy.md#call-action): calls one tool of an
+instance's profile, by its interface name, with no model in the loop. Its
+input is the tool's parameters. Outputs: `success` (the tool's result) and
+`error` (`{error}`).
+
+```kdl
+call read instance="code" profile="workspace" tool="read_file" {
+    success "ask"
+    error "error"
+}
+```
+
+---
+
+## patch hook
+
+A [**Hook**](../taxonomy.md#hook): an entry point, with [`param`](#param)s
+for its input. Output: `out`. An intercept's patch has a hook `start` taking
+`{world, instance, profile, interface, tool, arguments}`.
+
+```kdl
+hook start {
+    param path "string"
+    out "read"
+}
+```
+
+---
+
+## patch next
+
+Inside an intercept's patch: continues the intercepted call, to the next
+intercept and finally the tool, with its input's `arguments` or the original
+ones. Outputs: `success` and `error`. See
+[**Middleware**](../taxonomy.md#middleware).
+
+```kdl
+next next {
+    success "success"
+    error "error"
+}
+```
+
+---
+
+## patch render
+
+Renders a template per `field` into an object of strings. Output: `out`.
+
+```kdl
+render ask {
+    field question "Outline this file:\n\n{{.}}"
+    out "research"
+}
+```
+
+---
+
+## patch script
+
+Runs JavaScript, compiled to Wasm when the image links. `source` is an ES
+module whose default export takes the input ([`param`](#param)s) and
+returns the result ([`returns`](#returns)). With `instance=`, it imports
+that instance's tools from `iv:<instance>/<profile>`; inside an intercept,
+`next` and `invocation` from `iv:middleware`. Outputs: `success` and `error`.
+
+```kdl
+script count instance="code" {
+    param path "string"
+    returns "object" {
+        param lines "integer"
+    }
+    source #"""
+        import { read_file } from "iv:code/workspace";
+        export default async ({ path }) => ({ lines: (await read_file({ path })).split("\n").length });
+        """#
+    success "done"
+    error "failed"
+}
+```
+
+---
+
+## patch select
+
+A [**Select Action**](../taxonomy.md#select-action): continues with the
+first thread to arrive, cancelling the rest. Output: `out`.
+
+```kdl
+select first {
+    out "done"
+}
+```
+
+---
+
+## patch terminal
+
+A [**Terminal Action**](../taxonomy.md#terminal-action): an exit of the
+patch, with [`param`](#param)s, or [`returns`](#returns) for any one type.
+The first thread to reach a terminal ends the call.
+
+```kdl
+terminal success {
+    param answer "string"
+}
+```
+
+---
+
+## patch wait
+
+A [**Wait Action**](../taxonomy.md#wait-action): continues once every
+thread has arrived, with a list of `{edge, data}`. Output: `out`.
+
+```kdl
+wait all {
+    out "summarize"
+}
+```
+
+---
+
+## provider
+
+A provider slot: what an agent runs on, filled by a runner's
+[`provider`](runner-kdl.md#provider). The build adds what its agents imply
+(`tools`, and `structured_output` for agents with exits);
+`capabilities` may require more: `image`, or `context_size_request <tokens>`.
+
+```kdl
+provider main
+provider vision {
+    capabilities "image" context_size_request=32768
+}
+```
+
+---
+
+## returns
+
+What a tool, script or terminal returns: a [`param`](#param)'s type and
+children without a name.
+
+```kdl
+returns "object" {
+    param text "string"
+}
+```
+
+---
+
+## text
+
+Any model-facing string (`system`, `prompt`, descriptions, instructions) is
+[**Text**](../taxonomy.md#text): plain, or with children keyed by provider
+path. The longest key that's a prefix of the slot's provider path wins; the
+argument is the fallback.
+
+```kdl
+system "Be brief." {
+    anthropic "Be brief, and think before calling tools."
+}
+```
+
+---
+
+## world
+
+A [**World**](../taxonomy.md#world): a type, made of
+[`profile`](#world-profile)s and [`agent`](#world-agent) subagents. Agents
+and patches use its [`instance`](#instance)s, never the world itself, and a
+world no instance names fails the build.
+
+```kdl
+world sandbox {
+    profile workspace {
+        interface "fs"
+    }
+    profile shell
+    agent "researcher"
+}
+```
+
+---
+
+## world agent
+
+A [**Subagent**](../taxonomy.md#subagent): a profile of the agent's
+generated interface, whose one tool, named after the agent, calls it.
+`as=` renames that tool.
+
+```kdl
+agent "researcher" as="ask"
+```
+
+---
+
+## world profile
+
+A [**Tool Profile**](../taxonomy.md#tool-profile): an interface (by default,
+the one named like the profile), the tools it selects, its binding, and how
+it renames them. The runner configures it per instance.
+
+- `interface "<name>"`
+- `only "<tool>" …` or `except "<tool>" …`
+- `as "deps_*"` (a pattern with one `*`), or `as "<name>"` for a single tool
+- `binding { … }`: values for the interface's [`binding`](#interface-binding)
+
+```kdl
+profile deps {
+    interface "fs"
+    only "list_dir" "read_file" "search"
+    as "deps_*"
+}
+profile cargo {
+    interface "command"
+    binding {
+        allow "cargo check"
+        allow "cargo test"
+    }
+}
+```

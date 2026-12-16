@@ -1,5 +1,5 @@
 // iv.kdl: what the harness is. `ivcli build` turns it into an image. Where
-// it runs (the providers, the database, each world's profile config, and the
+// it runs (the providers, the database, each instance's profile config, and the
 // directory relative paths resolve against) lives in runner.kdl.
 
 default_agent "assistant"
@@ -12,14 +12,16 @@ default_agent "assistant"
 provider main
 
 // MARK: Worlds
-// A world is what an agent can call: profiles, each naming an interface.
-// `fs`, `command`, `time` and `nvim` come from the prelude
-// (crates/ivconfig/src/std.kdl); each agent also gets one, `agent:<name>`,
-// whose one tool calls it (`agent "<name>"` is short for a profile of it).
-// A profile's `binding` is baked into the image, and model-facing text may
-// use it; its config (e.g. `root`, which defaults to the runner's root) is
-// the runner's, per world. Agents name a world with `using`, so they can
-// share one, or hold their own inline `world { }`, named after the agent.
+// A world is a type: profiles, each naming an interface. `fs`, `command`,
+// `time` and `nvim` come from the prelude (crates/ivconfig/src/std.kdl);
+// each agent also gets one, `agent:<name>`, whose one tool calls it
+// (`agent "<name>"` is short for a profile of it). A profile's `binding` is
+// baked into the image, and model-facing text may use it; its config (e.g.
+// `root`, which defaults to the runner's root) is the runner's, per
+// instance.
+//
+// Agents and patches never name a world, only an instance of one: see
+// MARK: Instances.
 
 world code {
     // A profile's interface defaults to its name.
@@ -89,6 +91,29 @@ world voice {
     }
 }
 
+// The workspace, read-only, for the researcher. The fs implementation isn't
+// asked for the excluded tools, so it never builds them.
+world research {
+    profile reader {
+        interface "fs"
+        except "write_file" "edit_file" "delete_file"
+    }
+}
+
+// MARK: Instances
+// `instance <name> "<world>"` instantiates a world. Agents name an instance
+// with `using`, patches with `instance=`, and scripts import its tools from
+// `iv:<instance>/<profile>`; whatever names the same instance shares its
+// substrate, so a file one of its profiles writes, another reads. `scope=`
+// says who shares it: "call" (a new one on every entry into an agent or
+// patch using it), "tree" (the default: a new one on the first entry,
+// inherited below it), "session", or "runner". Without a factory in
+// runner.kdl, every instance is the runner's own machine.
+
+instance code "code" scope="runner"
+instance research "research"
+instance voice "voice" scope="runner"
+
 // MARK: Agents
 // Agents call each other by name, so they may call each other in cycles,
 // themselves included.
@@ -125,14 +150,7 @@ agent researcher {
             files in the workspace. Be thorough but brief.
         """
     prompt "{{question}}"
-    world {
-        // The workspace, read-only. The fs implementation isn't asked for
-        // the excluded tools, so it never builds them.
-        profile reader {
-            interface "fs"
-            except "write_file" "edit_file" "delete_file"
-        }
-    }
+    using "research"
     max_turns 24
 
     exit report {
@@ -152,9 +170,9 @@ agent researcher {
 //         param path "string"
 //         out "read"
 //     }
-//     // Calls one tool of a world's profile; `success` carries what the
+//     // Calls one tool of an instance's profile; `success` carries what the
 //     // interface says it returns.
-//     call read world="code" profile="workspace" tool="read_file" {
+//     call read instance="code" profile="workspace" tool="read_file" {
 //         success "ask"
 //         error "error"
 //     }
@@ -178,8 +196,8 @@ agent researcher {
 //
 // A `script` node runs JavaScript, compiled to Wasm when the image links
 // (build the toolchain once with `just script-toolchain`). Its default export
-// takes the input, and its world's tools are imports from
-// `iv:<world>/<profile>`, a module per profile. What
+// takes the input, and its instance's tools are imports from
+// `iv:<instance>/<profile>`, a module per profile. What
 // it returns leaves on `success`, checked against `returns`; what it throws,
 // on `error`:
 //
@@ -188,7 +206,7 @@ agent researcher {
 //         param path "string"
 //         out "count"
 //     }
-//     script count world="code" {
+//     script count instance="code" {
 //         param path "string"
 //         returns "object" {
 //             param lines "integer"
@@ -222,6 +240,7 @@ agent researcher {
 // patch approve {
 //     hook start {
 //         param world "string"
+//         param instance "string"
 //         param profile "string"
 //         param interface "string"
 //         param tool "string"
@@ -229,7 +248,7 @@ agent researcher {
 //         out "ask"
 //     }
 //     render ask {
-//         field tool "`{{tool}}` of `{{profile}}` in `{{world}}`"
+//         field tool "`{{tool}}` of `{{profile}}` in `{{instance}}`"
 //         out "approver"
 //     }
 //     agent approver "approver" {
@@ -261,6 +280,7 @@ agent researcher {
 // patch truncate {
 //     hook start {
 //         param world "string"
+//         param instance "string"
 //         param profile "string"
 //         param interface "string"
 //         param tool "string"
@@ -269,6 +289,7 @@ agent researcher {
 //     }
 //     script trim {
 //         param world "string"
+//         param instance "string"
 //         param profile "string"
 //         param interface "string"
 //         param tool "string"
@@ -303,7 +324,7 @@ patch voice {
     render options {
         out "listen"
     }
-    call listen world="voice" profile="mic" tool="transcribe" {
+    call listen instance="voice" profile="mic" tool="transcribe" {
         success "success"
         error "error"
     }
@@ -325,7 +346,7 @@ patch voice_stop {
     render options {
         out "stop"
     }
-    call stop world="voice" profile="mic" tool="stop" {
+    call stop instance="voice" profile="mic" tool="stop" {
         success "success"
         error "error"
     }

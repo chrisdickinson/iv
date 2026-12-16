@@ -1,5 +1,9 @@
 # taxonomy
 
+The definition languages have references of their own:
+[iv.kdl](docs/iv-kdl.md) (what the harness is) and
+[runner.kdl](docs/runner-kdl.md) (where it runs).
+
 <!-- keep this document alphabetized. -->
 
 ## Action
@@ -222,8 +226,9 @@ before, without executing.
 
 ## Call Action
 
-An **Intrinsic** that invokes one tool of a **World**'s **Tool Profile**
-directly, with no model in the loop. It names the world, the profile, and the
+An **Intrinsic** that invokes one tool of a **Tool Profile** of a world
+**Instance** directly, with no model in the loop. It names the instance, the
+profile, and the
 tool by its **Interface** name, before any renaming; the profile must select
 it. Its input schema is the tool's parameters, so the edges into it are
 checked when the patch is built.
@@ -250,7 +255,8 @@ gate). Compare to **Router Action**.
 ## Configuration
 
 The link-time half of a **Tool Profile**'s parameters: values a **Runner**
-supplies in `runner.kdl` (`profile <name> { }`), checked against the
+supplies in `runner.kdl` (`instance <name> { profile <name> { } }`), per
+**Instance**, checked against the
 **Interface**'s config schema when it **Link**s the **Image**. They describe
 where the harness runs, such as the directory an `fs` profile is confined to.
 Text can't substitute them. An interface declares each key as either
@@ -326,10 +332,38 @@ provider, then intercepts returned messages to handle tool use. Checks each
 tool call's arguments against the tool's parameters, invokes tools from an
 attached world binding, then sends tool result messages back to the provider.
 Unknown tools, invalid arguments, denied calls, and failed invocations are all
-sent back as error results; none of them fails the Facilitator. A conversation
-that does not quiesce within a turn limit does fail it.
+sent back as error results; none of them fails the Facilitator. Turns are
+unlimited unless the agent sets `max_turns`; past it, a model still calling
+tools is told to wrap up: an agent with exits concludes, and one without
+replies without tools.
 
 Intercepts reach it as **Middleware** linked into its world binding.
+
+---
+
+## Factory
+
+What makes and disposes of an **Instance**'s **Substrate**: a VM, a
+container, a cloud machine, or a clone of a directory. A factory is a
+**Tool Profile** of the prelude's `factory` interface, so it may be
+built in, an **MCP Server**, or an agent, and **Middleware** sees its calls.
+Its tools:
+
+- `request {instance, world}` → `{handle}`: starts making the instance and
+  returns quickly. The harness mints `instance` and records it first, so a
+  crash between the two leaves something `dispose` can find.
+- `ready {instance, handle}` → `{servers}`: waits until the instance can be
+  reached, and says how, as MCP servers by profile. The harness attaches the
+  instance's profiles to them.
+- `dispose {instance, handle}`: releases it. It accepts an instance it
+  doesn't know, so the harness may retry it, and sweep after a crash.
+
+The interface declares no **Configuration**: each implementation takes its
+own. Optional abilities, such as forking an instance from another, would be
+a second interface a factory may also implement.
+
+Not yet wired: a **Runner** names no factory, and every instance is the
+host.
 
 ---
 
@@ -370,7 +404,7 @@ A harness as data, built from `iv.kdl`: provider slots with their
 requirements, the interfaces its profiles use, its profiles with their
 **Binding**s, and its agents' patches. Everything external is an **Import**. An image is JSON with a format
 version and the SHA-256 of its content, which names it; a **Runner** checks
-both before linking it.
+both before linking it. See the [iv.kdl reference](docs/iv-kdl.md).
 
 ---
 
@@ -391,6 +425,33 @@ provider for the next message, putting each thing the user said in order,
 and the jobs that ended between them as one notice. A conversation doesn't
 quiesce while its inbox holds anything or a job is open; it idles until
 something arrives.
+
+---
+
+## Instance
+
+A named instance of a **World**: `instance <name> "<world>"`. Agents
+(`using`) and patches (`instance=`) name instances, never worlds; scripts
+import an instance's tools from `iv:<instance>/<profile>`. Whatever names
+the same instance shares its **Substrate**, so a file one of its profiles
+writes, another reads; two instances of one world don't share. The
+**Runner** configures each instance's profiles apart, and may implement one
+with an MCP server.
+
+Its scope says who shares it, and so how long it lives: the frame or
+session that owns it is both.
+
+- `call`: a new instance on every entry into an agent or patch using it,
+  nested entries included.
+- `tree` (the default): a new instance on the first entry; every frame below
+  it inherits it.
+- `session`: one per **Session**.
+- `runner`: one for the runner's lifetime.
+
+Without a **Factory**, an instance is the host the runner runs on, and its
+profiles are linked once, whatever its scope. See
+[`instance` in iv.kdl](docs/iv-kdl.md#instance) and
+[in runner.kdl](docs/runner-kdl.md#instance).
 
 ---
 
@@ -420,7 +481,7 @@ activated. The Facilitator and the **Call Action** are intrinsics.
 A patch that is data names its intrinsics, e.g. `iv:render`,
 `iv:facilitator`, and `iv:call`, with their arguments as JSON. Linking looks
 each name up in a registry and constructs the intrinsic from its arguments
-and what it links against: providers and linked **Worlds**.
+and what it links against: providers and linked **Instances**.
 
 ---
 
@@ -452,8 +513,8 @@ concludes.
 ## Link
 
 Resolving an **Image**'s imports when a **Runner** starts: binding each slot
-to a provider and checking its capabilities, building each world's profiles,
-with the runner's **Configuration** for each, using the implementation
+to a provider and checking its capabilities, building each **Instance**'s
+profiles, with the runner's **Configuration** for each, using the implementation
 registered for its interface and checking that it satisfies the interface,
 then constructing each agent's intrinsics. Agents call each other by name, so
 they link in any order. Link collects every failure; any failure means the
@@ -489,15 +550,16 @@ conversation.
 ## Middleware
 
 Patches the **Runner** puts between an image's declared tools and their
-implementations. An `intercept` selects invocations (`world=`, `profile=`,
-`interface=`, `tool=`, and `caller=`, "agent" or "patch"; unset matches
+implementations. An `intercept` selects invocations (`world=`, matching
+every instance of a world, `instance=`, `profile=`, `interface=`, `tool=`,
+and `caller=`, "agent" or "patch"; unset matches
 anything) and `invoke=`s a patch of the image instead of the tool. **Link**
 wraps each profile's implementations in the intercepts covering them, so a
 Facilitator and a **Call Action** see the same stack; intercepts wrap in the
 order the runner lists them, outermost first.
 
-The patch's `start` hook receives `{world, profile, interface, tool,
-arguments}`. Its terminals are `success` and `error`, like a **Call Action**'s outputs: whatever reaches `success`
+The patch's `start` hook receives `{world, instance, profile, interface,
+tool, arguments}`. Its terminals are `success` and `error`, like a **Call Action**'s outputs: whatever reaches `success`
 is the tool's result, and reaching `error` (`{error}`) fails the invocation,
 as does exhaustion or a failed action. Inside, a `next` node continues the
 intercepted call, to the next intercept and finally the tool, with its
@@ -564,7 +626,8 @@ with `param` schemas; `call`, a **Call Action**; `render`, an **Intrinsic**
 (`iv:object`) that renders a template per `field` into an object of strings;
 `agent <id> "<agent>"`, the agent's internal patch, whose outputs are its
 exits; and the joins `wait` and `select`. Edges are type-checked when the
-image is linked.
+image is linked. Each node kind is described in the
+[iv.kdl reference](docs/iv-kdl.md#patch).
 
 ---
 
@@ -618,7 +681,8 @@ Unlike a **Conditional Action**, a Router always emits.
 The process that links an **Image** and runs root frames. It owns everything
 tied to a deployment (`runner.kdl`): the provider filling each slot, each
 profile's **Configuration**, its **Middleware**, the database, credentials,
-and the directory relative profile paths resolve against.
+and the directory relative profile paths resolve against. See the
+[runner.kdl reference](docs/runner-kdl.md).
 
 ---
 
@@ -678,7 +742,8 @@ and "write" tool. If both take path arguments and both implementations share
 a substrate, a "read" invocation may be able to see the contents of a "write"
 invocation. If they are on different substrates, they will not.
 
-Typically, a tool profile will execute in a common substrate.
+Typically, a tool profile will execute in a common substrate. The profiles
+of one **Instance** share one; a **Factory** makes it.
 
 ---
 
@@ -776,7 +841,8 @@ A set of tools provided as a bundle, usually sharing a single **Substrate**. A
 profile belongs to a **World**. It names an **Interface** (by default, the
 interface named like the profile), selects some or all of its tools, gives its
 **Binding**, and may rename its tools (`as "deps_*"`, or `as "ask"` for a
-single tool); the **Runner** supplies its **Configuration** for its world. Its
+single tool); the **Runner** supplies its **Configuration** for each
+**Instance** of its world. Its
 implementation builds only the selected tools. A profile of an agent's
 interface makes that agent a subagent; `agent "<name>"` is short for one.
 
@@ -821,13 +887,13 @@ patch.
 ## World
 
 A union of several tool profiles, including their instructions for use,
-which forms a contract held by an Agent. Worlds are named: an agent names the
-one it uses (`using`), or holds its own (an inline `world { }`, named after
-the agent unless named). Agents that use the same world share it: its
-profiles are linked once, so they share implementations and attachments. The
-**Runner** configures a world's profiles, and may implement one with an MCP
-server, so two worlds can use the same interface with different
-configuration, and an agent can be swapped for a remote service.
+which forms a contract held by an Agent. A world is a type: agents and
+patches use its **Instances**, never the world itself, and a world no
+instance names fails the build. Agents that name the same instance share
+it: its profiles are linked once, so they share implementations and
+attachments. The **Runner** configures each instance's profiles, and may
+implement one with an MCP server, so two instances of a world can have
+different configuration, and an agent can be swapped for a remote service.
 
 Agents present the World Spec as a list of tools available to the provider
 when driving a conversation loop. The agent will combine tool implementations

@@ -9,9 +9,9 @@ use serde::{Deserialize, Serialize};
 /// The intrinsic that runs a script.
 pub const SCRIPT: &str = "iv:script";
 
-/// The arguments of [`SCRIPT`]: the script's source, the world whose
-/// profiles' tools it may import (`import { read_file } from
-/// "iv:<world>/<profile>"`), and its input and return types. Inside an
+/// The arguments of [`SCRIPT`]: the script's source, the world instance
+/// whose profiles' tools it may import (`import { read_file } from
+/// "iv:<instance>/<profile>"`), and its input and return types. Inside an
 /// intercepting patch, it may also import `next` and `invocation` from
 /// `iv:middleware`.
 ///
@@ -21,7 +21,7 @@ pub const SCRIPT: &str = "iv:script";
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ScriptArgs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub world: Option<String>,
+    pub instance: Option<String>,
     pub source: String,
     pub input: Schema,
     pub returns: Schema,
