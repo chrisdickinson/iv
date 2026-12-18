@@ -177,8 +177,8 @@ without a model choosing the order. Each node lists its
 goes to (`success "ask"`; several names start a thread for each). A patch's
 hooks are its inputs and its terminals its outputs. Agents are its nodes
 ([`agent`](#patch-agent)). Run one with `ivcli call <patch> '<input>'`, in
-the TUI, from a runner `trigger`, from a world's [`patch`](#world-patch)
-profile, or as an intercept.
+the TUI, from a runner `trigger`, through a [`profile`](#world-profile) of
+its interface, `patch:<name>`, or as an intercept.
 
 ```kdl
 patch outline {
@@ -230,8 +230,9 @@ patch outline {
 }
 ```
 
-Patches call each other through `patch "<name>"` profiles, so they may call
-each other in cycles; calls nest at most eight deep.
+Patches call each other through profiles of their interfaces, `profile
+<name> "patch:<name>"`, so they may call each other in cycles; calls nest at
+most eight deep.
 
 An agent's tools come from the [`instance`](#instance) it names with
 [`using`](#patch-agent-using); the instance's [`world`](#world) is defined at
@@ -508,59 +509,46 @@ system "Be brief." {
 ## world
 
 A [**World**](../taxonomy.md#world): a type, made of
-[`profile`](#world-profile)s and [`patch`](#world-patch) subagents. Agents
+[`profile`](#world-profile)s, a patch's among them. Agents
 and patches use its [`instance`](#instance)s, never the world itself, and a
 world no instance names fails the build.
 
 ```kdl
 world sandbox {
-    profile workspace {
-        interface "fs"
-    }
+    profile workspace "fs"
     profile shell
-    patch "researcher" as="researcher"
+    profile researcher "patch:researcher"
 }
-```
-
----
-
-## world patch
-
-A [**Subagent**](../taxonomy.md#subagent): a profile of the patch's
-generated interface, `patch:<name>`. It has a tool per hook, named after the
-hook, which calls the patch through it and returns `{terminal, output}`.
-`as=` renames the tools: a name for a patch of one hook, or a pattern such as
-`"research_*"`. To pick some of a patch's hooks, write a
-[`profile`](#world-profile) of `patch:<name>` with `only`.
-
-```kdl
-patch "researcher" as="ask"
 ```
 
 ---
 
 ## world profile
 
-A [**Tool Profile**](../taxonomy.md#tool-profile): an interface (by default,
-the one named like the profile), the tools it selects, its binding, and how
-it renames them. The runner configures it per instance.
+A [**Tool Profile**](../taxonomy.md#tool-profile): `profile <name>
+"<interface>"`, the interface defaulting to the one named like the profile;
+the tools it selects, its binding, and how it renames them. The runner
+configures it per instance.
 
-- `interface "<name>"`
+A profile of a patch's generated interface, `patch:<name>`, makes it a
+[**Subagent**](../taxonomy.md#subagent): it has a tool per hook, named after
+the hook, which calls the patch and returns `{terminal, output}`. Name hooks
+for what they do (`hook research`), and the model sees that name.
+
 - `only "<tool>" …` or `except "<tool>" …`
 - `as "deps_*"` (a pattern with one `*`), or `as "<name>"` for a single tool
 - `binding { … }`: values for the interface's [`binding`](#interface-binding)
 
 ```kdl
-profile deps {
-    interface "fs"
+profile deps "fs" {
     only "list_dir" "read_file" "search"
     as "deps_*"
 }
-profile cargo {
-    interface "command"
+profile cargo "command" {
     binding {
         allow "cargo check"
         allow "cargo test"
     }
 }
+profile researcher "patch:researcher"
 ```

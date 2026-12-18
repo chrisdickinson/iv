@@ -861,8 +861,8 @@ interface named like the profile), selects some or all of its tools, gives its
 single tool); the **Runner** supplies its **Configuration** for each
 **Instance** of its world. Its
 implementation builds only the selected tools. A profile of a patch's
-interface makes the patch's agents subagents; `patch "<name>"` is short for
-one.
+interface (`profile researcher "patch:researcher"`) makes the patch's
+agents subagents.
 
 ---
 

@@ -105,15 +105,13 @@ fn harness() -> String {
 provider main
 provider small
 world w {{
-    profile files {{
-        interface "fs"
+    profile files "fs" {{
         except "write_file" "edit_file" "delete_file"
     }}
 }}
 instance w "w"
 world approver {{
-    profile files {{
-        interface "fs"
+    profile files "fs" {{
         except "write_file" "edit_file" "delete_file"
     }}
 }}

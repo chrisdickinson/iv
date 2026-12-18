@@ -40,9 +40,7 @@ interface echoer {
     }
 }
 world w {
-profile echo {
-    interface "echoer"
-}
+profile echo "echoer"
 }
 "#,
         Path::new("iv.kdl"),
@@ -164,9 +162,7 @@ interface echoer {
     }
 }
 world w {
-profile echo {
-    interface "echoer"
-}
+profile echo "echoer"
 }
 "#,
         Path::new("iv.kdl"),
@@ -276,9 +272,7 @@ interface echoer {
     }
 }
 world w {
-profile echo {
-    interface "echoer"
-}
+profile echo "echoer"
 }
 "#,
         Path::new("iv.kdl"),
@@ -389,9 +383,7 @@ interface echoer {
     }
 }
 world w {
-profile echo {
-    interface "echoer"
-}
+profile echo "echoer"
 }
 "#,
         Path::new("iv.kdl"),

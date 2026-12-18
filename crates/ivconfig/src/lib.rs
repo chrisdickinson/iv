@@ -721,8 +721,7 @@ interface runner {
     }
 }
 world a {
-    profile runner {
-        interface "runner"
+    profile runner "runner" {
         binding {
             allow "ls"
         }
@@ -794,9 +793,7 @@ interface issues {
 }
 provider local
 world a {
-    profile tracker {
-        interface "issues"
-    }
+    profile tracker "issues"
 }
 instance a "a"
 
@@ -854,8 +851,7 @@ provider local {
         let config = Config::parse(
             r#"
 world w {
-    profile reader {
-        interface "fs"
+    profile reader "fs" {
         except "write_file" "edit_file" "delete_file"
     }
 }
@@ -885,8 +881,7 @@ world w {
         let config = Config::parse(
             r#"
 world w {
-    profile deps {
-        interface "fs"
+    profile deps "fs" {
         only "list_dir" "read_file" "search"
         as "deps_*"
     }
@@ -920,9 +915,7 @@ world w {
         let config = Config::parse(
             r#"
 world w {
-    profile workspace {
-        interface "fs"
-    }
+    profile workspace "fs"
 }
 "#,
             Path::new("iv.kdl"),
@@ -951,8 +944,7 @@ world w {
         let config = Config::parse(
             r#"
 world w {
-    profile cargo {
-        interface "command"
+    profile cargo "command" {
         binding {
             allow "cargo check"
             allow "cargo test"
@@ -985,8 +977,7 @@ world w {
         let error = Config::parse(
             r#"
 world a {
-    profile deps {
-        interface "fs"
+    profile deps "fs" {
         as "*_*"
     }
 }
@@ -1012,7 +1003,7 @@ patch a {
         .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "parsing `iv.kdl`: line 5: world `a` profile `deps`: rename `*_*` must be a name, or \
+            "parsing `iv.kdl`: line 4: world `a` profile `deps`: rename `*_*` must be a name, or \
              a pattern with one `*`"
         );
     }
@@ -1022,12 +1013,11 @@ patch a {
         let config = Config::parse(
             r#"
 world a {
-    profile deps {
-        interface "fs"
+    profile deps "fs" {
         only "read_file" "list_dir" "search"
         as "deps_*"
     }
-    patch "b" as="ask"
+    profile b "patch:b" { as "ask" }
 }
 instance a "a"
 
@@ -1090,11 +1080,31 @@ patch b {
 
     #[test]
     fn test_world_rejects_an_unknown_patch() {
+        let error = Config::parse(
+            "world a {\n    profile nope \"patch:nope\"\n}\n",
+            Path::new("iv.kdl"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "parsing `iv.kdl`: line 2: world `a` profile `nope` uses unknown interface `patch:nope`"
+        );
         let error =
             Config::parse("world a {\n    patch \"nope\"\n}\n", Path::new("iv.kdl")).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "parsing `iv.kdl`: line 2: world `a` uses unknown patch `nope`"
+            "parsing `iv.kdl`: line 2: world `a`: a patch is a profile of its interface, `profile \
+             nope \"patch:nope\"`"
+        );
+        let error = Config::parse(
+            "world a {\n    profile w {\n        interface \"fs\"\n    }\n}\n",
+            Path::new("iv.kdl"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "parsing `iv.kdl`: line 3: world `a` profile `w`: the interface is the profile's \
+             argument: `profile w \"fs\"`"
         );
     }
 
@@ -1142,8 +1152,7 @@ patch b {
         let error = Config::parse(
             r#"
 world w {
-    profile reader {
-        interface "fs"
+    profile reader "fs" {
         only "read_file" "cat"
     }
 }
@@ -1163,9 +1172,7 @@ world w {
         let error = Config::parse(
             r#"
 world w {
-    profile cargo {
-        interface "command"
-    }
+    profile cargo "command"
 }
 "#,
             Path::new("iv.kdl"),
@@ -1183,8 +1190,7 @@ world w {
         let error = Config::parse(
             r#"
 world w {
-    profile one {
-        interface "fs"
+    profile one "fs" {
         only "read_file"
     }
 }
@@ -1633,8 +1639,7 @@ interface issues {
     tool search_issues
 }
 world w {
-    profile tracker {
-        interface "issues"
+    profile tracker "issues" {
         binding {
             endpoint "https://example.com"
             label "bug"
@@ -1820,8 +1825,7 @@ interface clock {
     }
 }
 world w {
-    profile clock {
-        interface "clock"
+    profile clock "clock" {
         as "clock_*"
     }
 }
@@ -2052,7 +2056,7 @@ provider main {
     requires "tools"
 }
 world a {
-    patch "b"
+    profile b "patch:b"
 }
 instance a "a"
 
@@ -2119,9 +2123,7 @@ interface issues {
 provider main
 provider spare
 world a {
-    profile tracker {
-        interface "issues"
-    }
+    profile tracker "issues"
 }
 instance a "a"
 
@@ -2437,12 +2439,10 @@ patch a {
             r#"
 provider main
 world x {
-    profile a {
-        interface "time"
+    profile a "time" {
         as "clock_*"
     }
-    profile b {
-        interface "time"
+    profile b "time" {
         as "clock_*"
     }
 }
@@ -2478,9 +2478,7 @@ patch x {
             r#"
 provider main
 world x {
-    profile time {
-        interface "time"
-    }
+    profile time "time"
 }
 instance x "x"
 
@@ -2955,9 +2953,7 @@ interface issues {
 }
 provider main
 world a {
-    profile tracker {
-        interface "issues"
-    }
+    profile tracker "issues"
 }
 instance a "a"
 
@@ -3031,14 +3027,12 @@ interface hosts {
     tool ping
 }
 world w {
-    profile net {
-        interface "hosts"
+    profile net "hosts" {
         binding {
             label "net"
         }
     }
-    profile cargo {
-        interface "command"
+    profile cargo "command" {
         binding {
             allow "cargo check"
         }
@@ -3081,19 +3075,17 @@ provider main {{
     #[test]
     fn test_config_in_iv_kdl_points_to_runner_kdl() {
         assert_eq!(
-            parse_error(
-                "world w {\nprofile cargo {\n    interface \"command\"\n    config {\n    }\n}\n}\n"
-            ),
-            "parsing `iv.kdl`: line 4: world `w` profile `cargo`: config is the runner's: give \
+            parse_error("world w {\nprofile cargo \"command\" {\n    config {\n    }\n}\n}\n"),
+            "parsing `iv.kdl`: line 3: world `w` profile `cargo`: config is the runner's: give \
              it in runner.kdl as `instance \"<name>\" { profile \"cargo\" { … } }`, and bind `allow`, \
              `timeout_secs` here in `binding { }`"
         );
         assert_eq!(
             parse_error(
-                "world w {\nprofile cargo {\n    interface \"command\"\n    binding {\n        \
+                "world w {\nprofile cargo \"command\" {\n    binding {\n        \
                  root \".\"\n    }\n}\n}\n"
             ),
-            "parsing `iv.kdl`: line 5: world `w` profile `cargo`: `root` is config, which the \
+            "parsing `iv.kdl`: line 4: world `w` profile `cargo`: `root` is config, which the \
              runner supplies: give it in runner.kdl as `instance \"<name>\" { profile \"cargo\" { root … \
              } }`"
         );
@@ -3102,15 +3094,13 @@ provider main {{
     #[test]
     fn test_bare_profile_keys_say_where_they_belong() {
         assert_eq!(
-            parse_error(
-                "world w {\nprofile cargo {\n    interface \"command\"\n    allow \"ls\"\n}\n}\n"
-            ),
-            "parsing `iv.kdl`: line 4: world `w` profile `cargo`: move `allow` into the \
+            parse_error("world w {\nprofile cargo \"command\" {\n    allow \"ls\"\n}\n}\n"),
+            "parsing `iv.kdl`: line 3: world `w` profile `cargo`: move `allow` into the \
              profile's `binding { }` block"
         );
         assert_eq!(
-            parse_error("world w {\nprofile files {\n    interface \"fs\"\n    root \".\"\n}\n}\n"),
-            "parsing `iv.kdl`: line 4: world `w` profile `files`: `root` is config, which the \
+            parse_error("world w {\nprofile files \"fs\" {\n    root \".\"\n}\n}\n"),
+            "parsing `iv.kdl`: line 3: world `w` profile `files`: `root` is config, which the \
              runner supplies: give it in runner.kdl as `instance \"<name>\" { profile \"files\" { root \
              … } }`"
         );
@@ -3242,18 +3232,16 @@ provider main {{
     const WORLDS: &str = r#"
 provider main
 world shared {
-    profile files {
-        interface "fs"
+    profile files "fs" {
         except "write_file" "edit_file" "delete_file"
     }
 }
 instance shared "shared"
 world z {
-    profile files {
-        interface "fs"
+    profile files "fs" {
         except "write_file" "edit_file" "delete_file"
     }
-    patch "z"
+    profile z "patch:z"
 }
 instance z "z"
 
@@ -3469,11 +3457,11 @@ patch b {
             r#"
 provider main
 world a {
-    patch "b" as="b"
+    profile b "patch:b" { as "b" }
 }
 world b {
-    patch "a" as="a"
-    patch "b" as="b"
+    profile a "patch:a" { as "a" }
+    profile b "patch:b" { as "b" }
 }
 instance a "a"
 instance b "b"

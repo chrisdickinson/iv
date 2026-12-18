@@ -17,8 +17,7 @@ use tokio::sync::broadcast;
 const HARNESS: &str = r#"
 provider main
 world code {
-    profile files {
-        interface "fs"
+    profile files "fs" {
         except "write_file" "edit_file" "delete_file"
     }
 }

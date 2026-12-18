@@ -1601,6 +1601,7 @@ impl Source<'_> {
         &self,
         node: &KdlNode,
         name: &str,
+        interface_name: &str,
         world: &str,
         interfaces: &IndexMap<String, Arc<Interface>>,
     ) -> Result<ProfileSpec, ConfigError> {
@@ -1614,11 +1615,7 @@ impl Source<'_> {
             format!("instance \"<name>\" {{ profile \"{name}\" {{ {key}… }} }}")
         };
         // The interface, if it's known, says where a misplaced key belongs.
-        let named = interfaces.get(
-            &self
-                .child_string(node, "interface")?
-                .unwrap_or_else(|| name.to_owned()),
-        );
+        let named = interfaces.get(interface_name);
         let keys = |schema: fn(&Interface) -> Option<&Schema>| -> Vec<String> {
             match named
                 .and_then(|interface| schema(interface))
@@ -1632,7 +1629,11 @@ impl Source<'_> {
         let configured = keys(|interface| interface.config.as_ref());
         for child in node.iter_children() {
             let retired = match child.name().value() {
-                "interface" | "only" | "except" | "binding" | "as" => continue,
+                "only" | "except" | "binding" | "as" => continue,
+                "interface" => format!(
+                    "the interface is the profile's argument: `profile {name} \"{}\"`",
+                    self.string(child)?
+                ),
                 "config" => format!(
                     "config is the runner's: give it in runner.kdl as `{}`{}",
                     runner_form(""),
@@ -1661,18 +1662,15 @@ impl Source<'_> {
                     "`{key}` is config, which the runner supplies: give it in runner.kdl as `{}`",
                     runner_form(key)
                 ),
-                "agent" | "description" => "a profile calls an agent through its interface, e.g. \
-                                            `interface \"agent:researcher\"`, or list the agent \
-                                            in the world: `agent \"researcher\"`"
-                    .to_owned(),
+                "agent" | "description" => format!(
+                    "a profile calls a patch through its interface, e.g. `profile {name} \
+                     \"{PATCH_INTERFACE}{name}\"`"
+                ),
                 other => format!("unknown child node `{other}`"),
             };
             return Err(self.error(child, format!("{owner}: {retired}")));
         }
-        let interface_name = self
-            .child_string(node, "interface")?
-            .unwrap_or_else(|| name.to_owned());
-        let interface = interfaces.get(&interface_name).ok_or_else(|| {
+        let interface = interfaces.get(interface_name).ok_or_else(|| {
             self.error(
                 node,
                 format!("{owner} uses unknown interface `{interface_name}`"),
@@ -2038,9 +2036,9 @@ impl Source<'_> {
         Ok(())
     }
 
-    /// Parses world `name`'s profiles; its caller checks its name. `patch
-    /// "<name>"` is short for a profile of the patch's interface, named
-    /// after the patch.
+    /// Parses world `name`'s profiles; its caller checks its name. A profile
+    /// is `profile <name> "<interface>"`, the interface defaulting to its
+    /// name; a patch's is `patch:<patch>`.
     fn world(
         &self,
         node: &KdlNode,
@@ -2053,16 +2051,25 @@ impl Source<'_> {
             let (profile, spec) = match child.name().value() {
                 "profile" => {
                     let profile = self.name(child)?;
-                    if child.entries().len() > 1 {
-                        return Err(self.error(
-                            child,
-                            format!(
-                                "{owner}: profile `{profile}` takes only its name; `as`, \
-                                 `interface` and the rest go in children"
-                            ),
-                        ));
-                    }
-                    let spec = self.profile(child, &profile, name, interfaces)?;
+                    let (args, _) = self.entries(child, &[])?;
+                    let interface = match args[..] {
+                        [_] => profile.clone(),
+                        [_, interface] => {
+                            interface.as_string().map(str::to_owned).ok_or_else(|| {
+                                self.error(child, format!("{owner}: an interface is a string"))
+                            })?
+                        }
+                        _ => {
+                            return Err(self.error(
+                                child,
+                                format!(
+                                    "{owner}: profile `{profile}` takes its name and an \
+                                     interface; `as` and the rest go in children"
+                                ),
+                            ));
+                        }
+                    };
+                    let spec = self.profile(child, &profile, &interface, name, interfaces)?;
                     (profile, spec)
                 }
                 "agent" => {
@@ -2076,42 +2083,19 @@ impl Source<'_> {
                     ));
                 }
                 "patch" => {
-                    let (_, props) = self.entries(child, &["as"])?;
                     let patch = self.name(child)?;
-                    let interface = interfaces
-                        .get(&format!("{PATCH_INTERFACE}{patch}"))
-                        .ok_or_else(|| {
-                            self.error(child, format!("{owner} uses unknown patch `{patch}`"))
-                        })?;
-                    let rename =
-                        match props.get("as") {
-                            None => None,
-                            Some(value) => {
-                                let pattern = value.as_string().ok_or_else(|| {
-                                    self.error(child, format!("{owner}: `as=` must be a string"))
-                                })?;
-                                Some(pattern.parse::<Rename>().map_err(|error| {
-                                    self.error(child, format!("{owner}: {error}"))
-                                })?)
-                            }
-                        };
-                    let spec = ProfileSpec {
-                        name: patch.clone(),
-                        interface: interface.clone(),
-                        selection: Selection::All,
-                        binding: Value::Object(Map::new()),
-                        config: Value::Object(Map::new()),
-                        rename,
-                    };
-                    (patch, spec)
+                    return Err(self.error(
+                        child,
+                        format!(
+                            "{owner}: a patch is a profile of its interface, \
+                             `profile {patch} \"{PATCH_INTERFACE}{patch}\"`"
+                        ),
+                    ));
                 }
                 other => {
                     return Err(self.error(
                         child,
-                        format!(
-                            "{owner} has unknown child node `{other}` (expected `profile` or \
-                             `patch`)"
-                        ),
+                        format!("{owner} has unknown child node `{other}` (expected `profile`)"),
                     ));
                 }
             };

@@ -20,11 +20,8 @@ const HARNESS: &str = r##"
 provider main
 provider small
 world w {
-    profile sh {
-        interface "shell"
-    }
-    profile code {
-        interface "js"
+    profile sh "shell"
+    profile code "js" {
         binding {
             instance "w"
         }
@@ -32,9 +29,7 @@ world w {
 }
 instance w "w"
 world judge {
-    profile log {
-        interface "history"
-    }
+    profile log "history"
 }
 instance judge "judge"
 
