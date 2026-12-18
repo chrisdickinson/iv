@@ -37,13 +37,13 @@ pub fn profile(
         parameters,
         Arc::new(PatchTool {
             target: Target::Patch(patch),
-            hook: Some(hook),
+            hook,
         }),
     ))
 }
 
 /// Implements the interface for calling patch `patch` of `agents` (see
-/// [`crate::agent::interface`]): its one tool calls the patch's only hook.
+/// [`crate::agent::interface`]): each tool calls the hook it's named after.
 /// The patch is looked up when the tool is called, so patches can call each
 /// other in any order, themselves included.
 pub struct PatchFactory {
@@ -53,24 +53,28 @@ pub struct PatchFactory {
 
 impl Factory for PatchFactory {
     fn provide(&self, request: &Request<'_>) -> anyhow::Result<Vec<Provided>> {
-        let parameters = self.agents.hooks.get(&self.patch).ok_or_else(|| {
-            anyhow::anyhow!("patch `{}` doesn't have exactly one hook", self.patch)
-        })?;
+        let hooks = self
+            .agents
+            .hooks
+            .get(&self.patch)
+            .ok_or_else(|| anyhow::anyhow!("unknown patch `{}`", self.patch))?;
         Ok(request
             .tools
             .iter()
-            .filter(|tool| **tool == self.patch)
-            .map(|tool| Provided {
-                name: (*tool).to_owned(),
-                parameters: parameters.clone(),
-                returns: crate::agent::returns(),
-                implementation: Arc::new(PatchTool {
-                    target: Target::Named {
-                        agents: self.agents.clone(),
-                        patch: self.patch.clone(),
-                    },
-                    hook: None,
-                }),
+            .filter_map(|tool| {
+                let parameters = hooks.get(*tool)?;
+                Some(Provided {
+                    name: (*tool).to_owned(),
+                    parameters: parameters.clone(),
+                    returns: crate::agent::returns(),
+                    implementation: Arc::new(PatchTool {
+                        target: Target::Named {
+                            agents: self.agents.clone(),
+                            patch: self.patch.clone(),
+                        },
+                        hook: NodeId::from(*tool),
+                    }),
+                })
             })
             .collect())
     }
@@ -98,14 +102,14 @@ fn single(
 }
 
 /// A runtime's patches, for the tools and intercepts that call them, and
-/// what each call's root frame inherits. The schemas of patches' only hooks
-/// are known before linking; the patches are filled once everything links.
+/// what each call's root frame inherits. The schemas of patches' hooks are
+/// known before linking; the patches are filled once everything links.
 ///
 /// Patches that call each other hold this table and it holds them, so a
 /// runtime's patches live as long as the process: runtimes are linked once.
 pub struct Agents {
-    /// The schema of each patch's only hook, for those with one.
-    hooks: IndexMap<String, Schema>,
+    /// The schema of each patch's hooks, by patch and hook.
+    hooks: IndexMap<String, IndexMap<String, Schema>>,
     patches: OnceLock<IndexMap<String, Arc<Patch>>>,
     /// The linked world instances, for tools that run code against one.
     instances: OnceLock<IndexMap<String, LinkedWorld>>,
@@ -133,8 +137,8 @@ impl Default for Frame {
 }
 
 impl Agents {
-    /// Returns a table of patches whose only hooks take the given schemas.
-    pub fn new(hooks: IndexMap<String, Schema>) -> Self {
+    /// Returns a table of patches whose hooks take the given schemas.
+    pub fn new(hooks: IndexMap<String, IndexMap<String, Schema>>) -> Self {
         Self {
             hooks,
             patches: OnceLock::new(),
@@ -234,8 +238,7 @@ enum Target {
 
 struct PatchTool {
     target: Target,
-    /// The hook to call; the patch's only hook when `None`.
-    hook: Option<NodeId>,
+    hook: NodeId,
 }
 
 #[async_trait]
@@ -254,16 +257,7 @@ impl ToolImpl for PatchTool {
                 (agents.patch(patch)?, Some((agents, frame)))
             }
         };
-        let hook = match &self.hook {
-            Some(hook) => hook.clone(),
-            None => {
-                let mut hooks = patch.hooks().map(|(hook, _)| hook);
-                match (hooks.next(), hooks.next()) {
-                    (Some(hook), None) => hook.clone(),
-                    _ => anyhow::bail!("`{}` doesn't have exactly one hook", patch.name()),
-                }
-            }
-        };
+        let hook = self.hook.clone();
         let options = CallOptions {
             session: None,
             caller: Some(format!("tool:{}", ctx.record)),

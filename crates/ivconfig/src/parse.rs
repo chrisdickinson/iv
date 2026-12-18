@@ -89,9 +89,8 @@ pub(crate) fn config(text: &str, path: &Path) -> Result<Config, ConfigError> {
             continue;
         }
         let name = source.name(node)?;
-        if let Some(interface) = source.patch_interface(node, &name)? {
-            interfaces.insert(interface.name.clone(), Arc::new(interface));
-        }
+        let interface = source.patch_interface(node, &name)?;
+        interfaces.insert(interface.name.clone(), Arc::new(interface));
     }
 
     let mut default_patch = None;
@@ -2070,13 +2069,7 @@ impl Source<'_> {
                     let interface = interfaces
                         .get(&format!("{PATCH_INTERFACE}{patch}"))
                         .ok_or_else(|| {
-                            self.error(
-                                child,
-                                format!(
-                                    "{owner} uses unknown patch `{patch}`, or one without \
-                                     exactly one hook"
-                                ),
-                            )
+                            self.error(child, format!("{owner} uses unknown patch `{patch}`"))
                         })?;
                     let rename =
                         match props.get("as") {
@@ -2499,28 +2492,25 @@ impl Source<'_> {
         }
     }
 
-    /// Returns patch `node`'s interface, `patch:<name>`, if it has exactly one
-    /// hook. It runs before worlds parse, so a world can call any patch.
-    fn patch_interface(
-        &self,
-        node: &KdlNode,
-        name: &str,
-    ) -> Result<Option<Interface>, ConfigError> {
+    /// Returns patch `node`'s interface, `patch:<name>`: a tool per hook. It
+    /// runs before worlds parse, so a world can call any patch.
+    fn patch_interface(&self, node: &KdlNode, name: &str) -> Result<Interface, ConfigError> {
         let owner = format!("patch `{name}`");
-        let hooks: Vec<&KdlNode> = node
+        let mut hooks = Vec::new();
+        for hook in node
             .iter_children()
             .filter(|child| child.name().value() == "hook")
-            .collect();
-        let [hook] = hooks.as_slice() else {
-            return Ok(None);
-        };
-        let hook = self.params(hook, &owner)?.schema;
+        {
+            hooks.push((self.name(hook)?, self.params(hook, &owner)?.schema));
+        }
         let description = self.child_text(node, "description", &owner)?;
-        Ok(Some(ivagent::agent::interface(
+        Ok(ivagent::agent::interface(
             name,
-            hook,
+            hooks
+                .iter()
+                .map(|(hook, schema)| (hook.as_str(), schema.clone())),
             description.as_ref(),
-        )))
+        ))
     }
 
     /// Returns `node`'s properties, rejecting any argument but its name.

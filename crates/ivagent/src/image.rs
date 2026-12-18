@@ -489,7 +489,7 @@ impl Image {
         let agents = Arc::new(Agents::new(
             self.patches
                 .iter()
-                .filter_map(|(name, patch)| Some((name.clone(), only_hook(patch)?)))
+                .map(|(name, patch)| (name.clone(), hooks(patch)))
                 .collect(),
         ));
         problems.extend(self.check_middleware(&deployment.services.middleware));
@@ -723,15 +723,15 @@ fn link_profile(
     }
 }
 
-/// Returns the schema of `patch`'s only hook, through which its interface
-/// calls it; `None` if it has several.
-pub(crate) fn only_hook(patch: &PatchSpec) -> Option<Schema> {
-    let mut hooks = patch.nodes.values().filter_map(|node| match node {
-        NodeSpec::Hook { schema } => Some(schema),
-        _ => None,
-    });
-    match (hooks.next(), hooks.next()) {
-        (Some(schema), None) => Some(schema.clone()),
-        _ => None,
-    }
+/// Returns the schema of each of `patch`'s hooks, through which its
+/// interface calls it.
+pub(crate) fn hooks(patch: &PatchSpec) -> IndexMap<String, Schema> {
+    patch
+        .nodes
+        .iter()
+        .filter_map(|(id, node)| match node {
+            NodeSpec::Hook { schema } => Some((id.to_string(), schema.clone())),
+            _ => None,
+        })
+        .collect()
 }

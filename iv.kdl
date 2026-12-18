@@ -14,8 +14,8 @@ provider main
 // MARK: Worlds
 // A world is a type: profiles, each naming an interface. `fs`, `command`,
 // `time` and `nvim` come from the prelude (crates/ivconfig/src/std.kdl);
-// each patch with one hook also gets one, `patch:<name>`, whose one tool
-// calls it (`patch "<name>"` is short for a profile of it). A profile's `binding` is
+// each patch also gets one, `patch:<name>`, with a tool per hook (`patch
+// "<name>"` is short for a profile of it). A profile's `binding` is
 // baked into the image, and model-facing text may use it; its config (e.g.
 // `root`, which defaults to the runner's root) is the runner's, per
 // instance.
@@ -60,7 +60,8 @@ world code {
     }
 
     // A subagent: each call is its own root frame in the activation tree.
-    patch "researcher"
+    // A patch's tools are named after its hooks, so rename `start`.
+    patch "researcher" as="researcher"
 }
 
 // Dictation: iv-voice (utils/iv-voice, built with `just voice`) listens on

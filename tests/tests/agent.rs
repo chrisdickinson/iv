@@ -337,7 +337,7 @@ async fn test_agent_calls_itself_up_to_the_depth_limit() {
         r#"
 provider main
 world r {
-    patch "r"
+    patch "r" as="r"
 }
 instance r "r"
 patch r {
