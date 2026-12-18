@@ -23,12 +23,14 @@ world code {
     }
 }
 instance code "code"
-agent reviewer {
-    provider "main"
-    system "Review code."
-    prompt "{{question}}"
-    exit verdict {
-        param safe "boolean"
+patch reviewer {
+    agent {
+        provider "main"
+        system "Review code."
+        prompt "{{question}}"
+        exit verdict {
+            param safe "boolean"
+        }
     }
 }
 patch review {
@@ -44,7 +46,13 @@ patch review {
         field question "Is this safe to delete?\n\n{{.}}"
         out "review"
     }
-    agent review "reviewer" {
+    agent review {
+        provider "main"
+        system "Review code."
+        prompt "{{question}}"
+        exit verdict {
+            param safe "boolean"
+        }
         verdict "done"
     }
     terminal done {

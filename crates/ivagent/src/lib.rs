@@ -27,14 +27,14 @@ pub mod trigger;
 pub mod world;
 
 pub use agent::{
-    AGENT_INTERFACE, Agent, AgentError, AgentSpec, ExitSpec, FACILITATOR, RENDER, START,
+    Agent, AgentError, AgentSpec, Embedded, ExitSpec, FACILITATOR, PATCH_INTERFACE, RENDER, START,
 };
 pub use attach::{AttachFailure, AttachProblem, Attachment, Connection, Offer, Remote, Scope};
 pub use call::{CALL, CallArgs, CallError, ERROR, SUCCESS};
 pub use facilitator::{Facilitator, FacilitatorParts, IMAGES, REPLY, image_schema};
 pub use image::{
-    Capability, Deployment, Image, ImageAgent, ImageError, ImageInstance, ImageProfile,
-    InstanceConfig, InstanceScope, LinkFailure, LinkProblem, Reason, Requirement, Runtime, Slot,
+    Capability, Deployment, Image, ImageError, ImageInstance, ImageProfile, InstanceConfig,
+    InstanceScope, LinkFailure, LinkProblem, Reason, Requirement, Runtime, Slot,
 };
 pub use interface::{
     Factory, Interface, Linked, Mismatch, ProfileError, ProfileSpec, Provided, Rename, Selection,

@@ -53,7 +53,7 @@ pub(crate) const BINDINGS: &[Binding] = &[
     bind("Alt+S", "sessions menu", Anywhere),
     bind("Alt+P", "patches menu: watch one", Anywhere),
     bind("Alt+N", "new session", Anywhere),
-    bind("^O", "next agent", Anywhere),
+    bind("^O", "next patch", Anywhere),
     bind("Alt+R", "show everything", Anywhere),
     bind("PgUp/PgDn", "scroll", Anywhere),
     bind("F1", "help", Anywhere),

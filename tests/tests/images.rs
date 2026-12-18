@@ -16,9 +16,11 @@ use tokio::sync::broadcast;
 
 const HARNESS: &str = r#"
 provider main
-agent looker {
-    provider "main"
-    prompt "{{message}}"
+patch looker {
+    agent {
+        provider "main"
+        prompt "{{message}}"
+    }
 }
 "#;
 
@@ -53,7 +55,7 @@ async fn call(capabilities: &[Capability], provider: Arc<ScriptedProvider>) -> C
     });
     ivcore::spawn(None)
         .call(
-            &runtime.agents["looker"],
+            &runtime.patches["looker"],
             START,
             input,
             CallOptions::default(),
@@ -94,7 +96,7 @@ async fn test_images_need_a_provider_that_takes_them() {
         panic!("the call didn't fail");
     };
     assert!(
-        error.contains("agent `looker`'s provider doesn't declare `image`"),
+        error.contains("agent `looker/looker`'s provider doesn't declare `image`"),
         "{error}"
     );
     assert!(provider.seen().is_empty(), "nothing reached the provider");

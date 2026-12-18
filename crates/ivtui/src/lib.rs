@@ -18,12 +18,11 @@ use futures::StreamExt;
 use indexmap::{IndexMap, IndexSet};
 use ivagent::inbox::Inbox;
 use ivagent::{
-    AgentEvent, Capability, ConversationStore, Delivery, IMAGES, Key, Keys, REPLY, START, Session,
-    Trigger,
+    AgentEvent, Capability, ConversationStore, Delivery, IMAGES, Key, Keys, REPLY, Session, Trigger,
 };
 use ivcore::{
-    CallOptions, CallOutcome, HarnessHandle, Patch, RecordId, RecordState, RecordView, SessionId,
-    TreeSnapshot,
+    CallOptions, CallOutcome, HarnessHandle, NodeId, Patch, RecordId, RecordState, RecordView,
+    SessionId, TreeSnapshot,
 };
 use ivllm::{ConversationId, Image, Message};
 use ratatui::DefaultTerminal;
@@ -53,10 +52,10 @@ pub struct Options {
     pub harness: HarnessHandle,
     pub store: Arc<dyn ConversationStore>,
     pub events: broadcast::Receiver<AgentEvent>,
-    pub agents: IndexMap<String, Arc<Patch>>,
-    /// The agent new sessions talk to.
-    pub agent: String,
-    /// What each agent's provider declares, by agent.
+    pub patches: IndexMap<String, Arc<Patch>>,
+    /// The patch new sessions talk to.
+    pub patch: String,
+    /// What every provider a patch's agents run on declares, by patch.
     pub capabilities: IndexMap<String, IndexSet<Capability>>,
     /// Commands and keys that call patches.
     pub triggers: Vec<Trigger>,
@@ -68,15 +67,15 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
         harness,
         store,
         events,
-        agents,
-        agent,
+        patches,
+        patch,
         capabilities,
         triggers,
     } = options;
     let images = capabilities
         .into_iter()
         .filter(|(_, declared)| declared.contains(&Capability::Image))
-        .map(|(agent, _)| agent)
+        .map(|(patch, _)| patch)
         .collect();
     let sessions = store.sessions().await?;
     // The TUI's own keys win; a trigger bound to one is left out, and said.
@@ -86,9 +85,9 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
     let mut app = App {
         harness,
         store,
-        agents,
-        default_agent: agent.clone(),
-        agent,
+        patches,
+        default_patch: patch.clone(),
+        patch,
         sessions,
         selected: 0,
         session: None,
@@ -167,10 +166,10 @@ struct Live {
 struct App {
     harness: HarnessHandle,
     store: Arc<dyn ConversationStore>,
-    agents: IndexMap<String, Arc<Patch>>,
-    /// The agent new sessions start with; the sessions list names others.
-    default_agent: String,
-    agent: String,
+    patches: IndexMap<String, Arc<Patch>>,
+    /// The patch new sessions start with; the sessions list names others.
+    default_patch: String,
+    patch: String,
     sessions: Vec<Session>,
     /// Zero selects a new, unsaved session; `n` selects `sessions[n - 1]`.
     selected: usize,
@@ -179,7 +178,7 @@ struct App {
     input: Input,
     /// The images the input's `[image #N]` tokens stand for.
     attachments: Attachments,
-    /// The agents whose providers take images.
+    /// The patches whose agents' providers all take images.
     images: HashSet<String>,
     menu: Option<Menu>,
     /// The Root Frame whose conversations the main pane shows, in place of
@@ -381,7 +380,7 @@ impl App {
             KeyCode::Char('n') if alt(key) => self.select(0).await?,
             KeyCode::Char('s') if alt(key) => return self.toggle_menu(Kind::Sessions),
             KeyCode::Char('p') if alt(key) => return self.toggle_menu(Kind::Patches),
-            KeyCode::Char('o') if ctrl => self.cycle_agent(),
+            KeyCode::Char('o') if ctrl => self.cycle_patch(),
             KeyCode::Char('v') if ctrl => self.paste_image().await?,
             KeyCode::Char('r') if alt(key) => self.detail = !self.detail,
             KeyCode::F(1) => self.help = Some(0),
@@ -693,8 +692,8 @@ impl App {
             None => self.session = None,
             Some(session) => {
                 self.session = Some(session.id);
-                if self.agents.contains_key(&session.agent) {
-                    self.agent = session.agent.clone();
+                if self.patches.contains_key(&session.agent) {
+                    self.patch = session.agent.clone();
                 }
             }
         }
@@ -707,7 +706,7 @@ impl App {
                 Item::Message {
                     agent,
                     message: Message::User { content, .. },
-                } if *agent == self.agent => Some(content.clone()),
+                } if runs_in(agent, &self.patch) => Some(content.clone()),
                 _ => None,
             })
             .collect();
@@ -745,17 +744,17 @@ impl App {
         Ok(())
     }
 
-    fn cycle_agent(&mut self) {
+    fn cycle_patch(&mut self) {
         if self.session.is_some() {
             self.note(
-                "a session keeps its agent; Alt+N starts a new one".to_owned(),
+                "a session keeps its patch; Alt+N starts a new one".to_owned(),
                 true,
             );
             return;
         }
-        let index = self.agents.get_index_of(&self.agent).unwrap_or(0);
-        if let Some((name, _)) = self.agents.get_index((index + 1) % self.agents.len()) {
-            self.agent = name.clone();
+        let index = self.patches.get_index_of(&self.patch).unwrap_or(0);
+        if let Some((name, _)) = self.patches.get_index((index + 1) % self.patches.len()) {
+            self.patch = name.clone();
         }
     }
 
@@ -771,12 +770,12 @@ impl App {
     }
 
     /// Attaches an image to the message, inserting its token at the cursor,
-    /// if the agent's provider takes images.
+    /// if the patch's providers take images.
     fn attach(&mut self, bytes: &[u8]) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.images.contains(&self.agent),
-            "agent `{}`'s provider doesn't declare `image`, so it can't take images",
-            self.agent
+            self.images.contains(&self.patch),
+            "patch `{}`'s providers don't all declare `image`, so it can't take images",
+            self.patch
         );
         let image = attach::encode(bytes)?;
         let token = self.attachments.add(self.input.text(), image);
@@ -813,26 +812,39 @@ impl App {
             }
             return Ok(());
         }
-        if !images.is_empty() && !self.images.contains(&self.agent) {
+        if !images.is_empty() && !self.images.contains(&self.patch) {
             self.note(
                 format!(
-                    "agent `{}`'s provider doesn't declare `image`; remove the images to send",
-                    self.agent
+                    "patch `{}`'s providers don't all declare `image`; remove the images to send",
+                    self.patch
                 ),
                 true,
             );
             return Ok(());
         }
         let patch = self
-            .agents
-            .get(&self.agent)
+            .patches
+            .get(&self.patch)
             .cloned()
-            .ok_or_else(|| anyhow::anyhow!("unknown agent `{}`", self.agent))?;
+            .ok_or_else(|| anyhow::anyhow!("unknown patch `{}`", self.patch))?;
+        let hooks: Vec<NodeId> = patch.hooks().map(|(hook, _)| hook.clone()).collect();
+        let [hook] = hooks.as_slice() else {
+            self.note(
+                format!(
+                    "patch `{}` has {} hooks; the TUI talks to a patch with one",
+                    self.patch,
+                    hooks.len()
+                ),
+                true,
+            );
+            return Ok(());
+        };
+        let hook = hook.clone();
         let session = match self.session {
             Some(session) => session,
             None => {
                 let title: String = text.chars().take(48).collect();
-                let session = self.store.create_session(&self.agent, &title).await?;
+                let session = self.store.create_session(&self.patch, &title).await?;
                 self.sessions = self.store.sessions().await?;
                 self.selected = self
                     .sessions
@@ -849,7 +861,7 @@ impl App {
         };
         let call = self
             .harness
-            .call(&patch, START, input(message, images), options)?;
+            .call(&patch, hook, input(message, images), options)?;
         self.input.submit(text);
         self.scroll = 0;
         self.running = Some(call.root);
@@ -985,7 +997,7 @@ impl App {
         std::iter::once(new)
             .chain(self.sessions.iter().enumerate().map(|(index, session)| {
                 let mut left = vec![Span::raw(session.title.replace(['\n', '\r'], " "))];
-                if session.agent != self.default_agent {
+                if session.agent != self.default_patch {
                     left.push(Span::raw(format!(" · {}", session.agent)).dark_gray());
                 }
                 Row {
@@ -1060,6 +1072,14 @@ impl App {
 
 /// Spinner frames, for anything running.
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+/// Whether `agent`, a conversation's agent (`<patch>/<node>`), is a node of
+/// `patch`.
+fn runs_in(agent: &str, patch: &str) -> bool {
+    agent
+        .strip_prefix(patch)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
 
 /// An agent's input: the message, and the images that go with it.
 fn input(message: String, images: Vec<Image>) -> serde_json::Value {

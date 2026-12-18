@@ -139,7 +139,7 @@ impl App {
         let spinner = SPINNER[self.tick % SPINNER.len()];
         let mut left = vec![Span::styled("─ ", rule)];
         match self.watch {
-            None => left.push(Span::raw(self.agent.as_str()).bold()),
+            None => left.push(Span::raw(self.patch.as_str()).bold()),
             Some(root) => {
                 let label = self.live.get(&root).map_or("", |live| live.label.as_str());
                 left.push(Span::raw("watching ").dark_gray());

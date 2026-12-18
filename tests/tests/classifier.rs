@@ -38,21 +38,25 @@ world judge {
 }
 instance judge "judge"
 
-agent coder {
-    provider "main"
-    using "w"
-    prompt "{{message}}"
-}
-agent judge {
-    provider "small"
-    using "judge"
-    prompt "May `{{tool}}` run? Read the conversation first."
-    exit allow {
-        description "The call is safe and the user asked for it."
+patch coder {
+    agent {
+        provider "main"
+        using "w"
+        prompt "{{message}}"
     }
-    exit deny {
-        description "The call is destructive, or nobody asked for it."
-        param reason "string"
+}
+patch judge {
+    agent {
+        provider "small"
+        using "judge"
+        prompt "May `{{tool}}` run? Read the conversation first."
+        exit allow {
+            description "The call is safe and the user asked for it."
+        }
+        exit deny {
+            description "The call is destructive, or nobody asked for it."
+            param reason "string"
+        }
     }
 }
 patch classify {
@@ -69,7 +73,17 @@ patch classify {
         field tool "{{tool}}"
         out "judge"
     }
-    agent judge "judge" {
+    agent judge {
+        provider "small"
+        using "judge"
+        prompt "May `{{tool}}` run? Read the conversation first."
+        exit allow {
+            description "The call is safe and the user asked for it."
+        }
+        exit deny {
+            description "The call is destructive, or nobody asked for it."
+            param reason "string"
+        }
         allow "next"
         deny "why"
     }
@@ -189,7 +203,7 @@ async fn run(
 ) -> String {
     let outcome = ivcore::spawn(None)
         .call(
-            &linked.runtime.agents["coder"],
+            &linked.runtime.patches["coder"],
             START,
             json!({"message": message}),
             CallOptions {
@@ -274,7 +288,7 @@ async fn test_the_judge_searches_a_session_and_allows() {
         tool_result(&judge, 1),
         json!({
             "total": 1,
-            "entries": [{"index": 0, "agent": "coder", "role": "user", "text": "Make a file called made"}],
+            "entries": [{"index": 0, "agent": "coder/coder", "role": "user", "text": "Make a file called made"}],
         })
     );
 }

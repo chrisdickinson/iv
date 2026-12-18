@@ -8,7 +8,7 @@ use clap::{Parser, Subcommand};
 use ivagent::mcp::McpServer;
 use ivagent::mcp::oauth::SystemBrowser;
 use ivagent::{
-    AgentEvent, ConversationStore, Deployment, Image, MemoryStore, Registry, Remote, START, Scope,
+    AgentEvent, ConversationStore, Deployment, Image, MemoryStore, Registry, Remote, Scope,
     Services,
 };
 use ivconfig::{Config, RunnerConfig};
@@ -59,23 +59,20 @@ enum Command {
     },
     /// Opens the TUI (the default).
     Tui {
-        /// The agent new sessions talk to.
+        /// The patch new sessions talk to.
         #[arg(long)]
-        agent: Option<String>,
+        patch: Option<String>,
     },
-    /// Calls an agent or a patch once and prints the outcome as JSON.
-    /// Messages are echoed to stderr as they arrive.
+    /// Calls a patch once and prints the outcome as JSON. Messages are
+    /// echoed to stderr as they arrive.
     Call {
-        /// An agent or patch.
-        agent: String,
+        patch: String,
         /// The hook input, as JSON.
         input: String,
-        /// The hook to enter a patch through; a patch's only hook, or an
-        /// agent's `start`, by default.
+        /// The hook to enter through; the patch's only hook by default.
         #[arg(long)]
         hook: Option<String>,
-        /// Continues a session, resuming its inactive conversation with
-        /// `agent`.
+        /// Continues a session, resuming its agents' inactive conversations.
         #[arg(long, conflicts_with = "new_session")]
         session: Option<SessionId>,
         /// Starts a session, so later calls can continue it with
@@ -83,8 +80,8 @@ enum Command {
         #[arg(long)]
         new_session: bool,
     },
-    /// Lists agents and patches with their input and output interfaces.
-    Agents,
+    /// Lists patches with their input and output interfaces.
+    Patches,
     /// Connects to the runner's MCP servers now, authorizing any that use
     /// OAuth, rather than when an agent first uses them.
     Login {
@@ -125,7 +122,7 @@ async fn main() -> anyhow::Result<()> {
         .with_ansi(false)
         .init();
 
-    let command = cli.command.unwrap_or(Command::Tui { agent: None });
+    let command = cli.command.unwrap_or(Command::Tui { patch: None });
     if matches!(command, Command::Tui { .. }) && !cli.no_nvim {
         nvim::exec();
     }
@@ -220,19 +217,19 @@ async fn main() -> anyhow::Result<()> {
         Command::Build { .. } | Command::Login { .. } | Command::Import { .. } => {
             unreachable!("handled before connecting")
         }
-        Command::Tui { agent } => {
+        Command::Tui { patch } => {
             let triggers = runner.triggers(&runtime)?;
-            let agent = agent.unwrap_or(runtime.default_agent);
+            let patch = patch.unwrap_or(runtime.default_patch);
             anyhow::ensure!(
-                runtime.agents.contains_key(&agent),
-                "unknown agent `{agent}`"
+                runtime.patches.contains_key(&patch),
+                "unknown patch `{patch}`"
             );
             let result = ivtui::run(ivtui::Options {
                 harness: harness.clone(),
                 store,
                 events: events.subscribe(),
-                agents: runtime.agents,
-                agent,
+                patches: runtime.patches,
+                patch,
                 capabilities: runtime.capabilities,
                 triggers,
             })
@@ -241,26 +238,24 @@ async fn main() -> anyhow::Result<()> {
             result
         }
         Command::Call {
-            agent,
+            patch: name,
             input,
             hook,
             session,
             new_session,
         } => {
             let patch = runtime
-                .agents
-                .get(&agent)
-                .or_else(|| runtime.patches.get(&agent))
-                .with_context(|| format!("unknown agent or patch `{agent}`"))?;
+                .patches
+                .get(&name)
+                .with_context(|| format!("unknown patch `{name}`"))?;
             let hook: ivcore::NodeId = match hook {
                 Some(hook) => hook.as_str().into(),
-                None if runtime.agents.contains_key(&agent) => START.into(),
                 None => {
                     let hooks: Vec<_> = patch.hooks().map(|(hook, _)| hook.clone()).collect();
                     match hooks.as_slice() {
                         [hook] => hook.clone(),
                         _ => anyhow::bail!(
-                            "patch `{agent}` has {} hooks; choose one with `--hook`",
+                            "patch `{name}` has {} hooks; choose one with `--hook`",
                             hooks.len()
                         ),
                     }
@@ -272,7 +267,7 @@ async fn main() -> anyhow::Result<()> {
                 Some(session) => Some(session),
                 None if new_session => {
                     let title = title(&input);
-                    Some(store.create_session(&agent, &title).await?)
+                    Some(store.create_session(&name, &title).await?)
                 }
                 None => None,
             };
@@ -289,18 +284,9 @@ async fn main() -> anyhow::Result<()> {
             println!("{}", serde_json::to_string_pretty(&outcome)?);
             Ok(())
         }
-        Command::Agents => {
+        Command::Patches => {
             println!("image {}", runtime.image);
-            let patches = runtime
-                .patches
-                .iter()
-                .map(|(name, patch)| (format!("patch {name}"), patch));
-            for (name, patch) in runtime
-                .agents
-                .iter()
-                .map(|(name, patch)| (name.clone(), patch))
-                .chain(patches)
-            {
+            for (name, patch) in &runtime.patches {
                 println!("{name}");
                 for (hook, schema) in patch.hooks() {
                     println!("  in  {hook}: {schema}");

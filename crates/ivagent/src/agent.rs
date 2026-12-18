@@ -34,9 +34,9 @@ pub const START: &str = "start";
 pub const RENDER: &str = "iv:render";
 /// The intrinsic that drives an agent's conversation.
 pub const FACILITATOR: &str = "iv:facilitator";
-/// The prefix of the interface generated for calling each agent:
-/// `agent:<name>`.
-pub const AGENT_INTERFACE: &str = "agent:";
+/// The prefix of the interface generated for calling each patch:
+/// `patch:<name>`.
+pub const PATCH_INTERFACE: &str = "patch:";
 
 #[derive(Debug, thiserror::Error)]
 pub enum AgentError {
@@ -181,6 +181,28 @@ struct FacilitatorArgs {
 }
 
 impl AgentSpec {
+    /// Returns the schema of the agent's input, which its prompt infers.
+    pub fn hook(&self) -> Schema {
+        self.prompt
+            .values()
+            .next()
+            .map(Template::schema)
+            .unwrap_or_default()
+    }
+
+    /// Returns the agent's outputs and what each carries: an output per
+    /// exit, or `reply` without exits.
+    pub fn outputs(&self) -> Vec<(String, Schema)> {
+        if self.exits.is_empty() {
+            vec![(REPLY.to_owned(), Facilitator::reply_schema())]
+        } else {
+            self.exits
+                .iter()
+                .map(|exit| (exit.name.clone(), exit.parameters.schema.clone()))
+                .collect()
+        }
+    }
+
     /// Returns what the agent requires of its provider: tools when its
     /// world has any (`tools`) or it has exits, and structured output when
     /// it has exits.
@@ -209,12 +231,7 @@ impl AgentSpec {
     /// exits' fallback descriptions; the facilitator's outputs carry those
     /// resolved for its provider.
     pub fn patch(&self) -> PatchSpec {
-        let hook = self
-            .prompt
-            .values()
-            .next()
-            .map(Template::schema)
-            .unwrap_or_default();
+        let hook = self.hook();
         let render = RenderArgs {
             provider: self.provider.clone(),
             prompt: self.prompt.clone(),
@@ -244,15 +261,7 @@ impl AgentSpec {
             edge(START, OUT, "render"),
             edge("render", OUT, "facilitator"),
         ];
-        let terminals = if self.exits.is_empty() {
-            vec![(REPLY.to_owned(), Facilitator::reply_schema())]
-        } else {
-            self.exits
-                .iter()
-                .map(|exit| (exit.name.clone(), exit.parameters.schema.clone()))
-                .collect()
-        };
-        for (terminal, schema) in terminals {
+        for (terminal, schema) in self.outputs() {
             edges.push(edge("facilitator", &terminal, &terminal));
             nodes.insert(terminal.into(), NodeSpec::Terminal { schema });
         }
@@ -264,26 +273,21 @@ impl AgentSpec {
     }
 }
 
-/// Returns the interface for calling agent `name`: one tool, named after the
-/// agent, whose parameters are its prompt's input and whose description is
-/// its `description`, or else says it delegates to the agent.
-pub fn interface(name: &str, prompt: &Text<Template>, description: Option<&Text>) -> Interface {
-    let parameters = prompt
-        .values()
-        .next()
-        .map(Template::schema)
-        .unwrap_or_default();
+/// Returns the interface for calling patch `name` through its hook, whose
+/// schema is `hook`: one tool, named after the patch, whose description is
+/// the patch's `description`, or else says it delegates to the patch.
+pub fn interface(name: &str, hook: Schema, description: Option<&Text>) -> Interface {
     let description = match description {
         Some(text) => text
             .clone()
             .try_map(|text| Ok::<_, std::convert::Infallible>(Template::literal(text)))
             .unwrap_or_else(|never| match never {}),
         None => Text::plain(Template::literal(format!(
-            "Delegates to the `{name}` agent."
+            "Delegates to the `{name}` patch."
         ))),
     };
     Interface {
-        name: format!("{AGENT_INTERFACE}{name}"),
+        name: format!("{PATCH_INTERFACE}{name}"),
         binding: None,
         config: None,
         instructions: None,
@@ -291,14 +295,44 @@ pub fn interface(name: &str, prompt: &Text<Template>, description: Option<&Text>
             name: name.to_owned(),
             description,
             instructions: None,
-            parameters: parameters.into(),
+            parameters: hook.into(),
             returns: returns(),
         }],
     }
 }
 
-/// What calling an agent returns: the exit it concluded with, as
-/// `terminal`, and that exit's arguments, as `output`.
+/// An agent a patch runs: its name (`<patch>/<node>`), provider slot and
+/// instance.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Embedded {
+    pub agent: String,
+    pub slot: String,
+    pub instance: Option<String>,
+}
+
+/// Returns the agents `spec` runs, at any depth, in node order.
+pub fn embedded(spec: &PatchSpec) -> Vec<Embedded> {
+    let mut found = Vec::new();
+    for node in spec.nodes.values() {
+        match node {
+            NodeSpec::Patch { patch, .. } => found.extend(embedded(patch)),
+            NodeSpec::Intrinsic(source) if source.name == FACILITATOR => {
+                if let Ok(args) = serde_json::from_value::<FacilitatorArgs>(source.args.clone()) {
+                    found.push(Embedded {
+                        agent: args.agent,
+                        slot: args.provider,
+                        instance: args.instance,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// What calling a patch returns: the terminal it reached, as `terminal`,
+/// and its data, as `output`.
 pub fn returns() -> Schema {
     Schema::object([("terminal", Schema::string()), ("output", Schema::any())])
 }

@@ -334,8 +334,8 @@ async fn test_patch_tool_calls_subagent() {
 #[tokio::test]
 async fn test_agent_calls_itself_up_to_the_depth_limit() {
     let config = Config::parse(
-        "provider main\nworld r {\n    agent \"r\"\n}\ninstance r \"r\"\nagent r {\n    provider \
-         \"main\"\n    using \"r\"\n}\n",
+        "provider main\nworld r {\n    patch \"r\"\n}\ninstance r \"r\"\npatch r {\n    agent {\n        \
+         provider \"main\"\n        using \"r\"\n    }\n}\n",
         Path::new("iv.kdl"),
     )
     .unwrap();
@@ -384,7 +384,7 @@ async fn test_agent_calls_itself_up_to_the_depth_limit() {
     let harness = ivcore::spawn(None);
     let outcome = harness
         .call(
-            &runtime.agents["r"],
+            &runtime.patches["r"],
             START,
             json!({"message": "go"}),
             CallOptions::default(),

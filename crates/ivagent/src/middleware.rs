@@ -364,7 +364,7 @@ impl Middleware for PatchIntercept {
         arguments: Value,
         next: &Arc<dyn ToolImpl>,
     ) -> anyhow::Result<Value> {
-        let patch = self.agents.named_patch(&self.patch)?;
+        let patch = self.agents.patch(&self.patch)?;
         let options = CallOptions {
             session: None,
             caller: Some(format!("intercept:{}", ctx.record)),

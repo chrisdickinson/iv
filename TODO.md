@@ -144,6 +144,14 @@ the answer follows the arrow.
 - [ ] Forking an instance from another (`factory_fork`), for N copies of one state
 - [ ] `session` scope needs persisted sessions and a TTL
 
+## Agents as patch nodes
+
+- [x] An agent is a patch node, written inline; top-level `agent` is gone, and a patch of only an agent infers its `start` hook and terminals
+- [x] `patch:<name>` interfaces (patches with one hook) replace `agent:<name>`; `description` moves to the patch; worlds name `patch "<name>"`
+- [x] `default_patch`, triggers, `ivcli call`/`patches` and the TUI name patches; conversations are keyed by `<patch>/<node>`
+- [ ] Replace `default_patch` with a module's exports (#30)
+- [ ] Sessions stored before this keep agent names, so their conversations don't resume
+
 ## Nits
 
 - [ ] Select vs. Terminal: Select races at one node; Terminals race as a group. Say so.
