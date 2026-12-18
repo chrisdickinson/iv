@@ -1,7 +1,7 @@
 //! Images: a harness as data, built from `iv.kdl` and linked by a runner.
 //!
 //! An [`Image`] holds what the harness is: interfaces, worlds of profiles,
-//! and agents' patches. Everything external is an import it
+//! and patches, whose agents are nodes. Everything external is an import it
 //! names: provider slots, profile implementations by interface, and
 //! intrinsics. [`Image::link`] resolves the imports against a
 //! [`Deployment`], which configures each world's profiles, collecting every
@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::Services;
-use crate::agent::{AgentSpec, START};
+use crate::agent::{START, embedded};
 use crate::attach::Remote;
 use crate::call::{ERROR, SUCCESS};
 use crate::interface::{Interface, Linked, ProfileError, ProfileSpec, Rename, Selection};
@@ -30,7 +30,7 @@ use crate::text::ProviderPath;
 use crate::tools::patch::Agents;
 
 /// The image format this build writes and reads.
-pub const FORMAT: u32 = 4;
+pub const FORMAT: u32 = 5;
 
 // MARK: Provider slots
 
@@ -178,22 +178,21 @@ impl fmt::Display for Requirement {
 /// A harness as data.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Image {
-    pub default_agent: String,
+    /// The patch the TUI opens with.
+    pub default_patch: String,
     pub slots: IndexMap<String, Slot>,
-    /// The interfaces the profiles use, `agent:<name>` ones included.
+    /// The interfaces the profiles use, `patch:<name>` ones included.
     pub interfaces: IndexMap<String, Interface>,
     /// World definitions: profiles, by world and then by name. A world is
-    /// a type; agents and patches use its instances.
+    /// a type; patches and their agents use its instances.
     pub worlds: IndexMap<String, IndexMap<String, ImageProfile>>,
     /// Instances of the worlds, by name. Agents (`using`) and patches
     /// (`instance=`) name an instance; those naming the same one share its
     /// substrate.
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub instances: IndexMap<String, ImageInstance>,
-    pub agents: IndexMap<String, ImageAgent>,
-    /// Patches the harness writes, by name. Their nodes may call tools of
-    /// the worlds, and agents.
-    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    /// Patches the harness writes, by name. Their nodes call tools of
+    /// instances and run agents, whose internal patches they embed.
     pub patches: IndexMap<String, PatchSpec>,
 }
 
@@ -253,38 +252,6 @@ pub struct ImageProfile {
     pub binding: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rename: Option<Rename>,
-}
-
-/// An agent in an image: its patch, plus the imports the patch uses, so
-/// linking skips an agent whose imports already failed rather than repeat
-/// the failure.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ImageAgent {
-    pub slot: String,
-    /// The instance whose tools the agent holds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instance: Option<String>,
-    pub patch: PatchSpec,
-}
-
-impl From<&AgentSpec> for ImageAgent {
-    fn from(spec: &AgentSpec) -> Self {
-        Self {
-            slot: spec.provider.clone(),
-            instance: spec.instance.clone(),
-            patch: spec.patch(),
-        }
-    }
-}
-
-impl ImageAgent {
-    /// Returns the schema of the hook the agent is entered through.
-    fn hook(&self) -> Schema {
-        match self.patch.nodes.get(START) {
-            Some(NodeSpec::Hook { schema }) => schema.clone(),
-            _ => Schema::default(),
-        }
-    }
 }
 
 impl From<&ProfileSpec> for ImageProfile {
@@ -394,17 +361,16 @@ impl fmt::Debug for InstanceConfig {
     }
 }
 
-/// A linked image: its agents, built into patches.
+/// A linked image: its patches.
 #[derive(Debug)]
 pub struct Runtime {
     pub image: ImageHash,
     /// In the image's order.
-    pub agents: IndexMap<String, Arc<Patch>>,
-    /// What each agent's provider declares, by agent.
-    pub capabilities: IndexMap<String, IndexSet<Capability>>,
-    /// In the image's order.
     pub patches: IndexMap<String, Arc<Patch>>,
-    pub default_agent: String,
+    /// What every provider a patch's agents run on declares, by patch; empty
+    /// for a patch without agents.
+    pub capabilities: IndexMap<String, IndexSet<Capability>>,
+    pub default_patch: String,
 }
 
 /// Why an image can't run on a runner.
@@ -462,8 +428,6 @@ pub enum LinkProblem {
         instance: String,
         source: ProfileError,
     },
-    #[error("agent `{agent}`: {source}")]
-    Agent { agent: String, source: LinkError },
     #[error("patch `{patch}`: {source}")]
     Patch { patch: String, source: LinkError },
     #[error("intercept `{patch}`: {message}")]
@@ -489,10 +453,10 @@ impl Image {
     /// Links the image: binds each slot to the deployment's provider and
     /// checks its capabilities, configures each instance's profiles and
     /// links them to the implementation for their interface, then links each
-    /// agent. Agents call each other by name, through the `agent:<name>`
+    /// patch. Patches call each other by name, through the `patch:<name>`
     /// interfaces, so they link in any order and may call each other in
-    /// cycles. Then it links each patch. Every problem is collected; an
-    /// agent whose slot or instance failed is skipped.
+    /// cycles. Every problem is collected; a patch with an agent whose slot
+    /// or instance failed is skipped.
     pub fn link(&self, deployment: Deployment<'_>) -> Result<Runtime, LinkFailure> {
         let image = self.hash();
         let mut problems = Vec::new();
@@ -523,9 +487,9 @@ impl Image {
             .map(|(name, interface)| (name.as_str(), Arc::new(interface.clone())))
             .collect();
         let agents = Arc::new(Agents::new(
-            self.agents
+            self.patches
                 .iter()
-                .map(|(name, agent)| (name.clone(), agent.hook()))
+                .filter_map(|(name, patch)| Some((name.clone(), only_hook(patch)?)))
                 .collect(),
         ));
         problems.extend(self.check_middleware(&deployment.services.middleware));
@@ -585,28 +549,18 @@ impl Image {
             agents: &agents,
             image: Some(image),
         };
-        let mut linked = IndexMap::with_capacity(self.agents.len());
-        for (name, agent) in &self.agents {
-            if failed_slots.contains(agent.slot.as_str())
-                || agent
-                    .instance
-                    .as_deref()
-                    .is_some_and(|instance| failed_instances.contains(instance))
-            {
-                continue;
-            }
-            match deployment.registry.link_patch(&agent.patch, &ctx) {
-                Ok(patch) => {
-                    linked.insert(name.clone(), patch);
-                }
-                Err(source) => problems.push(LinkProblem::Agent {
-                    agent: name.clone(),
-                    source,
-                }),
-            }
-        }
         let mut patches = IndexMap::with_capacity(self.patches.len());
         for (name, spec) in &self.patches {
+            let failed = embedded(spec).iter().any(|agent| {
+                failed_slots.contains(agent.slot.as_str())
+                    || agent
+                        .instance
+                        .as_deref()
+                        .is_some_and(|instance| failed_instances.contains(instance))
+            });
+            if failed {
+                continue;
+            }
             match deployment.registry.link_patch(spec, &ctx) {
                 Ok(patch) => {
                     patches.insert(name.clone(), patch);
@@ -620,23 +574,29 @@ impl Image {
         if !problems.is_empty() {
             return Err(LinkFailure { image, problems });
         }
-        agents.fill(linked.clone());
-        agents.fill_patches(patches.clone());
+        agents.fill(patches.clone());
         agents.fill_instances(instances.clone());
-        let capabilities = linked
-            .keys()
-            .map(|name| {
-                let slot = &self.agents[name].slot;
-                let declared = deployment.providers[slot].capabilities.clone();
-                (name.clone(), declared)
+        let capabilities = self
+            .patches
+            .iter()
+            .map(|(name, spec)| {
+                let mut slots = embedded(spec).into_iter().map(|agent| {
+                    deployment.providers[agent.slot.as_str()]
+                        .capabilities
+                        .clone()
+                });
+                let first = slots.next().unwrap_or_default();
+                let common = slots.fold(first, |common, declared| {
+                    common.intersection(&declared).cloned().collect()
+                });
+                (name.clone(), common)
             })
             .collect();
         Ok(Runtime {
             image,
-            agents: linked,
-            capabilities,
             patches,
-            default_agent: self.default_agent.clone(),
+            capabilities,
+            default_patch: self.default_patch.clone(),
         })
     }
 
@@ -760,5 +720,18 @@ fn link_profile(
             agents,
             deployment.services,
         ),
+    }
+}
+
+/// Returns the schema of `patch`'s only hook, through which its interface
+/// calls it; `None` if it has several.
+pub(crate) fn only_hook(patch: &PatchSpec) -> Option<Schema> {
+    let mut hooks = patch.nodes.values().filter_map(|node| match node {
+        NodeSpec::Hook { schema } => Some(schema),
+        _ => None,
+    });
+    match (hooks.next(), hooks.next()) {
+        (Some(schema), None) => Some(schema.clone()),
+        _ => None,
     }
 }

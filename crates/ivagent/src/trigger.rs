@@ -20,16 +20,15 @@ use crate::image::Runtime;
 /// A trigger as the runner configures it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TriggerSpec {
-    /// An agent or patch.
+    /// A patch.
     pub target: String,
-    /// The hook to enter through; a patch's only hook, or an agent's
-    /// `start`, by default.
+    /// The hook to enter through; the patch's only hook by default.
     pub hook: Option<String>,
     /// The command's name, without its slash.
     pub command: Option<String>,
     pub keys: Option<Keys>,
     pub delivery: Delivery,
-    /// An agent or patch to call, through its only hook or `start`, when
+    /// A patch to call, through its only hook, when
     /// the trigger fires again while its call is running: to tell it to
     /// finish, e.g. to stop listening and transcribe.
     pub finish: Option<String>,
@@ -207,7 +206,7 @@ impl Trigger {
 
 #[derive(Debug, thiserror::Error)]
 pub enum TriggerError {
-    #[error("trigger `{trigger}` calls unknown agent or patch `{target}`")]
+    #[error("trigger `{trigger}` calls unknown patch `{target}`")]
     UnknownTarget { trigger: String, target: String },
     #[error("trigger `{trigger}`: `{target}` has no hook `{hook}`")]
     UnknownHook {
@@ -285,23 +284,17 @@ impl Runtime {
         })
     }
 
-    /// Resolves `target`, an agent or patch, and `hook` for trigger `name`.
+    /// Resolves `target`, a patch, and `hook` for trigger `name`.
     fn target(&self, name: &str, target: &str, hook: Option<&str>) -> Result<Target, TriggerError> {
-        let (patch, agent) = match self.agents.get(target) {
-            Some(patch) => (patch, true),
-            None => (
-                self.patches
-                    .get(target)
-                    .ok_or_else(|| TriggerError::UnknownTarget {
-                        trigger: name.to_owned(),
-                        target: target.to_owned(),
-                    })?,
-                false,
-            ),
-        };
+        let patch = self
+            .patches
+            .get(target)
+            .ok_or_else(|| TriggerError::UnknownTarget {
+                trigger: name.to_owned(),
+                target: target.to_owned(),
+            })?;
         let hook: NodeId = match hook {
             Some(hook) => hook.into(),
-            None if agent => crate::START.into(),
             None => {
                 let hooks: Vec<&NodeId> = patch.hooks().map(|(hook, _)| hook).collect();
                 match hooks.as_slice() {

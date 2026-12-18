@@ -12,13 +12,13 @@ use ivcore::{
 use ivllm::ToolDefinition;
 use serde_json::{Value, json};
 
-use crate::agent::START;
 use crate::interface::{Factory, Provided, Request};
 use crate::link::LinkedWorld;
 use crate::middleware::Pending;
 use crate::world::{Tool, ToolImpl, ToolProfile};
 
-/// How deep agents may call agents, counting the outermost call as 1.
+/// How deep patches may call patches through their tools, counting the
+/// outermost call as 1.
 pub const MAX_DEPTH: usize = 8;
 
 /// Returns a profile with one tool, `name`, that calls `hook` of `patch` with
@@ -37,57 +37,43 @@ pub fn profile(
         parameters,
         Arc::new(PatchTool {
             target: Target::Patch(patch),
-            hook,
+            hook: Some(hook),
         }),
     ))
 }
 
-/// Implements the interface for calling agent `agent` of `agents` (see
-/// [`crate::agent::interface`]): its one tool calls the agent's `start`
-/// hook. The agent is looked up when the tool is called, so agents can call
-/// each other in any order, themselves included.
-pub struct AgentFactory {
+/// Implements the interface for calling patch `patch` of `agents` (see
+/// [`crate::agent::interface`]): its one tool calls the patch's only hook.
+/// The patch is looked up when the tool is called, so patches can call each
+/// other in any order, themselves included.
+pub struct PatchFactory {
     pub agents: Arc<Agents>,
-    pub agent: String,
+    pub patch: String,
 }
 
-impl Factory for AgentFactory {
+impl Factory for PatchFactory {
     fn provide(&self, request: &Request<'_>) -> anyhow::Result<Vec<Provided>> {
-        let parameters = self
-            .agents
-            .hooks
-            .get(&self.agent)
-            .ok_or_else(|| anyhow::anyhow!("unknown agent `{}`", self.agent))?;
+        let parameters = self.agents.hooks.get(&self.patch).ok_or_else(|| {
+            anyhow::anyhow!("patch `{}` doesn't have exactly one hook", self.patch)
+        })?;
         Ok(request
             .tools
             .iter()
-            .filter(|tool| **tool == self.agent)
+            .filter(|tool| **tool == self.patch)
             .map(|tool| Provided {
                 name: (*tool).to_owned(),
                 parameters: parameters.clone(),
                 returns: crate::agent::returns(),
                 implementation: Arc::new(PatchTool {
-                    target: Target::Agent {
+                    target: Target::Named {
                         agents: self.agents.clone(),
-                        agent: self.agent.clone(),
+                        patch: self.patch.clone(),
                     },
-                    hook: START.into(),
+                    hook: None,
                 }),
             })
             .collect())
     }
-}
-
-/// Returns a tool that calls agent `agent` of `agents` with its arguments,
-/// returning `{terminal, output}`.
-pub fn agent_tool(agents: Arc<Agents>, agent: &str) -> Arc<dyn ToolImpl> {
-    Arc::new(PatchTool {
-        target: Target::Agent {
-            agents,
-            agent: agent.to_owned(),
-        },
-        hook: START.into(),
-    })
 }
 
 fn single(
@@ -111,17 +97,16 @@ fn single(
     }
 }
 
-/// A runtime's agents and patches, for the tools and intercepts that call
-/// them. Agents' entry hooks are known before linking; the patches are
-/// filled once everything links.
+/// A runtime's patches, for the tools and intercepts that call them, and
+/// what each call's root frame inherits. The schemas of patches' only hooks
+/// are known before linking; the patches are filled once everything links.
 ///
-/// Agents that call each other hold this table and it holds them, so a
+/// Patches that call each other hold this table and it holds them, so a
 /// runtime's patches live as long as the process: runtimes are linked once.
 pub struct Agents {
+    /// The schema of each patch's only hook, for those with one.
     hooks: IndexMap<String, Schema>,
     patches: OnceLock<IndexMap<String, Arc<Patch>>>,
-    /// The image's named patches, which intercepts call.
-    named: OnceLock<IndexMap<String, Arc<Patch>>>,
     /// The linked world instances, for tools that run code against one.
     instances: OnceLock<IndexMap<String, LinkedWorld>>,
     /// What each running root frame inherited from the call that started
@@ -132,7 +117,7 @@ pub struct Agents {
 /// What a root frame inherits from the tool call that started it.
 #[derive(Clone)]
 pub(crate) struct Frame {
-    /// How many agents deep it runs, counting the outermost call as 1.
+    /// How many patch calls deep it runs, counting the outermost call as 1.
     pub(crate) depth: usize,
     /// The intercepted calls it's inside, innermost last.
     pub(crate) intercepts: Vec<Arc<Pending>>,
@@ -148,25 +133,19 @@ impl Default for Frame {
 }
 
 impl Agents {
-    /// Returns a table of agents with the given entry hook schemas.
+    /// Returns a table of patches whose only hooks take the given schemas.
     pub fn new(hooks: IndexMap<String, Schema>) -> Self {
         Self {
             hooks,
             patches: OnceLock::new(),
-            named: OnceLock::new(),
             instances: OnceLock::new(),
             frames: Mutex::default(),
         }
     }
 
-    /// Fills the table of agents. Later calls are ignored.
+    /// Fills the table of patches. Later calls are ignored.
     pub fn fill(&self, patches: IndexMap<String, Arc<Patch>>) {
         let _ = self.patches.set(patches);
-    }
-
-    /// Fills the table of named patches. Later calls are ignored.
-    pub fn fill_patches(&self, patches: IndexMap<String, Arc<Patch>>) {
-        let _ = self.named.set(patches);
     }
 
     /// Fills the table of linked instances. Later calls are ignored.
@@ -182,15 +161,8 @@ impl Agents {
             .ok_or_else(|| anyhow::anyhow!("instance `{name}` isn't linked"))
     }
 
-    fn patch(&self, agent: &str) -> anyhow::Result<&Arc<Patch>> {
+    pub(crate) fn patch(&self, name: &str) -> anyhow::Result<Arc<Patch>> {
         self.patches
-            .get()
-            .and_then(|patches| patches.get(agent))
-            .ok_or_else(|| anyhow::anyhow!("agent `{agent}` isn't linked"))
-    }
-
-    pub(crate) fn named_patch(&self, name: &str) -> anyhow::Result<Arc<Patch>> {
-        self.named
             .get()
             .and_then(|patches| patches.get(name))
             .cloned()
@@ -253,37 +225,50 @@ impl Drop for FrameGuard<'_> {
 
 enum Target {
     Patch(Arc<Patch>),
-    Agent { agents: Arc<Agents>, agent: String },
+    /// A patch of the table, by name: a call to it is a frame deeper.
+    Named {
+        agents: Arc<Agents>,
+        patch: String,
+    },
 }
 
 struct PatchTool {
     target: Target,
-    hook: NodeId,
+    /// The hook to call; the patch's only hook when `None`.
+    hook: Option<NodeId>,
 }
 
 #[async_trait]
 impl ToolImpl for PatchTool {
     async fn invoke(&self, ctx: &ActionContext, arguments: Value) -> anyhow::Result<Value> {
         let (patch, frame) = match &self.target {
-            Target::Patch(patch) => (patch, None),
-            Target::Agent { agents, agent } => {
+            Target::Patch(patch) => (patch.clone(), None),
+            Target::Named { agents, patch } => {
                 let mut frame = agents.frame(ctx.root);
                 frame.depth += 1;
                 anyhow::ensure!(
                     frame.depth <= MAX_DEPTH,
-                    "`{agent}` would run {} agents deep; the limit is {MAX_DEPTH}",
+                    "`{patch}` would run {} patches deep; the limit is {MAX_DEPTH}",
                     frame.depth
                 );
-                (agents.patch(agent)?, Some((agents, frame)))
+                (agents.patch(patch)?, Some((agents, frame)))
+            }
+        };
+        let hook = match &self.hook {
+            Some(hook) => hook.clone(),
+            None => {
+                let mut hooks = patch.hooks().map(|(hook, _)| hook);
+                match (hooks.next(), hooks.next()) {
+                    (Some(hook), None) => hook.clone(),
+                    _ => anyhow::bail!("`{}` doesn't have exactly one hook", patch.name()),
+                }
             }
         };
         let options = CallOptions {
             session: None,
             caller: Some(format!("tool:{}", ctx.record)),
         };
-        let call = ctx
-            .harness
-            .call(patch, self.hook.clone(), arguments, options)?;
+        let call = ctx.harness.call(&patch, hook, arguments, options)?;
         let _frame = frame.map(|(agents, frame)| agents.enter(call.root, frame));
         // Root frames are independent of their callers. Propagate
         // cancellation ourselves, so an abandoned tool call does not leave

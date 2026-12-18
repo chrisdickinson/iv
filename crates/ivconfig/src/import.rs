@@ -698,7 +698,7 @@ mod tests {
     #[test]
     fn test_import_appends_new_interface() {
         let path = Path::new("iv.kdl");
-        let before = "provider main\n\n// Agents.\nagent a {\n    provider \"main\"\n}\n";
+        let before = "provider main\n\n// Agents.\npatch a {\n    agent {\n        provider \"main\"\n    }\n}\n";
         let imported = import(before, path, "issues", "mcp `x`", &offers()).unwrap();
         assert!(imported.created);
         assert_eq!(imported.tools, 3);
@@ -752,8 +752,10 @@ interface issues {
 }
 
 // Agents.
-agent a {
-    provider "main"
+patch a {
+    agent {
+        provider "main"
+    }
 }
 "#
         );
@@ -790,9 +792,11 @@ interface issues {
     }
 }
 
-agent a {
-    provider "main"
-    prompt "{{message}}"
+patch a {
+    agent {
+        provider "main"
+        prompt "{{message}}"
+    }
 }
 "#;
         let imported = import(before, path, "issues", "mcp `x`", &offers()).unwrap();
@@ -827,7 +831,10 @@ agent a {
             "{after}"
         );
         assert!(
-            after.ends_with("agent a {\n    provider \"main\"\n    prompt \"{{message}}\"\n}\n"),
+            after.ends_with(
+                "patch a {\n    agent {\n        provider \"main\"\n        prompt \
+                 \"{{message}}\"\n    }\n}\n"
+            ),
             "{after}"
         );
         Config::parse(after, path).unwrap();

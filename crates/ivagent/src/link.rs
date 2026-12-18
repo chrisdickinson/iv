@@ -13,7 +13,7 @@ use ivllm::Provider;
 use serde_json::Value;
 
 use crate::Services;
-use crate::agent::{self, AGENT_INTERFACE, AgentError, FACILITATOR, RENDER};
+use crate::agent::{self, AgentError, FACILITATOR, PATCH_INTERFACE, RENDER};
 use crate::attach::Remote;
 use crate::call::{self, CALL};
 use crate::history::{self, HISTORY_INTERFACE};
@@ -23,7 +23,7 @@ use crate::middleware::{self, MIDDLEWARE_INTERFACE, NEXT};
 use crate::object::{self, OBJECT};
 use crate::text::ProviderPath;
 use crate::tools;
-use crate::tools::patch::{AgentFactory, Agents};
+use crate::tools::patch::{Agents, PatchFactory};
 
 /// A provider agents run on, with the path their text is resolved for and
 /// the capabilities the runner declares for it.
@@ -250,8 +250,8 @@ impl Registry {
     }
 
     /// Links `profile` as [`Registry::link_profile`] does, except that a
-    /// world factory may implement it, and an agent's interface
-    /// (`agent:<name>`) without a remote calls that agent of `agents`.
+    /// world factory may implement it, and a patch's interface
+    /// (`patch:<name>`) without a remote calls that patch of `agents`.
     pub fn link_world_profile(
         &self,
         profile: &ProfileSpec,
@@ -269,11 +269,11 @@ impl Registry {
             };
             return Linked::link(&bound, profile, base);
         }
-        match interface.strip_prefix(AGENT_INTERFACE) {
-            Some(agent) if !self.remotes.contains_key(interface) => Linked::link(
-                &AgentFactory {
+        match interface.strip_prefix(PATCH_INTERFACE) {
+            Some(patch) if !self.remotes.contains_key(interface) => Linked::link(
+                &PatchFactory {
                     agents: agents.clone(),
-                    agent: agent.to_owned(),
+                    patch: patch.to_owned(),
                 },
                 profile,
                 base,

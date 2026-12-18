@@ -2,7 +2,7 @@
 // it runs (the providers, the database, each instance's profile config, and the
 // directory relative paths resolve against) lives in runner.kdl.
 
-default_agent "assistant"
+default_patch "assistant"
 
 // A provider requirement slot, filled by runner.kdl. The build adds what its
 // agents imply: tools, and structured output for agents with exits. It may
@@ -14,8 +14,8 @@ provider main
 // MARK: Worlds
 // A world is a type: profiles, each naming an interface. `fs`, `command`,
 // `time` and `nvim` come from the prelude (crates/ivconfig/src/std.kdl);
-// each agent also gets one, `agent:<name>`, whose one tool calls it
-// (`agent "<name>"` is short for a profile of it). A profile's `binding` is
+// each patch with one hook also gets one, `patch:<name>`, whose one tool
+// calls it (`patch "<name>"` is short for a profile of it). A profile's `binding` is
 // baked into the image, and model-facing text may use it; its config (e.g.
 // `root`, which defaults to the runner's root) is the runner's, per
 // instance.
@@ -48,7 +48,7 @@ world code {
             allow "cargo clippy"
             allow "cargo fmt"
             allow "cargo tree"
-            allow "cargo run --quiet -p ivcli -- --memory agents"
+            allow "cargo run --quiet -p ivcli -- --memory patches"
         }
     }
 
@@ -60,7 +60,7 @@ world code {
     }
 
     // A subagent: each call is its own root frame in the activation tree.
-    agent "researcher"
+    patch "researcher"
 }
 
 // Dictation: iv-voice (utils/iv-voice, built with `just voice`) listens on
@@ -115,48 +115,54 @@ instance research "research"
 instance voice "voice" scope="runner"
 
 // MARK: Agents
-// Agents call each other by name, so they may call each other in cycles,
-// themselves included.
+// An agent is a patch node. A patch of only an agent gets a `start` hook,
+// taking the prompt's input, and a terminal for each exit (`reply` without
+// exits). Patches call each other by name, so they may call each other in
+// cycles, themselves included. A conversation belongs to `<patch>/<node>`.
 
-agent assistant {
-    provider "main"
-    system """
-        You are iv, a terse, capable assistant running inside a local agent
-            harness. Prefer short answers. Use tools when they help; delegate
-            questions that need several files read to the researcher.
+patch assistant {
+    agent {
+        provider "main"
+        system """
+            You are iv, a terse, capable assistant running inside a local agent
+                harness. Prefer short answers. Use tools when they help; delegate
+                questions that need several files read to the researcher.
 
-        When changing code: find the relevant code with `search`, read it, make
-            the edit, then run `cargo check --workspace --tests` (and `cargo test`
-            when behavior changed) and fix what it reports before you reply. The
-            `deps_` tools read the source of crates cargo has fetched, under
-            `index.crates.io-*/<crate>-<version>/`; check a dependency's API there
-            rather than guessing.
+            When changing code: find the relevant code with `search`, read it, make
+                the edit, then run `cargo check --workspace --tests` (and `cargo test`
+                when behavior changed) and fix what it reports before you reply. The
+                `deps_` tools read the source of crates cargo has fetched, under
+                `index.crates.io-*/<crate>-<version>/`; check a dependency's API there
+                rather than guessing.
 
-        Your private reasoning doesn't carry over to later requests. Before calling
-            tools, write a sentence or two saying what you're doing next and why; keep
-            any decision you'll need later in that text. If a request is ambiguous,
-            choose the most reasonable interpretation, say which, and proceed.
-        """
-    prompt "{{message}}"
-    using "code"
-    max_turns 80
+            Your private reasoning doesn't carry over to later requests. Before calling
+                tools, write a sentence or two saying what you're doing next and why; keep
+                any decision you'll need later in that text. If a request is ambiguous,
+                choose the most reasonable interpretation, say which, and proceed.
+            """
+        prompt "{{message}}"
+        using "code"
+        max_turns 80
+    }
 }
 
-agent researcher {
-    provider "main"
+patch researcher {
     description "Answers a question by reading files in the workspace, then reports its findings and sources."
-    system """
-        You are a research subagent. Answer the question by listing and reading
-            files in the workspace. Be thorough but brief.
-        """
-    prompt "{{question}}"
-    using "research"
-    max_turns 24
+    agent {
+        provider "main"
+        system """
+            You are a research subagent. Answer the question by listing and reading
+                files in the workspace. Be thorough but brief.
+            """
+        prompt "{{question}}"
+        using "research"
+        max_turns 24
 
-    exit report {
-        description "Reports findings to the caller."
-        param answer "string" description="The answer, in a few sentences."
-        param sources "array" items="string" description="Workspace paths the answer relies on."
+        exit report {
+            description "Reports findings to the caller."
+            param answer "string" description="The answer, in a few sentences."
+            param sources "array" items="string" description="Workspace paths the answer relies on."
+        }
     }
 }
 
@@ -181,8 +187,16 @@ agent researcher {
 //         field question "Outline this file:\n\n{{.}}"
 //         out "research"
 //     }
-//     // Runs an agent; its outputs are its exits.
-//     agent research "researcher" {
+//     // Runs an agent; its outputs are its exits, which its other
+//     // children route.
+//     agent research {
+//         provider "main"
+//         prompt "{{question}}"
+//         using "research"
+//         exit report {
+//             param answer "string"
+//             param sources "array" items="string"
+//         }
 //         report "success"
 //     }
 //     terminal success {
@@ -233,8 +247,7 @@ agent researcher {
 // invoke="approve" … }` calls it in place of each tool it selects. Its
 // `start` hook gets the call; `next` continues it (with changed `arguments`,
 // if its input has them); whatever reaches `success` is the tool's result,
-// and `error` fails it. Here an `approver` agent (a small model, prompted with
-// `{{tool}}`, exiting `allow` or `deny { param reason "string" }`) approves
+// and `error` fails it. Here an `approver` agent (a small model) approves
 // each call; its own tool calls, if it had any, would skip this intercept.
 //
 // patch approve {
@@ -251,7 +264,13 @@ agent researcher {
 //         field tool "`{{tool}}` of `{{profile}}` in `{{instance}}`"
 //         out "approver"
 //     }
-//     agent approver "approver" {
+//     agent approver {
+//         provider "main"
+//         prompt "May {{tool}} run?"
+//         exit allow
+//         exit deny {
+//             param reason "string"
+//         }
 //         allow "next"
 //         deny "why"
 //     }

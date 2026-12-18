@@ -210,13 +210,12 @@ root ".."
 
 ## trigger
 
-Calls an agent or patch from the TUI, as a command (`/tidy some text`) or
-with keys, passing the prompt's contents to a hook taking `{text}` or an
-object with one string property.
+Calls a patch from the TUI, as a command (`/tidy some text`) or with keys,
+passing the prompt's contents to a hook taking `{text}` or an object with one
+string property.
 
-- `patch`: the agent or patch to call
-- `hook`: which hook; the patch's only hook, or an agent's `start`, by
-  default
+- `patch`: the patch to call
+- `hook`: which hook; the patch's only hook by default
 - `command`: one word, e.g. `"/tidy"`
 - `keys`: with `ctrl-` or `alt-`, or `f3` to `f24`
 - `into`: where the result goes: `"input"`, `"replace"`, `"send"`, or

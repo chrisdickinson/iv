@@ -10,9 +10,9 @@ use indexmap::{IndexMap, IndexSet};
 use ivagent::mcp::oauth::{Browser, OAuth, SystemBrowser};
 use ivagent::mcp::{Auth, McpServer, Transport};
 use ivagent::{
-    AGENT_INTERFACE, CallArgs, Caller, Capability, ERROR, ExitSpec, Image, ImageInstance,
-    InstanceConfig, InstanceScope, Interface, Layer, LayerKind, ObjectArgs, Parameters,
-    ProfileSpec, ProviderPath, REPLY, Reason, Remote, Rename, Requirement, SUCCESS, ScriptArgs,
+    AgentSpec, CallArgs, Caller, Capability, ERROR, ExitSpec, Image, ImageInstance, InstanceConfig,
+    InstanceScope, Interface, Layer, LayerKind, ObjectArgs, PATCH_INTERFACE, Parameters,
+    ProfileSpec, ProviderPath, Reason, Remote, Rename, Requirement, START, SUCCESS, ScriptArgs,
     Selection, Selector, Slot, Template, Text, ToolSpec,
 };
 use ivagent::{Delivery, TriggerSpec};
@@ -23,8 +23,7 @@ use kdl::{KdlDocument, KdlNode, KdlValue};
 use serde_json::{Map, Number, Value};
 
 use crate::{
-    AgentConfig, Config, ConfigError, PatchConfig, PatchNode, ProviderConfig, ProviderKind,
-    RunnerConfig, World,
+    Config, ConfigError, PatchConfig, PatchNode, ProviderConfig, ProviderKind, RunnerConfig, World,
 };
 
 /// The interfaces of the built-in tools.
@@ -53,11 +52,11 @@ pub(crate) fn config(text: &str, path: &Path) -> Result<Config, ConfigError> {
             continue;
         }
         let interface = source.interface(node)?;
-        if interface.name.starts_with(AGENT_INTERFACE) {
+        if interface.name.starts_with(PATCH_INTERFACE) {
             return Err(source.error(
                 node,
                 format!(
-                    "interface `{}`: `{AGENT_INTERFACE}` interfaces are generated for agents",
+                    "interface `{}`: `{PATCH_INTERFACE}` interfaces are generated for patches",
                     interface.name
                 ),
             ));
@@ -83,29 +82,27 @@ pub(crate) fn config(text: &str, path: &Path) -> Result<Config, ConfigError> {
             }
         }
     }
-    // Then each agent's interface, so a world can call any agent.
+    // Then each patch's interface, so a world can call any patch with one
+    // hook.
     for node in doc.nodes() {
-        if node.name().value() != "agent" {
+        if node.name().value() != "patch" {
             continue;
         }
         let name = source.name(node)?;
-        let owner = format!("agent `{name}`");
-        let prompt = source.prompt(node, &owner)?;
-        let description = source.child_text(node, "description", &owner)?;
-        let interface = ivagent::agent::interface(&name, &prompt, description.as_ref());
-        interfaces.insert(interface.name.clone(), Arc::new(interface));
+        if let Some(interface) = source.patch_interface(node, &name)? {
+            interfaces.insert(interface.name.clone(), Arc::new(interface));
+        }
     }
 
-    let mut default_agent = None;
+    let mut default_patch = None;
     let mut slots = IndexMap::new();
     let mut worlds = IndexMap::new();
     let mut instances = IndexMap::new();
-    let mut agents = IndexMap::new();
     let mut patch_nodes = Vec::new();
     for node in doc.nodes() {
         match node.name().value() {
             "interface" => {}
-            // Parsed last: their nodes name instances and agents.
+            // Parsed last: their nodes name instances.
             "patch" => patch_nodes.push(node),
             "database_url" => {
                 return Err(source.error(
@@ -113,7 +110,13 @@ pub(crate) fn config(text: &str, path: &Path) -> Result<Config, ConfigError> {
                     "`database_url` is the runner's: it belongs in runner.kdl",
                 ));
             }
-            "default_agent" => default_agent = Some(source.string(node)?),
+            "default_patch" => default_patch = Some(source.string(node)?),
+            "default_agent" => {
+                return Err(source.error(
+                    node,
+                    "agents are patch nodes now, so the TUI opens a patch: use `default_patch`",
+                ));
+            }
             "provider" => {
                 let name = source.name(node)?;
                 let slot = source.slot(node, &name)?;
@@ -149,8 +152,14 @@ pub(crate) fn config(text: &str, path: &Path) -> Result<Config, ConfigError> {
             }
             "agent" => {
                 let name = source.name(node)?;
-                let agent = source.agent(node, &name)?;
-                source.insert(&mut agents, node, "agent", name, agent)?;
+                return Err(source.error(
+                    node,
+                    format!(
+                        "agents are patch nodes now: write `patch \"{name}\" {{ agent {{ … }} }}`, \
+                         moving `description` to the patch; a patch of only an agent gets a \
+                         `start` hook and a terminal for each exit"
+                    ),
+                ));
             }
             other => {
                 return Err(source.error(node, format!("unknown top-level node `{other}`")));
@@ -160,22 +169,15 @@ pub(crate) fn config(text: &str, path: &Path) -> Result<Config, ConfigError> {
     let mut patches = IndexMap::new();
     for node in patch_nodes {
         let name = source.name(node)?;
-        if agents.contains_key(&name) {
-            return Err(source.error(
-                node,
-                format!("patch `{name}` shares its name with an agent"),
-            ));
-        }
-        let patch = source.patch(node, &name, &worlds, &instances, &agents)?;
+        let patch = source.patch(node, &name, &worlds, &instances)?;
         source.insert(&mut patches, node, "patch", name, patch)?;
     }
     Ok(Config {
-        default_agent,
+        default_patch,
         slots,
         interfaces,
         worlds,
         instances,
-        agents,
         patches,
     })
 }
@@ -1863,40 +1865,50 @@ impl Source<'_> {
 // MARK: Agents
 
 impl Source<'_> {
-    /// Parses an agent. `using` names the instance whose tools it holds.
-    fn agent(&self, node: &KdlNode, name: &str) -> Result<AgentConfig, ConfigError> {
-        let owner = format!("agent `{name}`");
+    /// The children of an agent node that configure it; the rest route its
+    /// outputs.
+    const AGENT_KEYS: &'static [&'static str] =
+        &["provider", "system", "prompt", "using", "max_turns", "exit"];
+
+    /// Parses patch node `node`, an agent named `name` (`<patch>/<node>`).
+    /// Its children that aren't [`Self::AGENT_KEYS`] are routes, which the
+    /// patch checks.
+    fn agent(&self, node: &KdlNode, name: &str, owner: &str) -> Result<AgentSpec, ConfigError> {
         let mut exits = Vec::new();
         for child in node.iter_children() {
             match child.name().value() {
-                "exit" => exits.push(self.exit(child, &owner)?),
-                "provider" | "system" | "prompt" | "using" | "max_turns" | "description" => {}
+                "exit" => exits.push(self.exit(child, owner)?),
                 "world" => {
                     return Err(self.error(
                         child,
                         format!(
                             "{owner}: an agent can't hold a world; define it at the top level and \
-                             name an instance of it, e.g. `world \"{name}\" {{ … }}`, `instance \
-                             \"{name}\" \"{name}\"`, and `using \"{name}\"`"
+                             name an instance of it, e.g. `world \"tools\" {{ … }}`, `instance \
+                             \"tools\" \"tools\"`, and `using \"tools\"`"
                         ),
                     ));
                 }
-                other => {
-                    return Err(
-                        self.error(child, format!("{owner} has unknown child node `{other}`"))
-                    );
+                "description" => {
+                    return Err(self.error(
+                        child,
+                        format!(
+                            "{owner}: `description` describes the patch to its callers, so it \
+                             belongs to the patch"
+                        ),
+                    ));
                 }
+                _ => {}
             }
         }
-        let prompt = self.prompt(node, &owner)?;
-        Ok(AgentConfig {
+        let prompt = self.prompt(node, owner)?;
+        Ok(AgentSpec {
+            name: name.to_owned(),
             provider: self.required_string(node, "provider")?,
-            system: self.child_text(node, "system", &owner)?.unwrap_or_default(),
+            system: self.child_text(node, "system", owner)?.unwrap_or_default(),
             prompt,
             instance: self.child_string(node, "using")?,
             exits,
-            max_turns: self.max_turns(node, &owner)?,
-            description: self.child_text(node, "description", &owner)?,
+            max_turns: self.max_turns(node, owner)?,
         })
     }
 
@@ -2016,9 +2028,9 @@ impl Source<'_> {
         Ok(())
     }
 
-    /// Parses world `name`'s profiles; its caller checks its name. `agent
-    /// "<name>"` is short for a profile of the agent's interface, named
-    /// after the agent.
+    /// Parses world `name`'s profiles; its caller checks its name. `patch
+    /// "<name>"` is short for a profile of the patch's interface, named
+    /// after the patch.
     fn world(
         &self,
         node: &KdlNode,
@@ -2044,12 +2056,28 @@ impl Source<'_> {
                     (profile, spec)
                 }
                 "agent" => {
-                    let (_, props) = self.entries(child, &["as"])?;
                     let agent = self.name(child)?;
+                    return Err(self.error(
+                        child,
+                        format!(
+                            "{owner}: agents are patch nodes now, and a world calls a patch: \
+                             `patch \"{agent}\"`"
+                        ),
+                    ));
+                }
+                "patch" => {
+                    let (_, props) = self.entries(child, &["as"])?;
+                    let patch = self.name(child)?;
                     let interface = interfaces
-                        .get(&format!("{AGENT_INTERFACE}{agent}"))
+                        .get(&format!("{PATCH_INTERFACE}{patch}"))
                         .ok_or_else(|| {
-                            self.error(child, format!("{owner} uses unknown agent `{agent}`"))
+                            self.error(
+                                child,
+                                format!(
+                                    "{owner} uses unknown patch `{patch}`, or one without \
+                                     exactly one hook"
+                                ),
+                            )
                         })?;
                     let rename =
                         match props.get("as") {
@@ -2064,21 +2092,21 @@ impl Source<'_> {
                             }
                         };
                     let spec = ProfileSpec {
-                        name: agent.clone(),
+                        name: patch.clone(),
                         interface: interface.clone(),
                         selection: Selection::All,
                         binding: Value::Object(Map::new()),
                         config: Value::Object(Map::new()),
                         rename,
                     };
-                    (agent, spec)
+                    (patch, spec)
                 }
                 other => {
                     return Err(self.error(
                         child,
                         format!(
                             "{owner} has unknown child node `{other}` (expected `profile` or \
-                             `agent`)"
+                             `patch`)"
                         ),
                     ));
                 }
@@ -2136,7 +2164,6 @@ impl Source<'_> {
         name: &str,
         worlds: &IndexMap<String, World>,
         instances: &IndexMap<String, ImageInstance>,
-        agents: &IndexMap<String, AgentConfig>,
     ) -> Result<PatchConfig, ConfigError> {
         let owner = format!("patch `{name}`");
         if node.entries().len() > 1 {
@@ -2145,13 +2172,22 @@ impl Source<'_> {
                 format!("{owner} takes only its name; its nodes go in children"),
             ));
         }
-        let mut patch = PatchConfig::default();
+        let mut patch = PatchConfig {
+            description: self.child_text(node, "description", &owner)?,
+            ..PatchConfig::default()
+        };
         // Each node's routes: (route, owner, node, output, targets), checked
         // once every node is known.
         let mut routes: Vec<(&KdlNode, String, String, &str, Vec<String>)> = Vec::new();
         for child in node.iter_children() {
             let kind = child.name().value();
-            let id = self.name(child)?;
+            if kind == "description" {
+                continue;
+            }
+            let id = match kind {
+                "agent" => self.agent_id(child, name, &owner)?,
+                _ => self.name(child)?,
+            };
             let owner = format!("{owner} {kind} `{id}`");
             // The outputs it has; an agent's are its exits.
             let outputs: Vec<String> = match kind {
@@ -2337,27 +2373,13 @@ impl Source<'_> {
                     (PatchNode::Render(ObjectArgs { fields }), outputs)
                 }
                 "agent" => {
-                    let agent = match self.entries(child, &[])?.0.as_slice() {
-                        [_, agent] => agent.as_string().map(str::to_owned),
-                        _ => None,
-                    }
-                    .ok_or_else(|| {
-                        self.error(
-                            child,
-                            format!(
-                                "{owner} needs the agent it runs, e.g. `agent {id} \"researcher\"`"
-                            ),
-                        )
-                    })?;
-                    let config = agents.get(&agent).ok_or_else(|| {
-                        self.error(child, format!("{owner} runs unknown agent `{agent}`"))
-                    })?;
-                    let outputs = if config.exits.is_empty() {
-                        vec![REPLY.to_owned()]
-                    } else {
-                        config.exits.iter().map(|exit| exit.name.clone()).collect()
-                    };
-                    (PatchNode::Agent(agent), outputs)
+                    let agent = self.agent(child, &format!("{name}/{id}"), &owner)?;
+                    let outputs = agent
+                        .outputs()
+                        .into_iter()
+                        .map(|(output, _)| output)
+                        .collect();
+                    (PatchNode::Agent(Box::new(agent)), outputs)
                 }
                 _ => {
                     self.entries_named(child, &[], &owner)?;
@@ -2375,6 +2397,7 @@ impl Source<'_> {
                 "terminal" => &["param", "returns"],
                 "script" => &["param", "returns", "source"],
                 "render" => &["field"],
+                "agent" => Self::AGENT_KEYS,
                 _ => &[],
             };
             for route in child
@@ -2453,9 +2476,116 @@ impl Source<'_> {
             .values()
             .any(|node| matches!(node, PatchNode::Hook(_)))
         {
-            return Err(self.error(node, format!("{owner} has no hooks")));
+            // A patch of only an agent is short for one that enters it
+            // through `start` and ends at a terminal for each output.
+            let only = match patch.nodes.values().collect::<Vec<_>>().as_slice() {
+                [PatchNode::Agent(agent)] => Some(agent.clone()),
+                _ => None,
+            };
+            let Some(agent) = only else {
+                return Err(self.error(
+                    node,
+                    format!(
+                        "{owner} has no hooks; only a patch of a single agent gets one inferred"
+                    ),
+                ));
+            };
+            let id = patch.nodes.keys().next().expect("one node").clone();
+            if id == START {
+                return Err(self.error(
+                    node,
+                    format!("{owner}: the agent's id can't be `{START}`, the hook it gets"),
+                ));
+            }
+            let mut nodes = IndexMap::new();
+            nodes.insert(START.to_owned(), PatchNode::Hook(agent.hook()));
+            patch.edges.push(Edge {
+                from: START.into(),
+                output: OUT.into(),
+                to: id.as_str().into(),
+            });
+            nodes.extend(patch.nodes.drain(..));
+            for (output, schema) in agent.outputs() {
+                if output == START || nodes.contains_key(&output) {
+                    return Err(self.error(
+                        node,
+                        format!(
+                            "{owner}: agent `{id}` has an output `{output}`, so it can't infer a \
+                             terminal of that name; write the patch's hook and terminals"
+                        ),
+                    ));
+                }
+                patch.edges.push(Edge {
+                    from: id.as_str().into(),
+                    output: output.as_str().into(),
+                    to: output.as_str().into(),
+                });
+                nodes.insert(output, PatchNode::Terminal(schema));
+            }
+            patch.nodes = nodes;
         }
         Ok(patch)
+    }
+
+    /// Returns an agent node's id: its argument, or the patch's name. The
+    /// form that named a top-level agent, `agent <id> "<agent>"`, is gone.
+    fn agent_id(&self, node: &KdlNode, patch: &str, owner: &str) -> Result<String, ConfigError> {
+        match self.entries(node, &[])?.0.as_slice() {
+            [] => Ok(patch.to_owned()),
+            [id] => id.as_string().map(str::to_owned).ok_or_else(|| {
+                self.error(node, format!("{owner}: an agent node's id is a string"))
+            }),
+            [id, agent, ..] => Err(self.error(
+                node,
+                format!(
+                    "{owner} agent `{}`: agents are written inline now: give this node agent \
+                     `{}`'s definition, `agent {} {{ provider …; prompt …; exit … }}`, beside its \
+                     routes",
+                    id.as_string().unwrap_or_default(),
+                    agent.as_string().unwrap_or_default(),
+                    id.as_string().unwrap_or_default(),
+                ),
+            )),
+        }
+    }
+
+    /// Parses `node` as a patch and returns its interface, `patch:<name>`, if
+    /// it has exactly one hook: written, or inferred for a patch of only an
+    /// agent. It runs before worlds parse, so a world can call any patch.
+    fn patch_interface(
+        &self,
+        node: &KdlNode,
+        name: &str,
+    ) -> Result<Option<Interface>, ConfigError> {
+        let owner = format!("patch `{name}`");
+        let nodes: Vec<&KdlNode> = node
+            .iter_children()
+            .filter(|child| child.name().value() != "description")
+            .collect();
+        let hooks: Vec<&KdlNode> = nodes
+            .iter()
+            .copied()
+            .filter(|child| child.name().value() == "hook")
+            .collect();
+        let hook = match (hooks.as_slice(), nodes.as_slice()) {
+            ([hook], _) => self.params(hook, &owner)?.schema,
+            ([], [agent]) if agent.name().value() == "agent" => {
+                let id = self.agent_id(agent, name, &owner)?;
+                let prompt = self.prompt(agent, &format!("{owner} agent `{id}`"))?;
+                prompt
+                    .values()
+                    .next()
+                    .map(Template::schema)
+                    .unwrap_or_default()
+            }
+            _ => return Ok(None),
+        };
+        let description = self.child_text(node, "description", &owner)?;
+        Ok(Some(ivagent::agent::interface(
+            name,
+            hook,
+            description.as_ref(),
+        )))
     }
 
     /// Returns `node`'s properties, rejecting any argument but its name.

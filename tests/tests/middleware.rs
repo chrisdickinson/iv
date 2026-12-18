@@ -129,21 +129,11 @@ world approver {{
 }}
 instance approver "approver"
 
-agent reader {{
-    provider "main"
-    using "w"
-    prompt "{{{{message}}}}"
-}}
-agent approver {{
-    provider "small"
-    using "approver"
-    prompt "May `{{{{tool}}}}` run?"
-    exit allow {{
-        description "Allows the call."
-    }}
-    exit deny {{
-        description "Denies the call."
-        param reason "string"
+patch reader {{
+    agent {{
+        provider "main"
+        using "w"
+        prompt "{{{{message}}}}"
     }}
 }}
 patch read {{
@@ -215,7 +205,17 @@ patch approve {{
         field tool "{{{{tool}}}}"
         out "approver"
     }}
-    agent approver "approver" {{
+    agent approver {{
+        provider "small"
+        using "approver"
+        prompt "May `{{{{tool}}}}` run?"
+        exit allow {{
+            description "Allows the call."
+        }}
+        exit deny {{
+            description "Denies the call."
+            param reason "string"
+        }}
         allow "next"
         deny "why"
     }}
@@ -359,7 +359,7 @@ async fn read_with_agent(runtime: &Runtime, provider: &ScriptedProvider) -> Stri
     let (terminal, _) = outcome(
         ivcore::spawn(None)
             .call(
-                &runtime.agents["reader"],
+                &runtime.patches["reader"],
                 START,
                 json!({"message": "read the note"}),
                 CallOptions::default(),

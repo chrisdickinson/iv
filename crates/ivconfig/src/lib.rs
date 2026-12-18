@@ -3,12 +3,12 @@
 //!
 //! `iv.kdl` says what the harness is. A world holds profiles, each naming an
 //! interface: from the prelude (`std.kdl`), the document, or one generated
-//! for each agent (`agent:<name>`, whose one tool calls the agent). A world
-//! is a type: `instance <name> "<world>"` instantiates it, and agents
-//! (`using`) and patches (`instance=`) name instances, never worlds. An
-//! agent names a provider slot and the instance it uses. The [`build`]
-//! validates the graph
-//! and emits an [`Image`]. `runner.kdl` says where the harness runs: the
+//! for each patch with one hook (`patch:<name>`, whose one tool calls the
+//! patch). A world is a type: `instance <name> "<world>"` instantiates it,
+//! and patches' nodes (`instance=`, and an agent's `using`) name instances,
+//! never worlds. An agent is a patch node: it names a provider slot and the
+//! instance it uses. The [`build`] validates the graph and emits an
+//! [`Image`]. `runner.kdl` says where the harness runs: the
 //! provider filling each slot, MCP servers implementing interfaces
 //! (`implement`), the database, and the root relative profile paths
 //! resolve against.
@@ -30,10 +30,10 @@ use ivagent::interface::ProfileError;
 use ivagent::mcp::oauth::Browser;
 use ivagent::mcp::{McpServer, Transport};
 use ivagent::{
-    AgentSpec, CALL, CallArgs, Capability, Deployment, ExitSpec, Image, ImageAgent, ImageInstance,
-    ImageProfile, InstanceConfig, Interface, LinkFailure, NEXT, OBJECT, ObjectArgs, ProfileSpec,
-    ProviderBinding, ProviderPath, Registry, Runtime, SCRIPT, START, ScriptArgs, Services, Slot,
-    Template, Text, Trigger, TriggerError, TriggerSpec,
+    AgentSpec, CALL, CallArgs, Capability, Deployment, Image, ImageInstance, ImageProfile,
+    InstanceConfig, Interface, LinkFailure, NEXT, OBJECT, ObjectArgs, ProfileSpec, ProviderBinding,
+    ProviderPath, Registry, Runtime, SCRIPT, START, ScriptArgs, Services, Slot, Text, Trigger,
+    TriggerError, TriggerSpec,
 };
 use ivcore::{Edge, IntrinsicRef, NodeSpec, PatchSpec, Schema};
 use ivllm::{
@@ -49,23 +49,25 @@ pub use import::{Import, import};
 /// What the harness is: `iv.kdl`, parsed.
 #[derive(Clone, Debug)]
 pub struct Config {
-    /// The agent the TUI opens with. Defaults to the first agent.
-    pub default_agent: Option<String>,
+    /// The patch the TUI opens with. Defaults to the first patch.
+    pub default_patch: Option<String>,
     /// Provider requirement slots, with the requirements they declare.
     pub slots: IndexMap<String, Slot>,
-    /// The prelude's interfaces, then the document's, then each agent's.
+    /// The prelude's interfaces, then the document's, then each patch's.
     pub interfaces: IndexMap<String, Arc<Interface>>,
     /// World definitions, by name.
     pub worlds: IndexMap<String, World>,
     /// Instances of the worlds, by name.
     pub instances: IndexMap<String, ImageInstance>,
-    pub agents: IndexMap<String, AgentConfig>,
     pub patches: IndexMap<String, PatchConfig>,
 }
 
 /// A patch as written: its nodes, by id, and the edges their outputs name.
 #[derive(Clone, Debug, Default)]
 pub struct PatchConfig {
+    /// Describes the patch to callers, as its interface's tool, resolved
+    /// for each caller's provider.
+    pub description: Option<Text>,
     pub nodes: IndexMap<String, PatchNode>,
     pub edges: Vec<Edge>,
 }
@@ -83,8 +85,8 @@ pub enum PatchNode {
     Script(Box<ScriptArgs>),
     /// Renders templates into an object of strings.
     Render(ObjectArgs),
-    /// Runs an agent, by name; its outputs are its exits.
-    Agent(String),
+    /// Runs an agent, named `<patch>/<node>`; its outputs are its exits.
+    Agent(Box<AgentSpec>),
     /// Continues the call an intercepting patch is handling.
     Next,
     Wait,
@@ -92,9 +94,8 @@ pub enum PatchNode {
 }
 
 impl PatchConfig {
-    /// Returns the patch as data, embedding each agent's internal patch from
-    /// `agents`.
-    pub fn spec(&self, name: &str, agents: &IndexMap<String, AgentSpec>) -> PatchSpec {
+    /// Returns the patch as data, embedding each agent's internal patch.
+    pub fn spec(&self, name: &str) -> PatchSpec {
         let intrinsic = |name: &str, args: serde_json::Value| {
             NodeSpec::Intrinsic(IntrinsicRef {
                 name: name.to_owned(),
@@ -125,7 +126,7 @@ impl PatchConfig {
                         serde_json::to_value(args).expect("render arguments serialize"),
                     ),
                     PatchNode::Agent(agent) => NodeSpec::Patch {
-                        patch: agents[agent].patch(),
+                        patch: agent.patch(),
                         hook: START.into(),
                     },
                     PatchNode::Next => intrinsic(NEXT, serde_json::json!({})),
@@ -145,25 +146,6 @@ impl PatchConfig {
 
 /// A world: its profiles, by name.
 pub type World = IndexMap<String, ProfileSpec>;
-
-#[derive(Clone, Debug)]
-pub struct AgentConfig {
-    /// The provider slot the agent runs on.
-    pub provider: String,
-    pub system: Text,
-    /// The prompt template; the agent's input schema is inferred from it,
-    /// and every variant infers the same one.
-    pub prompt: Text<Template>,
-    /// The world instance the agent uses, by name.
-    pub instance: Option<String>,
-    /// The exit requirement: tools the agent must conclude by calling.
-    pub exits: Vec<ExitSpec>,
-    /// How many turns the agent may take; unlimited when `None`.
-    pub max_turns: Option<usize>,
-    /// Describes the agent to callers, as its interface's tool, resolved for
-    /// each caller's provider.
-    pub description: Option<Text>,
-}
 
 /// Where the harness runs: `runner.kdl`, parsed.
 #[derive(Clone, Debug)]
@@ -272,10 +254,10 @@ pub enum ConfigError {
     },
     #[error("parsing `{path}`: {message}")]
     Parse { path: PathBuf, message: String },
-    #[error("no agents are configured")]
-    NoAgents,
-    #[error("unknown agent `{0}`")]
-    UnknownAgent(String),
+    #[error("no patches are configured")]
+    NoPatches,
+    #[error("`default_patch` names unknown patch `{0}`")]
+    UnknownPatch(String),
     #[error("agent `{agent}` uses unknown provider slot `{slot}`")]
     UnknownSlot { agent: String, slot: String },
     #[error("agent `{agent}` uses unknown instance `{instance}`")]
@@ -312,23 +294,14 @@ impl Config {
         parse::config(text, path)
     }
 
-    /// Returns each agent as data.
-    pub fn agent_specs(&self) -> IndexMap<String, AgentSpec> {
-        self.agents
-            .iter()
-            .map(|(name, agent)| {
-                let spec = AgentSpec {
-                    name: name.clone(),
-                    provider: agent.provider.clone(),
-                    system: agent.system.clone(),
-                    prompt: agent.prompt.clone(),
-                    instance: agent.instance.clone(),
-                    exits: agent.exits.clone(),
-                    max_turns: agent.max_turns,
-                };
-                (name.clone(), spec)
+    /// Returns each patch's agents, named `<patch>/<node>`.
+    pub fn agents(&self) -> impl Iterator<Item = &AgentSpec> {
+        self.patches.values().flat_map(|patch| {
+            patch.nodes.values().filter_map(|node| match node {
+                PatchNode::Agent(agent) => Some(agent.as_ref()),
+                _ => None,
             })
-            .collect()
+        })
     }
 }
 
@@ -432,15 +405,15 @@ fn read(path: &Path) -> Result<String, ConfigError> {
 /// for an agent with exits. Agents may call each other in cycles: an agent
 /// is called by name when its tool runs.
 pub fn build(config: &Config) -> Result<Image, ConfigError> {
-    let default_agent = match &config.default_agent {
-        Some(name) if config.agents.contains_key(name) => name.clone(),
-        Some(name) => return Err(ConfigError::UnknownAgent(name.clone())),
+    let default_patch = match &config.default_patch {
+        Some(name) if config.patches.contains_key(name) => name.clone(),
+        Some(name) => return Err(ConfigError::UnknownPatch(name.clone())),
         None => config
-            .agents
+            .patches
             .keys()
             .next()
             .cloned()
-            .ok_or(ConfigError::NoAgents)?,
+            .ok_or(ConfigError::NoPatches)?,
     };
     let mut tools = IndexMap::with_capacity(config.worlds.len());
     for (name, world) in &config.worlds {
@@ -465,9 +438,8 @@ pub fn build(config: &Config) -> Result<Image, ConfigError> {
             world: world.clone(),
         });
     }
-    let specs = config.agent_specs();
     let mut slots = config.slots.clone();
-    for spec in specs.values() {
+    for spec in config.agents() {
         let has_tools = match &spec.instance {
             None => false,
             Some(instance) => {
@@ -510,7 +482,7 @@ pub fn build(config: &Config) -> Result<Image, ConfigError> {
         .map(|profile| profile.interface.name.as_str())
         .collect();
     Ok(Image {
-        default_agent,
+        default_patch,
         slots,
         interfaces: config
             .interfaces
@@ -530,14 +502,10 @@ pub fn build(config: &Config) -> Result<Image, ConfigError> {
             })
             .collect(),
         instances: config.instances.clone(),
-        agents: specs
-            .iter()
-            .map(|(name, spec)| (name.clone(), ImageAgent::from(spec)))
-            .collect(),
         patches: config
             .patches
             .iter()
-            .map(|(name, patch)| (name.clone(), patch.spec(name, &specs)))
+            .map(|(name, patch)| (name.clone(), patch.spec(name)))
             .collect(),
     })
 }
@@ -712,6 +680,22 @@ mod tests {
 
     use super::{Config, ConfigError, ProviderKind, RunnerConfig, assemble, build};
 
+    /// Returns the agent of short-form patch `patch`.
+    fn agent<'c>(config: &'c Config, patch: &str) -> &'c ivagent::AgentSpec {
+        let name = format!("{patch}/{patch}");
+        config
+            .agents()
+            .find(|agent| agent.name == name)
+            .unwrap_or_else(|| panic!("no agent `{name}`"))
+    }
+
+    /// Returns the instance the agent of short-form patch `patch` uses.
+    fn agent_instance(image: &ivagent::Image, patch: &str) -> Option<String> {
+        ivagent::agent::embedded(&image.patches[patch])[0]
+            .instance
+            .clone()
+    }
+
     // MARK: Linking
 
     #[test]
@@ -740,9 +724,11 @@ world a {
 }
 instance a "a"
 
-agent a {
-    provider "local"
-    using "a"
+patch a {
+    agent {
+        provider "local"
+        using "a"
+    }
 }
 "#,
             Path::new("iv.kdl"),
@@ -800,9 +786,11 @@ world a {
 }
 instance a "a"
 
-agent a {
-    provider "local"
-    using "a"
+patch a {
+    agent {
+        provider "local"
+        using "a"
+    }
 }
 "#,
             Path::new("iv.kdl"),
@@ -982,9 +970,11 @@ world a {
 }
 instance a "a"
 
-agent a {
-    provider "local"
-    using "a"
+patch a {
+    agent {
+        provider "local"
+        using "a"
+    }
 }
 "#,
             Path::new("iv.kdl"),
@@ -998,7 +988,7 @@ agent a {
     }
 
     #[test]
-    fn test_world_lists_profiles_and_agents() {
+    fn test_world_lists_profiles_and_patches() {
         let config = Config::parse(
             r#"
 world a {
@@ -1007,31 +997,35 @@ world a {
         only "read_file" "list_dir" "search"
         as "deps_*"
     }
-    agent "b" as="ask"
+    patch "b" as="ask"
 }
 instance a "a"
 
-agent a {
-    provider "local"
-    using "a"
+patch a {
+    agent {
+        provider "local"
+        using "a"
+    }
 }
-agent b {
-    provider "local"
+patch b {
     description "Asks b." {
         anthropic "Asks b, Claude."
     }
-    prompt "{{question}}"
+    agent {
+        provider "local"
+        prompt "{{question}}"
+    }
 }
 "#,
             Path::new("iv.kdl"),
         )
         .unwrap();
-        assert_eq!(config.agents["a"].instance.as_deref(), Some("a"));
+        assert_eq!(agent(&config, "a").instance.as_deref(), Some("a"));
         let world = &config.worlds["a"];
         assert_eq!(world.keys().collect::<Vec<_>>(), ["deps", "b"]);
         assert_eq!(world["deps"].rename, Some("deps_*".parse().unwrap()));
         let b = &world["b"];
-        assert_eq!(b.interface.name, "agent:b");
+        assert_eq!(b.interface.name, "patch:b");
         assert_eq!(b.rename, Some("ask".parse().unwrap()));
         let tool = &b.interface.tools[0];
         assert_eq!(tool.name, "b");
@@ -1051,12 +1045,36 @@ agent b {
     }
 
     #[test]
-    fn test_world_rejects_an_unknown_agent() {
+    fn test_world_rejects_an_unknown_patch() {
         let error =
-            Config::parse("world a {\n    agent \"nope\"\n}\n", Path::new("iv.kdl")).unwrap_err();
+            Config::parse("world a {\n    patch \"nope\"\n}\n", Path::new("iv.kdl")).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "parsing `iv.kdl`: line 2: world `a` uses unknown agent `nope`"
+            "parsing `iv.kdl`: line 2: world `a` uses unknown patch `nope`, or one without \
+             exactly one hook"
+        );
+    }
+
+    #[test]
+    fn test_retired_agent_syntax_explains_its_replacement() {
+        let error = |text: &str| {
+            Config::parse(text, Path::new("iv.kdl"))
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(
+            error("agent a {\n    provider \"main\"\n}\n")
+                .contains("agents are patch nodes now: write `patch \"a\" { agent { … } }`")
+        );
+        assert!(error("world a {\n    agent \"b\"\n}\n").contains("`patch \"b\"`"));
+        assert!(error("default_agent \"a\"\n").contains("use `default_patch`"));
+        assert!(
+            error("patch p {\n    hook start\n    agent a \"b\"\n}\n")
+                .contains("agents are written inline now")
+        );
+        assert!(
+            error("patch p {\n    agent {\n        provider \"main\"\n        description \"x\"\n    }\n}\n")
+                .contains("belongs to the patch")
         );
     }
 
@@ -1225,15 +1243,129 @@ world code {
     profile time
 }
 instance code "code"
-agent helper {
-    provider "main"
-    system "Help."
-    prompt "{{question}}"
+patch helper {
+    agent {
+        provider "main"
+        system "Help."
+        prompt "{{question}}"
+    }
 }
 "#;
 
     fn patch_error(patch: &str) -> String {
         parse_error(&format!("{PATCH_HARNESS}{patch}"))
+    }
+
+    #[test]
+    fn test_a_patch_of_only_an_agent_infers_its_hook_and_terminals() {
+        let config = Config::parse(
+            r#"
+provider main
+patch ask {
+    description "Asks."
+    agent {
+        provider "main"
+        prompt "{{question}}"
+        exit report {
+            param answer "string"
+        }
+        exit give_up
+    }
+}
+patch chat {
+    agent talk {
+        provider "main"
+    }
+}
+"#,
+            Path::new("iv.kdl"),
+        )
+        .unwrap();
+        let names: Vec<&str> = config.agents().map(|agent| agent.name.as_str()).collect();
+        assert_eq!(names, ["ask/ask", "chat/talk"]);
+        let image = build(&config).unwrap();
+        let edges = |patch: &str| -> Vec<String> {
+            image.patches[patch]
+                .edges
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        };
+        assert_eq!(
+            edges("ask"),
+            [
+                "start.out -> ask",
+                "ask.report -> report",
+                "ask.give_up -> give_up"
+            ]
+        );
+        assert_eq!(edges("chat"), ["start.out -> talk", "talk.reply -> reply"]);
+        assert_eq!(
+            image.patches["ask"].nodes["start"],
+            ivcore::NodeSpec::Hook {
+                schema: "{{question}}"
+                    .parse::<ivagent::Template>()
+                    .unwrap()
+                    .schema()
+            }
+        );
+        // Its interface takes the hook's input, and the patch's description.
+        let interface = &config.interfaces["patch:ask"];
+        assert_eq!(interface.tools[0].name, "ask");
+        assert_eq!(
+            interface.tools[0]
+                .description
+                .fallback
+                .as_ref()
+                .map(ToString::to_string),
+            Some("Asks.".to_owned())
+        );
+    }
+
+    #[test]
+    fn test_only_patches_with_one_hook_have_interfaces() {
+        let config = Config::parse(
+            r#"
+patch one {
+    hook go {
+        param text "string"
+        out "done"
+    }
+    terminal done
+}
+patch two {
+    hook a {
+        out "done"
+    }
+    hook b {
+        out "done"
+    }
+    terminal done
+}
+"#,
+            Path::new("iv.kdl"),
+        )
+        .unwrap();
+        let one = &config.interfaces["patch:one"];
+        assert_eq!(
+            one.tools[0].parameters.schema,
+            Schema::object([("text", Schema::string())])
+        );
+        assert!(!config.interfaces.contains_key("patch:two"));
+        assert_eq!(
+            parse_error(
+                "patch two {\n    hook a\n    hook b\n}\nworld w {\n    patch \"two\"\n}\n"
+            ),
+            "parsing `iv.kdl`: line 6: world `w` uses unknown patch `two`, or one without \
+             exactly one hook"
+        );
+        assert_eq!(
+            parse_error(
+                "patch p {\n    agent {\n        provider \"main\"\n        exit p\n    }\n}\n"
+            ),
+            "parsing `iv.kdl`: line 1: patch `p`: agent `p` has an output `p`, so it can't infer \
+             a terminal of that name; write the patch's hook and terminals"
+        );
     }
 
     #[test]
@@ -1253,7 +1385,10 @@ patch p {{
         field question "{{{{.}}}}"
         out "helper"
     }}
-    agent helper "helper" {{
+    agent helper {{
+        provider "main"
+        system "Help."
+        prompt "{{{{question}}}}"
         reply "first"
     }}
     select first {{
@@ -1345,58 +1480,61 @@ patch p {{
         let cases = [
             (
                 r#"patch p { hook start { out "x" } }"#,
-                "line 12: patch `p` hook `start` output `out` goes to unknown node `x`",
+                "line 14: patch `p` hook `start` output `out` goes to unknown node `x`",
             ),
             (
                 r#"patch p { hook start { done "end" }; terminal end }"#,
-                "line 12: patch `p` hook `start` has no output `done`; its outputs are `out`",
+                "line 14: patch `p` hook `start` has no output `done`; its outputs are `out`",
             ),
             (
                 r#"patch p { hook a { out "b" }; hook b }"#,
-                "line 12: patch `p` hook `a` output `out` goes to hook `b`; hooks have no \
+                "line 14: patch `p` hook `a` output `out` goes to hook `b`; hooks have no \
                  incoming edges",
             ),
             (
                 r#"patch p { hook a; call c instance="code" profile="time" tool="later" }"#,
-                "line 12: patch `p` call `c`: profile `time` doesn't select a tool `later`",
+                "line 14: patch `p` call `c`: profile `time` doesn't select a tool `later`",
             ),
             (
                 r#"patch p { hook a; call c instance="nope" profile="time" tool="now" }"#,
-                "line 12: patch `p` call `c` names unknown instance `nope`",
+                "line 14: patch `p` call `c` names unknown instance `nope`",
             ),
             (
                 r#"patch p { hook a; agent b "nobody" }"#,
-                "line 12: patch `p` agent `b` runs unknown agent `nobody`",
+                "line 14: patch `p` agent `b`: agents are written inline now: give this node \
+                 agent `nobody`'s definition, `agent b { provider …; prompt …; exit … }`, beside \
+                 its routes",
             ),
             (
-                r#"patch p { hook a; agent b "helper" { verdict "a" } }"#,
-                "line 12: patch `p` agent `b` has no output `verdict`; its outputs are `reply`",
+                r#"patch p { hook a; agent b { provider "main"; verdict "a" } }"#,
+                "line 14: patch `p` agent `b` has no output `verdict`; its outputs are `reply`",
             ),
             (
                 r#"patch p { hook a; script s instance="code" }"#,
-                "line 12: patch `p` script `s` needs its `source`, a module whose default export \
+                "line 14: patch `p` script `s` needs its `source`, a module whose default export \
                  runs it",
             ),
             (
                 r#"patch p { hook a; script s instance="nowhere" { source "" } }"#,
-                "line 12: patch `p` script `s` names unknown instance `nowhere`",
+                "line 14: patch `p` script `s` names unknown instance `nowhere`",
             ),
             (
                 r#"patch p { hook a; script s instance="code" profile="time" { source "" } }"#,
-                "line 12: patch `p` script `s` takes no `profile=`: it imports a profile's tools \
+                "line 14: patch `p` script `s` takes no `profile=`: it imports a profile's tools \
                  from `iv:<instance>/<profile>`",
             ),
             (
                 r#"patch p { terminal t }"#,
-                "line 12: patch `p` has no hooks",
+                "line 14: patch `p` has no hooks; only a patch of a single agent gets one \
+                 inferred",
             ),
             (
                 r#"patch helper { hook a }"#,
-                "line 12: patch `helper` shares its name with an agent",
+                "line 14: patch `helper` is defined twice",
             ),
             (
                 r#"patch p { hook a; loop b }"#,
-                "line 12: patch `p` has unknown node kind `loop` (expected hook, terminal, \
+                "line 14: patch `p` has unknown node kind `loop` (expected hook, terminal, \
                  call, next, script, render, agent, wait or select)",
             ),
         ];
@@ -1555,23 +1693,25 @@ world w {
         let config = Config::parse(
             r#"
 provider local
-agent researcher {
-    provider "local"
-    system "Be thorough." {
-        anthropic "Be thorough, Claude."
-    }
-    prompt "{{question}}"
-    exit report {
-        description "Reports findings." {
-            thinkingmachines "Reports findings to the caller."
+patch researcher {
+    agent {
+        provider "local"
+        system "Be thorough." {
+            anthropic "Be thorough, Claude."
         }
-        param answer "string" {
-            description "The answer, in a few sentences." {
-                thinkingmachines:inkling "The answer, in at most three sentences."
-                thinkingmachines:inkling:3 "Unused."
+        prompt "{{question}}"
+        exit report {
+            description "Reports findings." {
+                thinkingmachines "Reports findings to the caller."
             }
+            param answer "string" {
+                description "The answer, in a few sentences." {
+                    thinkingmachines:inkling "The answer, in at most three sentences."
+                    thinkingmachines:inkling:3 "Unused."
+                }
+            }
+            param sources "array" items="string" description="Workspace paths."
         }
-        param sources "array" items="string" description="Workspace paths."
     }
 }
 "#,
@@ -1597,7 +1737,13 @@ provider local {
             middleware: Arc::new([]),
         };
         let runtime = assemble(&config, &runner, &services, &Registry::builtin()).unwrap();
-        let patch = &runtime.agents["researcher"];
+        // The agent's internal patch, which the patch's node embeds.
+        let node = runtime.patches["researcher"]
+            .node(&"researcher".into())
+            .unwrap();
+        let ivcore::NodeKind::Patch { patch, .. } = &node.kind else {
+            panic!("an agent node embeds its patch");
+        };
         // The image is provider-agnostic: terminals keep the fallbacks, and
         // the facilitator, linked for the provider, carries the variants.
         let terminal = |id: &str| {
@@ -1625,10 +1771,12 @@ provider local {
         let config = Config::parse(
             r#"
 provider local
-agent a {
-    provider "local"
-    system {
-        anthropic "Hello, Claude."
+patch a {
+    agent {
+        provider "local"
+        system {
+            anthropic "Hello, Claude."
+        }
     }
 }
 "#,
@@ -1660,7 +1808,7 @@ provider local {
         assert_eq!(failure.problems.len(), 1, "{failure}");
         assert_eq!(
             failure.problems[0].to_string(),
-            "agent `a`: node `facilitator` (`iv:facilitator`): `system` has no variant for \
+            "patch `a`: node `facilitator` (`iv:facilitator`): `system` has no variant for \
              provider path `openai:gpt` and no fallback"
         );
     }
@@ -1716,10 +1864,12 @@ world w {
     fn test_prompt_variants_must_infer_the_same_input() {
         let error = Config::parse(
             r#"
-agent a {
-    provider "local"
-    prompt "{{message}}" {
-        anthropic "{{message}} ({{context}})"
+patch a {
+    agent {
+        provider "local"
+        prompt "{{message}}" {
+            anthropic "{{message}} ({{context}})"
+        }
     }
 }
 "#,
@@ -1728,7 +1878,7 @@ agent a {
         .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "parsing `iv.kdl`: line 4: agent `a`: every `prompt` variant must infer the same \
+            "parsing `iv.kdl`: line 5: patch `a` agent `a`: every `prompt` variant must infer the same \
              input, but `anthropic` infers {message, context, ..} and the fallback infers \
              {message, ..}"
         );
@@ -1738,10 +1888,12 @@ agent a {
     fn test_variant_keys_must_be_provider_paths() {
         let error = Config::parse(
             r#"
-agent a {
-    provider "local"
-    system "Hi." {
-        "anthropic::claude" "Hi, Claude."
+patch a {
+    agent {
+        provider "local"
+        system "Hi." {
+            "anthropic::claude" "Hi, Claude."
+        }
     }
 }
 "#,
@@ -1750,7 +1902,7 @@ agent a {
         .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "parsing `iv.kdl`: line 5: agent `a`: `system` variant: `anthropic::claude` is not \
+            "parsing `iv.kdl`: line 6: patch `a` agent `a`: `system` variant: `anthropic::claude` is not \
              a provider path (`:`-separated, non-empty segments)"
         );
     }
@@ -1770,7 +1922,7 @@ agent a {
             middleware: Arc::new([]),
         };
         let runtime = assemble(&config, &runner, &services, &Registry::builtin()).unwrap();
-        assert!(runtime.agents.contains_key(&runtime.default_agent));
+        assert!(runtime.patches.contains_key(&runtime.default_patch));
         runner.triggers(&runtime).unwrap();
     }
 
@@ -1789,9 +1941,8 @@ agent a {
             middleware: Arc::new([]),
         };
         let runtime = assemble(&config, &runner, &services, &Registry::builtin()).unwrap();
-        let specs = config.agent_specs();
-        for (name, patch) in &runtime.agents {
-            let spec = specs[name].patch();
+        for (name, patch) in &runtime.patches {
+            let spec = config.patches[name].spec(name);
             assert_eq!(patch.spec().unwrap(), spec, "{name}");
             let json = serde_json::to_value(&**patch).unwrap();
             assert_eq!(serde_json::from_value::<PatchSpec>(json).unwrap(), spec);
@@ -1803,9 +1954,11 @@ agent a {
         let config = Config::parse(
             r#"
 provider local
-agent a {
-    provider "local"
-    system "Hi."
+patch a {
+    agent {
+        provider "local"
+        system "Hi."
+    }
 }
 "#,
             Path::new("iv.kdl"),
@@ -1835,7 +1988,7 @@ provider local {
         assert_eq!(failure.problems.len(), 1, "{failure}");
         assert_eq!(
             failure.problems[0].to_string(),
-            "agent `a`: node `render` (`iv:render`): no intrinsic named `iv:render` is registered"
+            "patch `a`: node `render` (`iv:render`): no intrinsic named `iv:render` is registered"
         );
     }
 
@@ -1850,7 +2003,7 @@ provider local {
         assert_eq!(read, image);
         assert_eq!(read.hash(), image.hash());
         let file: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(file["format"], 4);
+        assert_eq!(file["format"], 5);
         assert_eq!(file["hash"], image.hash().to_string());
     }
 
@@ -1871,7 +2024,7 @@ provider local {
             Image::from_json(r#"{"format": 1, "hash": "?", "image": {"old": true}}"#).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "the image is format 1; this runner reads format 4"
+            "the image is format 1; this runner reads format 5"
         );
     }
 
@@ -1883,18 +2036,22 @@ provider main {
     requires "tools"
 }
 world a {
-    agent "b"
+    patch "b"
 }
 instance a "a"
 
-agent a {
-    provider "main"
-    using "a"
+patch a {
+    agent {
+        provider "main"
+        using "a"
+    }
 }
-agent b {
-    provider "main"
-    exit done {
-        description "Finishes."
+patch b {
+    agent {
+        provider "main"
+        exit done {
+            description "Finishes."
+        }
     }
 }
 "#,
@@ -1911,13 +2068,13 @@ agent b {
             requires,
             [
                 "the slot requires `tools`",
-                "agent `a` has tools and requires `tools`",
-                "agent `b` has tools and requires `tools`",
-                "agent `b` has exits and requires `structured_output`",
+                "agent `a/a` has tools and requires `tools`",
+                "agent `b/b` has tools and requires `tools`",
+                "agent `b/b` has exits and requires `structured_output`",
             ]
         );
-        assert_eq!(image.agents["a"].instance.as_deref(), Some("a"));
-        assert_eq!(image.agents["b"].instance, None);
+        assert_eq!(agent_instance(&image, "a").as_deref(), Some("a"));
+        assert_eq!(agent_instance(&image, "b"), None);
     }
 
     #[test]
@@ -1938,17 +2095,23 @@ world a {
 }
 instance a "a"
 
-agent a {
-    provider "main"
-    using "a"
+patch a {
+    agent {
+        provider "main"
+        using "a"
+    }
 }
-agent b {
-    provider "spare"
+patch b {
+    agent {
+        provider "spare"
+    }
 }
-agent c {
-    provider "main"
-    exit done {
-        description "Finishes."
+patch c {
+    agent {
+        provider "main"
+        exit done {
+            description "Finishes."
+        }
     }
 }
 "#,
@@ -1988,7 +2151,7 @@ provider main {
         );
         assert_eq!(
             problems,
-            "  provider slot `main` (thinkingmachines:inkling:2-mini):\n    agent `c` has exits \
+            "  provider slot `main` (thinkingmachines:inkling:2-mini):\n    agent `c/c` has exits \
              and requires `structured_output`; the provider doesn't declare it\n  provider slot \
              `spare`: the runner doesn't fill it\n  instance `a`: profile `tracker`: no implementation of \
              interface `issues` is registered"
@@ -2108,8 +2271,10 @@ provider main {
         context_size_request 32768
     }
 }
-agent a {
-    provider "main"
+patch a {
+    agent {
+        provider "main"
+    }
 }
 "#,
             Path::new("iv.kdl"),
@@ -2174,7 +2339,7 @@ agent a {
         };
         let runtime = assemble(&config, &runner, &services, &Registry::builtin()).unwrap();
         assert_eq!(runtime.image, build(&config).unwrap().hash());
-        for patch in runtime.agents.values() {
+        for patch in runtime.patches.values() {
             assert_eq!(patch.image(), Some(runtime.image));
         }
     }
@@ -2183,11 +2348,14 @@ agent a {
 
     #[test]
     fn test_build_rejects_an_unknown_slot() {
-        let config =
-            Config::parse("agent a {\n    provider \"main\"\n}\n", Path::new("iv.kdl")).unwrap();
+        let config = Config::parse(
+            "patch a {\n    agent {\n        provider \"main\"\n    }\n}\n",
+            Path::new("iv.kdl"),
+        )
+        .unwrap();
         assert_eq!(
             build(&config).unwrap_err().to_string(),
-            "agent `a` uses unknown provider slot `main`"
+            "agent `a/a` uses unknown provider slot `main`"
         );
     }
 
@@ -2220,9 +2388,11 @@ world x {
 }
 instance x "x"
 
-agent x {
-    provider "main"
-    using "x"
+patch x {
+    agent {
+        provider "main"
+        using "x"
+    }
 }
 "#,
             Path::new("iv.kdl"),
@@ -2246,11 +2416,13 @@ world x {
 }
 instance x "x"
 
-agent x {
-    provider "main"
-    using "x"
-    exit now {
-        description "Ends."
+patch x {
+    agent {
+        provider "main"
+        using "x"
+        exit now {
+            description "Ends."
+        }
     }
 }
 "#,
@@ -2259,7 +2431,7 @@ agent x {
         .unwrap();
         assert_eq!(
             build(&config).unwrap_err().to_string(),
-            "agent `x`: exit `now` shadows a tool in world `x`"
+            "agent `x/x`: exit `now` shadows a tool in world `x`"
         );
     }
 
@@ -2319,15 +2491,19 @@ agent x {
         let config = Config::parse(
             r#"
 provider local
-agent ask {
-    provider "local"
-    system "Be brief."
-    prompt "{{message}}"
+patch ask {
+    agent {
+        provider "local"
+        system "Be brief."
+        prompt "{{message}}"
+    }
 }
-agent pair {
-    provider "local"
-    system "Be brief."
-    prompt "{{a}} {{b}}"
+patch pair {
+    agent {
+        provider "local"
+        system "Be brief."
+        prompt "{{a}} {{b}}"
+    }
 }
 "#,
             Path::new("iv.kdl"),
@@ -2370,7 +2546,7 @@ agent pair {
             link("trigger a {\n    patch \"ask\"\n    keys \"alt-a\"\n    finish \"nope\"\n}\n")
                 .unwrap_err();
         assert!(
-            error.to_string().contains("unknown agent or patch `nope`"),
+            error.to_string().contains("unknown patch `nope`"),
             "{error}"
         );
 
@@ -2694,9 +2870,11 @@ world a {
 }
 instance a "a"
 
-agent a {
-    provider "main"
-    using "a"
+patch a {
+    agent {
+        provider "main"
+        using "a"
+    }
 }
 "#,
             Path::new("iv.kdl"),
@@ -2723,7 +2901,7 @@ implement issues {
             middleware: Arc::new([]),
         };
         let runtime = assemble(&config, &runner, &services, &Registry::builtin()).unwrap();
-        assert!(runtime.agents.contains_key("a"));
+        assert!(runtime.patches.contains_key("a"));
     }
 
     // MARK: Binding and configuration
@@ -2768,9 +2946,11 @@ world w {
     }
 }
 instance w "w"
-agent a {
-    provider "main"
-    using "w"
+patch a {
+    agent {
+        provider "main"
+        using "w"
+    }
 }
 "#;
 
@@ -2966,21 +3146,27 @@ world z {
         interface "fs"
         except "write_file" "edit_file" "delete_file"
     }
-    agent "z"
+    patch "z"
 }
 instance z "z"
 
-agent x {
-    provider "main"
-    using "shared"
+patch x {
+    agent {
+        provider "main"
+        using "shared"
+    }
 }
-agent y {
-    provider "main"
-    using "shared"
+patch y {
+    agent {
+        provider "main"
+        using "shared"
+    }
 }
-agent z {
-    provider "main"
-    using "z"
+patch z {
+    agent {
+        provider "main"
+        using "z"
+    }
 }
 "#;
 
@@ -2989,36 +3175,53 @@ agent z {
         let config = Config::parse(WORLDS, Path::new("iv.kdl")).unwrap();
         assert_eq!(config.worlds.keys().collect::<Vec<_>>(), ["shared", "z"]);
         let image = build(&config).unwrap();
-        assert_eq!(image.agents["x"].instance.as_deref(), Some("shared"));
-        assert_eq!(image.agents["y"].instance.as_deref(), Some("shared"));
-        assert_eq!(image.agents["z"].instance.as_deref(), Some("z"));
+        assert_eq!(agent_instance(&image, "x").as_deref(), Some("shared"));
+        assert_eq!(agent_instance(&image, "y").as_deref(), Some("shared"));
+        assert_eq!(agent_instance(&image, "z").as_deref(), Some("z"));
     }
 
     #[test]
     fn test_agents_cannot_hold_a_world() {
         let error = Config::parse(
-            "provider main\nagent a {\n    provider \"main\"\n    world tools {\n    }\n}\n",
+            "provider main\npatch a {\n    agent {\n        provider \"main\"\n        world tools \
+             {\n        }\n    }\n}\n",
             Path::new("iv.kdl"),
         )
         .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "parsing `iv.kdl`: line 4: agent `a`: an agent can't hold a world; define it at the top \
-             level and name an instance of it, e.g. `world \"a\" { … }`, `instance \"a\" \"a\"`, \
-             and `using \"a\"`"
+            "parsing `iv.kdl`: line 5: patch `a` agent `a`: an agent can't hold a world; define it \
+             at the top level and name an instance of it, e.g. `world \"tools\" { … }`, `instance \
+             \"tools\" \"tools\"`, and `using \"tools\"`"
         );
     }
 
     #[test]
     fn test_instances_of_one_world_are_named_apart() {
         let config = Config::parse(
-            "provider main\nworld tools {\n}\ninstance a \"tools\"\ninstance b \"tools\" \
-             scope=\"call\"\nagent a {\n    provider \"main\"\n    using \"a\"\n}\n\
-             agent b {\n    provider \"main\"\n    using \"b\"\n}\n",
+            r#"
+provider main
+world tools {
+}
+instance a "tools"
+instance b "tools" scope="call"
+patch a {
+    agent {
+        provider "main"
+        using "a"
+    }
+}
+patch b {
+    agent {
+        provider "main"
+        using "b"
+    }
+}
+"#,
             Path::new("iv.kdl"),
         )
         .unwrap();
-        assert_eq!(config.agents["b"].instance.as_deref(), Some("b"));
+        assert_eq!(agent(&config, "b").instance.as_deref(), Some("b"));
         let image = build(&config).unwrap();
         assert_eq!(image.instances["a"].scope, ivagent::InstanceScope::Tree);
         assert_eq!(image.instances["b"].scope, ivagent::InstanceScope::Call);
@@ -3029,17 +3232,20 @@ agent z {
     fn test_max_turns_defaults_to_unlimited() {
         let turns = |line: &str| {
             Config::parse(
-                &format!("provider main\nagent a {{\n    provider \"main\"\n    {line}\n}}\n"),
+                &format!(
+                    "provider main\npatch a {{\n    agent {{\n        provider \"main\"\n        \
+                     {line}\n    }}\n}}\n"
+                ),
                 Path::new("iv.kdl"),
             )
-            .map(|config| config.agents["a"].max_turns)
+            .map(|config| agent(&config, "a").max_turns)
         };
         assert_eq!(turns("").unwrap(), None);
         assert_eq!(turns("max_turns unlimited").unwrap(), None);
         assert_eq!(turns("max_turns 8").unwrap(), Some(8));
         assert_eq!(
             turns("max_turns 0").unwrap_err().to_string(),
-            "parsing `iv.kdl`: line 4: agent `a`: `max_turns` is a positive integer, or \
+            "parsing `iv.kdl`: line 5: patch `a` agent `a`: `max_turns` is a positive integer, or \
              `unlimited`"
         );
     }
@@ -3057,7 +3263,8 @@ agent z {
              or \"runner\", not `forever`"
         );
         let config = Config::parse(
-            "provider main\ninstance i \"nope\"\nagent a {\n    provider \"main\"\n}\n",
+            "provider main\ninstance i \"nope\"\npatch a {\n    agent {\n        provider \
+             \"main\"\n    }\n}\n",
             Path::new("iv.kdl"),
         )
         .unwrap();
@@ -3066,7 +3273,8 @@ agent z {
             "instance `i` instantiates unknown world `nope`"
         );
         let config = Config::parse(
-            "provider main\nworld w {\n}\nagent a {\n    provider \"main\"\n}\n",
+            "provider main\nworld w {\n}\npatch a {\n    agent {\n        provider \"main\"\n    \
+             }\n}\n",
             Path::new("iv.kdl"),
         )
         .unwrap();
@@ -3097,27 +3305,49 @@ agent z {
     #[test]
     fn test_build_rejects_an_unknown_world() {
         let config = Config::parse(
-            "provider main\nagent a {\n    provider \"main\"\n    using \"nope\"\n}\n",
+            "provider main\npatch a {\n    agent {\n        provider \"main\"\n        using \
+             \"nope\"\n    }\n}\n",
             Path::new("iv.kdl"),
         )
         .unwrap();
         assert_eq!(
             build(&config).unwrap_err().to_string(),
-            "agent `a` uses unknown instance `nope`"
+            "agent `a/a` uses unknown instance `nope`"
         );
     }
 
     #[test]
-    fn test_agents_may_call_each_other_in_cycles() {
+    fn test_patches_may_call_each_other_in_cycles() {
         let config = Config::parse(
-            "provider main\nworld a {\n    agent \"b\"\n}\nworld b {\n    agent \"a\"\n    agent \
-             \"b\"\n}\ninstance a \"a\"\ninstance b \"b\"\nagent a {\n    provider \"main\"\n    \
-             using \"a\"\n}\nagent b {\n    provider \"main\"\n    using \"b\"\n}\n",
+            r#"
+provider main
+world a {
+    patch "b"
+}
+world b {
+    patch "a"
+    patch "b"
+}
+instance a "a"
+instance b "b"
+patch a {
+    agent {
+        provider "main"
+        using "a"
+    }
+}
+patch b {
+    agent {
+        provider "main"
+        using "b"
+    }
+}
+"#,
             Path::new("iv.kdl"),
         )
         .unwrap();
         let runtime = assemble(&config, &runner(""), &services(), &Registry::builtin()).unwrap();
-        assert_eq!(runtime.agents.keys().collect::<Vec<_>>(), ["a", "b"]);
+        assert_eq!(runtime.patches.keys().collect::<Vec<_>>(), ["a", "b"]);
     }
 
     /// Links `WORLDS` against `runner`, returning the root each linking of
@@ -3172,9 +3402,11 @@ world code {
     profile time
 }
 instance code "code"
-agent assistant {
-    provider "local"
-    using "code"
+patch assistant {
+    agent {
+        provider "local"
+        using "code"
+    }
 }
 patch pass {
     hook start {
