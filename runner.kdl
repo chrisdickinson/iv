@@ -153,8 +153,9 @@ trigger voice {
 // `redirect_port=` are optional. Grants are saved under $IV_STATE_DIR (default
 // ~/.local/state/iv) and refreshed. `iv login` authorizes ahead of a run. Its
 // tools are checked against the interface when an agent first uses them.
-// `ivcli import <interface>` (or `<instance>/<profile>`) writes an interface for
-// the server's tools into iv.kdl, or updates the one there in place.
+// `ivcli import <interface>` (or a profile's address, `<instance>/<profile>`)
+// writes an interface for the server's tools into iv.kdl, or updates the one
+// there in place.
 //
 // implement "issues" {
 //     mcp "https://mcp.example.com/issues"
@@ -162,10 +163,11 @@ trigger voice {
 // }
 
 // Middleware: intercepts between iv.kdl's declared tools and their
-// implementations. Each selects calls by `world=` (every instance of a
-// world), `instance=`, `profile=`, `interface=`, `tool=` and `caller=`
-// ("agent" or "patch"), unset matching anything, and
-// `invoke=`s a patch of the image in place of the tool (see iv.kdl's
+// implementations. Each selects calls by an address pattern,
+// `<instance>/<profile>/<tool>` with `*` for any segment and later segments
+// optional (`"code"` is every tool of `code`), and by `world=` (every
+// instance of a world), `interface=` and `caller=` ("agent" or "patch"),
+// unset matching anything, and `invoke=`s a patch of the image in place of the tool (see iv.kdl's
 // `approve`). They wrap in the order listed, outermost first. Whatever the
 // patch's `success` gets must satisfy the tool's declared `returns`.
 //
@@ -176,7 +178,7 @@ trigger voice {
 // `background` covering a tool wins.
 //
 // middleware {
-//     intercept instance="code" profile="cargo" invoke="approve"
+//     intercept "code/cargo" invoke="approve"
 //     intercept caller="agent" interface="fs" invoke="truncate"
 //     background interface="shell" yield_secs=10
 // }

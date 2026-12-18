@@ -80,8 +80,6 @@ patch judge {
 patch classify {
     hook start {
         param world "string"
-        param instance "string"
-        param profile "string"
         param interface "string"
         param tool "string"
         param arguments "any"
@@ -184,7 +182,7 @@ fn link(
 fn classify() -> Layer {
     Layer {
         only: Selector {
-            tool: Some("bash".into()),
+            tools: "*/*/bash".parse().unwrap(),
             ..Selector::default()
         },
         ..Layer::patch("classify")

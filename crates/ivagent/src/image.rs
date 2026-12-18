@@ -30,7 +30,7 @@ use crate::text::ProviderPath;
 use crate::tools::patch::Agents;
 
 /// The image format this build writes and reads.
-pub const FORMAT: u32 = 5;
+pub const FORMAT: u32 = 6;
 
 // MARK: Provider slots
 
@@ -186,9 +186,9 @@ pub struct Image {
     /// World definitions: profiles, by world and then by name. A world is
     /// a type; patches and their agents use its instances.
     pub worlds: IndexMap<String, IndexMap<String, ImageProfile>>,
-    /// Instances of the worlds, by name. Agents (`using`) and patches
-    /// (`instance=`) name an instance; those naming the same one share its
-    /// substrate.
+    /// Instances of the worlds, by name. Agents and scripts (`using`) and
+    /// calls (an address) name an instance; those naming the same one share
+    /// its substrate.
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub instances: IndexMap<String, ImageInstance>,
     /// Patches the harness writes, by name. Their nodes call tools of
@@ -630,8 +630,8 @@ impl Image {
                 Some(NodeSpec::Hook { schema }) => {
                     if let Err(error) = schema.validate(&intercept_input(&sample, json!({}))) {
                         problem(format!(
-                            "hook `{START}` can't take an intercepted call `{{world, instance, \
-                             profile, interface, tool, arguments}}` ({error})"
+                            "hook `{START}` can't take an intercepted call `{{tool, world, \
+                             interface, arguments}}` ({error})"
                         ));
                     }
                 }

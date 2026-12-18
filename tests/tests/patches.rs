@@ -46,7 +46,7 @@ patch review {
         param path "string"
         out "read"
     }
-    call read instance="code" profile="files" tool="read_file" {
+    call read "code/files/read_file" {
         success "ask"
         error "failed"
     }

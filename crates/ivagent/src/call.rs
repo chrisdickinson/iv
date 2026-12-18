@@ -16,6 +16,7 @@ use ivcore::{ActionContext, Behavior, Emission, Intrinsic, Schema, Signature};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::address::Address;
 use crate::attach::{Attachment, Scope};
 use crate::link::LinkContext;
 use crate::world::ToolImpl;
@@ -27,17 +28,17 @@ pub const SUCCESS: &str = "success";
 /// The output a failed call emits `{error}` on.
 pub const ERROR: &str = "error";
 
-/// The arguments of [`CALL`]: the tool, by its interface name, of a profile
-/// of a world instance.
+/// The arguments of [`CALL`]: the tool's address, which names it as its
+/// interface does.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CallArgs {
-    pub instance: String,
-    pub profile: String,
-    pub tool: String,
+    pub tool: Address,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum CallError {
+    #[error("`{0}` isn't a tool's address, `<instance>/<profile>/<tool>`")]
+    NotATool(Address),
     #[error("unknown instance `{0}`")]
     UnknownInstance(String),
     #[error("instance `{instance}` has no profile `{profile}`")]
@@ -105,27 +106,30 @@ impl Intrinsic for Call {
 
 /// Constructs [`CALL`] from the linked instance's profile.
 pub(crate) fn call(args: &Value, ctx: &LinkContext<'_>) -> anyhow::Result<Arc<dyn Intrinsic>> {
-    let args: CallArgs = serde_json::from_value(args.clone())?;
+    let CallArgs { tool: address } = serde_json::from_value(args.clone())?;
+    let (profile, tool) = address
+        .profile_tool()
+        .ok_or_else(|| CallError::NotATool(address.clone()))?;
     let world = ctx
         .instances
-        .get(&args.instance)
-        .ok_or_else(|| CallError::UnknownInstance(args.instance.clone()))?;
+        .get(&address.instance)
+        .ok_or_else(|| CallError::UnknownInstance(address.instance.clone()))?;
     let linked = world
         .profiles
-        .get(&args.profile)
+        .get(profile)
         .ok_or_else(|| CallError::UnknownProfile {
-            instance: args.instance.clone(),
-            profile: args.profile.clone(),
+            instance: address.instance.clone(),
+            profile: profile.to_owned(),
         })?;
-    let (spec, implementation) = linked.tool(&args.tool).ok_or_else(|| {
+    let (spec, implementation) = linked.tool(tool).ok_or_else(|| {
         let selected = linked
             .selected()
             .iter()
             .map(|tool| format!("`{tool}`"))
             .collect::<Vec<_>>();
         CallError::UnknownTool {
-            profile: args.profile.clone(),
-            tool: args.tool.clone(),
+            profile: profile.to_owned(),
+            tool: tool.to_owned(),
             selected: if selected.is_empty() {
                 "none".to_owned()
             } else {
@@ -134,7 +138,7 @@ pub(crate) fn call(args: &Value, ctx: &LinkContext<'_>) -> anyhow::Result<Arc<dy
         }
     })?;
     Ok(Arc::new(Call {
-        tool: args.tool.clone(),
+        tool: address.to_string(),
         parameters: spec.parameters.schema.clone(),
         returns: spec.returns.clone(),
         implementation: implementation.clone(),

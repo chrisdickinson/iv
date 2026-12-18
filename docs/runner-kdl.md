@@ -82,8 +82,8 @@ instance's substrate. Today every instance is the runner's host.
 ## instance implement
 
 Implements one profile of the instance with an MCP server, as a top-level
-[`implement`](#implement) does an interface. `ivcli import
-<instance>/<profile>` and `ivcli login <instance>/<profile>` name it.
+[`implement`](#implement) does an interface. `ivcli import` and `ivcli
+login` name it by its address, `<instance>/<profile>`.
 
 ```kdl
 instance code {
@@ -118,13 +118,15 @@ instance research {
 [**Middleware**](../taxonomy.md#middleware): layers between the image's
 declared tools and their implementations, wrapped in the order listed,
 outermost first. Children: [`intercept`](#middleware-intercept) and
-[`background`](#middleware-background). Both select calls by `world=` (every
-instance of a world), `instance=`, `profile=`, `interface=` and `tool=`
-(its interface name), unset matching anything.
+[`background`](#middleware-background). Both select calls by an address
+pattern, `<instance>/<profile>/<tool>` (the tool by its interface name),
+where `*` matches any segment and left-off segments match anything, so
+`"code"` is every tool of instance `code`; and by `world=` (every instance
+of a world) and `interface=`, unset matching anything.
 
 ```kdl
 middleware {
-    intercept instance="code" profile="cargo" invoke="approve"
+    intercept "code/cargo" invoke="approve"
     intercept caller="agent" interface="fs" invoke="truncate"
     background interface="shell" yield_secs=10
 }

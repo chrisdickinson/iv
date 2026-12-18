@@ -21,8 +21,6 @@ use tokio::sync::broadcast;
 const START_HOOK: &str = r#"
     hook start {
         param world "string"
-        param instance "string"
-        param profile "string"
         param interface "string"
         param tool "string"
         param arguments "any"
@@ -36,8 +34,6 @@ const TRUNCATE: &str = r##"
 patch truncate {
     hook start {
         param world "string"
-        param instance "string"
-        param profile "string"
         param interface "string"
         param tool "string"
         param arguments "any"
@@ -45,8 +41,6 @@ patch truncate {
     }
     script trim {
         param world "string"
-        param instance "string"
-        param profile "string"
         param interface "string"
         param tool "string"
         param arguments "any"
@@ -72,8 +66,6 @@ patch truncate {
 patch redirect {
     hook start {
         param world "string"
-        param instance "string"
-        param profile "string"
         param interface "string"
         param tool "string"
         param arguments "any"
@@ -81,8 +73,6 @@ patch redirect {
     }
     script swap {
         param world "string"
-        param instance "string"
-        param profile "string"
         param interface "string"
         param tool "string"
         param arguments "any"
@@ -91,7 +81,7 @@ patch redirect {
             import { invocation, next } from "iv:middleware";
             export default () => {
                 const { world, interface: iface, tool, arguments: args } = invocation();
-                if (world !== "w" || iface !== "fs" || tool !== "read_file") {
+                if (world !== "w" || iface !== "fs" || tool !== "w/files/read_file") {
                     throw new Error(`intercepted ${world}/${iface}/${tool}`);
                 }
                 return next({ ...args, path: "other.txt" });
@@ -149,7 +139,7 @@ patch read {{
         param path "string"
         out "call"
     }}
-    call call instance="w" profile="files" tool="read_file" {{
+    call call "w/files/read_file" {{
         success "success"
         error "error"
     }}
@@ -410,11 +400,14 @@ async fn test_an_intercept_can_decline_the_call() {
     let runtime = link(&root, vec![Layer::patch("deny")], reader.clone(), idle());
     assert_eq!(
         read(&runtime).await,
-        ("error".to_owned(), json!({"error": "denied: read_file"}))
+        (
+            "error".to_owned(),
+            json!({"error": "denied: w/files/read_file"})
+        )
     );
     assert_eq!(
         read_with_agent(&runtime, &reader).await,
-        "denied: read_file"
+        "denied: w/files/read_file"
     );
 }
 
@@ -488,7 +481,7 @@ async fn test_an_agent_approves_and_its_own_calls_pass() {
     assert!(
         asked.iter().any(|message| matches!(
             message,
-            Message::User { content, .. } if content == "May `read_file` run?"
+            Message::User { content, .. } if content == "May `w/files/read_file` run?"
         )),
         "{asked:?}"
     );

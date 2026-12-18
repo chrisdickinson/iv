@@ -27,12 +27,24 @@ default_patch "assistant"
 
 ---
 
+## Addresses
+
+References name tools by one path, `<instance>[/<profile>[/<tool>]]`. Each
+place takes one depth and refuses the others: `using` an instance
+(`"code"`), `call` a tool (`"code/workspace/read_file"`), and `ivcli
+import`/`login` a profile (`code/workspace`). Scripts import a profile as
+`iv:code/workspace`. The tool segment is the interface's name for it, never
+a profile's rename. runner.kdl's middleware selects with patterns, which
+may write `*` for a segment and leave later ones off.
+
+---
+
 ## instance
 
 An [**Instance**](../taxonomy.md#instance) of a world:
-`instance <name> "<world>"`. Agents (`using`), patches (`instance=`) and
-scripts (`iv:<instance>/<profile>`) name instances, never worlds; whatever
-names the same instance shares its substrate. Instance names are their own
+`instance <name> "<world>"`. Agents and scripts (`using`), calls and
+middleware name instances, never worlds; whatever names the same instance
+shares its substrate. Instance names are their own
 namespace, so an instance may share its world's name.
 
 `scope=` says who shares it, and so how long it lives: `"call"` (a new one
@@ -174,7 +186,7 @@ patch outline {
         param path "string"
         out "read"
     }
-    call read instance="code" profile="workspace" tool="read_file" {
+    call read "code/workspace/read_file" {
         success "done"
         error "failed"
     }
@@ -313,13 +325,13 @@ using "code"
 
 ## patch call
 
-A [**Call Action**](../taxonomy.md#call-action): calls one tool of an
-instance's profile, by its interface name, with no model in the loop. Its
+A [**Call Action**](../taxonomy.md#call-action): calls the tool at an
+[address](#addresses), with no model in the loop. Its
 input is the tool's parameters. Outputs: `success` (the tool's result) and
 `error` (`{error}`).
 
 ```kdl
-call read instance="code" profile="workspace" tool="read_file" {
+call read "code/workspace/read_file" {
     success "ask"
     error "error"
 }
@@ -342,7 +354,8 @@ description "Answers a question by reading files in the workspace."
 
 A [**Hook**](../taxonomy.md#hook): an entry point, with [`param`](#param)s
 for its input. Output: `out`. An intercept's patch has a hook `start` taking
-`{world, instance, profile, interface, tool, arguments}`.
+`{tool, world, interface, arguments}`, `tool` being the tool's
+[address](#addresses).
 
 ```kdl
 hook start {
@@ -386,12 +399,13 @@ render ask {
 
 Runs JavaScript, compiled to Wasm when the image links. `source` is an ES
 module whose default export takes the input ([`param`](#param)s) and
-returns the result ([`returns`](#returns)). With `instance=`, it imports
-that instance's tools from `iv:<instance>/<profile>`; inside an intercept,
+returns the result ([`returns`](#returns)). With `using "<instance>"`, it
+imports that instance's tools from `iv:<instance>/<profile>`; inside an intercept,
 `next` and `invocation` from `iv:middleware`. Outputs: `success` and `error`.
 
 ```kdl
-script count instance="code" {
+script count {
+    using "code"
     param path "string"
     returns "object" {
         param lines "integer"
