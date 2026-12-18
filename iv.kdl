@@ -12,10 +12,10 @@ default_patch "assistant"
 provider main
 
 // MARK: Worlds
-// A world is a type: profiles, each naming an interface. `fs`, `command`,
-// `time` and `nvim` come from the prelude (crates/ivconfig/src/std.kdl);
-// each patch also gets one, `patch:<name>`, with a tool per hook (`patch
-// "<name>"` is short for a profile of it). A profile's `binding` is
+// A world is a type: profiles, each `profile <name> "<interface>"`. `fs`,
+// `command`, `time` and `nvim` come from the prelude
+// (crates/ivconfig/src/std.kdl); each patch also gets one, `patch:<name>`,
+// with a tool per hook, named after it. A profile's `binding` is
 // baked into the image, and model-facing text may use it; its config (e.g.
 // `root`, which defaults to the runner's root) is the runner's, per
 // instance.
@@ -27,20 +27,16 @@ world code {
     // A profile's interface defaults to its name.
     profile time
 
-    profile workspace {
-        interface "fs"
-    }
+    profile workspace "fs"
 
     // Dependency sources, read-only, so agents can check a crate's actual
     // API. Where they live is the runner's say.
-    profile deps {
-        interface "fs"
+    profile deps "fs" {
         only "list_dir" "read_file" "search"
         as "deps_*"
     }
 
-    profile cargo {
-        interface "command"
+    profile cargo "command" {
         binding {
             allow "cargo check"
             allow "cargo build"
@@ -54,14 +50,13 @@ world code {
 
     // The Neovim around the harness, when it runs in a `:terminal`; its tools
     // fail with an explanation elsewhere.
-    profile nvim {
-        interface "nvim"
+    profile nvim "nvim" {
         as "nvim_*"
     }
 
     // A subagent: each call is its own root frame in the activation tree.
-    // A patch's tools are named after its hooks, so rename `start`.
-    patch "researcher" as="researcher"
+    // Its one tool is its hook, `research`.
+    profile researcher "patch:researcher"
 }
 
 // Dictation: iv-voice (utils/iv-voice, built with `just voice`) listens on
@@ -87,16 +82,13 @@ interface voice {
 }
 
 world voice {
-    profile mic {
-        interface "voice"
-    }
+    profile mic "voice"
 }
 
 // The workspace, read-only, for the researcher. The fs implementation isn't
 // asked for the excluded tools, so it never builds them.
 world research {
-    profile reader {
-        interface "fs"
+    profile reader "fs" {
         except "write_file" "edit_file" "delete_file"
     }
 }
@@ -138,7 +130,7 @@ patch assistant {
         system """
             You are iv, a terse, capable assistant running inside a local agent
                 harness. Prefer short answers. Use tools when they help; delegate
-                questions that need several files read to the researcher.
+                questions that need several files read to `research`.
 
             When changing code: find the relevant code with `search`, read it, make
                 the edit, then run `cargo check --workspace --tests` (and `cargo test`
@@ -164,7 +156,7 @@ patch assistant {
 
 patch researcher {
     description "Answers a question by reading files in the workspace, then reports its findings and sources."
-    hook start {
+    hook research {
         param question "string"
         out "researcher"
     }

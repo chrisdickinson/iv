@@ -22,8 +22,7 @@ fn world(root: &Path) -> IndexMap<String, LinkedWorld> {
     let config = Config::parse(
         r#"
 world w {
-    profile files {
-        interface "fs"
+    profile files "fs" {
         except "write_file" "edit_file" "delete_file"
     }
 }
@@ -228,9 +227,7 @@ interface echoer {{
     }}
 }}
 world w {{
-    profile echo {{
-        interface "echoer"
-    }}
+    profile echo "echoer"
 }}
 "#
         ),
