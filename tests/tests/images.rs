@@ -17,9 +17,21 @@ use tokio::sync::broadcast;
 const HARNESS: &str = r#"
 provider main
 patch looker {
-    agent {
+    hook start {
+        param message "string"
+        param images "array" items="object" optional=#true {
+            param media_type "string"
+            param data "string"
+        }
+        out "looker"
+    }
+    agent looker {
         provider "main"
         prompt "{{message}}"
+        reply "reply"
+    }
+    terminal reply {
+        param text "string"
     }
 }
 "#;

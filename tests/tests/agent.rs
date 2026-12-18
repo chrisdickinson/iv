@@ -334,8 +334,27 @@ async fn test_patch_tool_calls_subagent() {
 #[tokio::test]
 async fn test_agent_calls_itself_up_to_the_depth_limit() {
     let config = Config::parse(
-        "provider main\nworld r {\n    patch \"r\"\n}\ninstance r \"r\"\npatch r {\n    agent {\n        \
-         provider \"main\"\n        using \"r\"\n    }\n}\n",
+        r#"
+provider main
+world r {
+    patch "r"
+}
+instance r "r"
+patch r {
+    hook start {
+        param message "string"
+        out "r"
+    }
+    agent r {
+        provider "main"
+        using "r"
+        reply "reply"
+    }
+    terminal reply {
+        param text "string"
+    }
+}
+"#,
         Path::new("iv.kdl"),
     )
     .unwrap();

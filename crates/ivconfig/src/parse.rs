@@ -12,8 +12,8 @@ use ivagent::mcp::{Auth, McpServer, Transport};
 use ivagent::{
     AgentSpec, CallArgs, Caller, Capability, ERROR, ExitSpec, Image, ImageInstance, InstanceConfig,
     InstanceScope, Interface, Layer, LayerKind, ObjectArgs, PATCH_INTERFACE, Parameters,
-    ProfileSpec, ProviderPath, Reason, Remote, Rename, Requirement, START, SUCCESS, ScriptArgs,
-    Selection, Selector, Slot, Template, Text, ToolSpec,
+    ProfileSpec, ProviderPath, Reason, Remote, Rename, Requirement, SUCCESS, ScriptArgs, Selection,
+    Selector, Slot, Template, Text, ToolSpec,
 };
 use ivagent::{Delivery, TriggerSpec};
 use ivcore::schema::{Kind, Object};
@@ -155,9 +155,8 @@ pub(crate) fn config(text: &str, path: &Path) -> Result<Config, ConfigError> {
                 return Err(source.error(
                     node,
                     format!(
-                        "agents are patch nodes now: write `patch \"{name}\" {{ agent {{ … }} }}`, \
-                         moving `description` to the patch; a patch of only an agent gets a \
-                         `start` hook and a terminal for each exit"
+                        "agents are patch nodes now: write `patch \"{name}\" {{ hook start {{ … }}; \
+                         agent {name} {{ … }}; terminal … }}`, moving `description` to the patch"
                     ),
                 ));
             }
@@ -2185,7 +2184,7 @@ impl Source<'_> {
                 continue;
             }
             let id = match kind {
-                "agent" => self.agent_id(child, name, &owner)?,
+                "agent" => self.agent_id(child, &owner)?,
                 _ => self.name(child)?,
             };
             let owner = format!("{owner} {kind} `{id}`");
@@ -2476,65 +2475,15 @@ impl Source<'_> {
             .values()
             .any(|node| matches!(node, PatchNode::Hook(_)))
         {
-            // A patch of only an agent is short for one that enters it
-            // through `start` and ends at a terminal for each output.
-            let only = match patch.nodes.values().collect::<Vec<_>>().as_slice() {
-                [PatchNode::Agent(agent)] => Some(agent.clone()),
-                _ => None,
-            };
-            let Some(agent) = only else {
-                return Err(self.error(
-                    node,
-                    format!(
-                        "{owner} has no hooks; only a patch of a single agent gets one inferred"
-                    ),
-                ));
-            };
-            let id = patch.nodes.keys().next().expect("one node").clone();
-            if id == START {
-                return Err(self.error(
-                    node,
-                    format!("{owner}: the agent's id can't be `{START}`, the hook it gets"),
-                ));
-            }
-            let mut nodes = IndexMap::new();
-            nodes.insert(START.to_owned(), PatchNode::Hook(agent.hook()));
-            patch.edges.push(Edge {
-                from: START.into(),
-                output: OUT.into(),
-                to: id.as_str().into(),
-            });
-            nodes.extend(patch.nodes.drain(..));
-            for (output, schema) in agent.outputs() {
-                if output == START || nodes.contains_key(&output) {
-                    return Err(self.error(
-                        node,
-                        format!(
-                            "{owner}: agent `{id}` has an output `{output}`, so it can't infer a \
-                             terminal of that name; write the patch's hook and terminals"
-                        ),
-                    ));
-                }
-                patch.edges.push(Edge {
-                    from: id.as_str().into(),
-                    output: output.as_str().into(),
-                    to: output.as_str().into(),
-                });
-                nodes.insert(output, PatchNode::Terminal(schema));
-            }
-            patch.nodes = nodes;
+            return Err(self.error(node, format!("{owner} has no hooks")));
         }
         Ok(patch)
     }
 
-    /// Returns an agent node's id: its argument, or the patch's name. The
-    /// form that named a top-level agent, `agent <id> "<agent>"`, is gone.
-    fn agent_id(&self, node: &KdlNode, patch: &str, owner: &str) -> Result<String, ConfigError> {
+    /// Returns an agent node's id, refusing the form that named a top-level
+    /// agent, `agent <id> "<agent>"`.
+    fn agent_id(&self, node: &KdlNode, owner: &str) -> Result<String, ConfigError> {
         match self.entries(node, &[])?.0.as_slice() {
-            [] => Ok(patch.to_owned()),
-            [id] => id.as_string().map(str::to_owned).ok_or_else(|| {
-                self.error(node, format!("{owner}: an agent node's id is a string"))
-            }),
             [id, agent, ..] => Err(self.error(
                 node,
                 format!(
@@ -2546,40 +2495,26 @@ impl Source<'_> {
                     id.as_string().unwrap_or_default(),
                 ),
             )),
+            _ => self.name(node),
         }
     }
 
-    /// Parses `node` as a patch and returns its interface, `patch:<name>`, if
-    /// it has exactly one hook: written, or inferred for a patch of only an
-    /// agent. It runs before worlds parse, so a world can call any patch.
+    /// Returns patch `node`'s interface, `patch:<name>`, if it has exactly one
+    /// hook. It runs before worlds parse, so a world can call any patch.
     fn patch_interface(
         &self,
         node: &KdlNode,
         name: &str,
     ) -> Result<Option<Interface>, ConfigError> {
         let owner = format!("patch `{name}`");
-        let nodes: Vec<&KdlNode> = node
+        let hooks: Vec<&KdlNode> = node
             .iter_children()
-            .filter(|child| child.name().value() != "description")
-            .collect();
-        let hooks: Vec<&KdlNode> = nodes
-            .iter()
-            .copied()
             .filter(|child| child.name().value() == "hook")
             .collect();
-        let hook = match (hooks.as_slice(), nodes.as_slice()) {
-            ([hook], _) => self.params(hook, &owner)?.schema,
-            ([], [agent]) if agent.name().value() == "agent" => {
-                let id = self.agent_id(agent, name, &owner)?;
-                let prompt = self.prompt(agent, &format!("{owner} agent `{id}`"))?;
-                prompt
-                    .values()
-                    .next()
-                    .map(Template::schema)
-                    .unwrap_or_default()
-            }
-            _ => return Ok(None),
+        let [hook] = hooks.as_slice() else {
+            return Ok(None);
         };
+        let hook = self.params(hook, &owner)?.schema;
         let description = self.child_text(node, "description", &owner)?;
         Ok(Some(ivagent::agent::interface(
             name,

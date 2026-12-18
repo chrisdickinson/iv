@@ -144,9 +144,7 @@ Each call from outside a patch creates a **Root Frame**.
 ## Agent
 
 A type of action, and a kind of **Patch** node: an agent is written inline in
-a patch (`agent <id> { … }`), and exists only there. A patch of only an agent
-is short for one whose hook, `start`, enters the agent and whose terminals
-are its outputs.
+a patch (`agent <id> { … }`), and exists only there.
 
 An agent combines a World Spec with a World Binding, a provider, prompt cache
 configuration, and optional exit requirement.

@@ -130,10 +130,18 @@ world approver {{
 instance approver "approver"
 
 patch reader {{
-    agent {{
+    hook start {{
+        param message "string"
+        out "reader"
+    }}
+    agent reader {{
         provider "main"
         using "w"
         prompt "{{{{message}}}}"
+        reply "reply"
+    }}
+    terminal reply {{
+        param text "string"
     }}
 }}
 patch read {{
