@@ -273,17 +273,21 @@ impl AgentSpec {
     }
 }
 
-/// Returns the interface for calling patch `name` through its hook, whose
-/// schema is `hook`: one tool, named after the patch, whose description is
-/// the patch's `description`, or else says it delegates to the patch.
-pub fn interface(name: &str, hook: Schema, description: Option<&Text>) -> Interface {
-    let description = match description {
+/// Returns the interface for calling patch `name`: a tool per hook, named
+/// after it and taking its schema. Each tool's description is the patch's
+/// `description`, or else says which hook of the patch it calls.
+pub fn interface<'a>(
+    name: &str,
+    hooks: impl IntoIterator<Item = (&'a str, Schema)>,
+    description: Option<&Text>,
+) -> Interface {
+    let description = |hook: &str| match description {
         Some(text) => text
             .clone()
             .try_map(|text| Ok::<_, std::convert::Infallible>(Template::literal(text)))
             .unwrap_or_else(|never| match never {}),
         None => Text::plain(Template::literal(format!(
-            "Delegates to the `{name}` patch."
+            "Calls the `{name}` patch through its `{hook}` hook."
         ))),
     };
     Interface {
@@ -291,13 +295,16 @@ pub fn interface(name: &str, hook: Schema, description: Option<&Text>) -> Interf
         binding: None,
         config: None,
         instructions: None,
-        tools: vec![ToolSpec {
-            name: name.to_owned(),
-            description,
-            instructions: None,
-            parameters: hook.into(),
-            returns: returns(),
-        }],
+        tools: hooks
+            .into_iter()
+            .map(|(hook, schema)| ToolSpec {
+                name: hook.to_owned(),
+                description: description(hook),
+                instructions: None,
+                parameters: schema.into(),
+                returns: returns(),
+            })
+            .collect(),
     }
 }
 

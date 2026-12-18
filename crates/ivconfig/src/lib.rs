@@ -3,8 +3,7 @@
 //!
 //! `iv.kdl` says what the harness is. A world holds profiles, each naming an
 //! interface: from the prelude (`std.kdl`), the document, or one generated
-//! for each patch with one hook (`patch:<name>`, whose one tool calls the
-//! patch). A world is a type: `instance <name> "<world>"` instantiates it,
+//! for each patch (`patch:<name>`, with a tool per hook). A world is a type: `instance <name> "<world>"` instantiates it,
 //! and patches' nodes (`instance=`, and an agent's `using`) name instances,
 //! never worlds. An agent is a patch node: it names a provider slot and the
 //! instance it uses. The [`build`] validates the graph and emits an
@@ -1068,8 +1067,8 @@ patch b {
         assert_eq!(b.interface.name, "patch:b");
         assert_eq!(b.rename, Some("ask".parse().unwrap()));
         let tool = &b.interface.tools[0];
-        assert_eq!(tool.name, "b");
-        // The patch's hook's input.
+        // Named after, and taking, the patch's hook.
+        assert_eq!(tool.name, "start");
         assert_eq!(
             tool.parameters.schema,
             Schema::object([("question", Schema::string())])
@@ -1088,8 +1087,7 @@ patch b {
             Config::parse("world a {\n    patch \"nope\"\n}\n", Path::new("iv.kdl")).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "parsing `iv.kdl`: line 2: world `a` uses unknown patch `nope`, or one without \
-             exactly one hook"
+            "parsing `iv.kdl`: line 2: world `a` uses unknown patch `nope`"
         );
     }
 
@@ -1287,7 +1285,7 @@ instance code "code"
     }
 
     #[test]
-    fn test_only_patches_with_one_hook_have_interfaces() {
+    fn test_patch_interfaces_have_a_tool_per_hook() {
         let config = Config::parse(
             r#"
 patch one {
@@ -1311,17 +1309,15 @@ patch two {
         )
         .unwrap();
         let one = &config.interfaces["patch:one"];
+        assert_eq!(one.tools[0].name, "go");
         assert_eq!(
             one.tools[0].parameters.schema,
             Schema::object([("text", Schema::string())])
         );
-        assert!(!config.interfaces.contains_key("patch:two"));
+        let two = &config.interfaces["patch:two"];
         assert_eq!(
-            parse_error(
-                "patch two {\n    hook a\n    hook b\n}\nworld w {\n    patch \"two\"\n}\n"
-            ),
-            "parsing `iv.kdl`: line 6: world `w` uses unknown patch `two`, or one without \
-             exactly one hook"
+            two.tools.iter().map(|tool| &tool.name).collect::<Vec<_>>(),
+            ["a", "b"]
         );
     }
 
@@ -3450,11 +3446,11 @@ patch b {
             r#"
 provider main
 world a {
-    patch "b"
+    patch "b" as="b"
 }
 world b {
-    patch "a"
-    patch "b"
+    patch "a" as="a"
+    patch "b" as="b"
 }
 instance a "a"
 instance b "b"
