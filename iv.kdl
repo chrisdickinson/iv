@@ -115,13 +115,21 @@ instance research "research"
 instance voice "voice" scope="runner"
 
 // MARK: Agents
-// An agent is a patch node. A patch of only an agent gets a `start` hook,
-// taking the prompt's input, and a terminal for each exit (`reply` without
+// An agent is a patch node; its outputs are its exits (`reply` without
 // exits). Patches call each other by name, so they may call each other in
 // cycles, themselves included. A conversation belongs to `<patch>/<node>`.
 
 patch assistant {
-    agent {
+    hook start {
+        param message "string"
+        // Images the TUI attaches, which the prompt carries to the model.
+        param images "array" items="object" optional=#true {
+            param media_type "string"
+            param data "string"
+        }
+        out "assistant"
+    }
+    agent assistant {
         provider "main"
         system """
             You are iv, a terse, capable assistant running inside a local agent
@@ -143,12 +151,20 @@ patch assistant {
         prompt "{{message}}"
         using "code"
         max_turns 80
+        reply "reply"
+    }
+    terminal reply {
+        param text "string"
     }
 }
 
 patch researcher {
     description "Answers a question by reading files in the workspace, then reports its findings and sources."
-    agent {
+    hook start {
+        param question "string"
+        out "researcher"
+    }
+    agent researcher {
         provider "main"
         system """
             You are a research subagent. Answer the question by listing and reading
@@ -163,6 +179,11 @@ patch researcher {
             param answer "string" description="The answer, in a few sentences."
             param sources "array" items="string" description="Workspace paths the answer relies on."
         }
+        report "report"
+    }
+    terminal report {
+        param answer "string" description="The answer, in a few sentences."
+        param sources "array" items="string" description="Workspace paths the answer relies on."
     }
 }
 

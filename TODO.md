@@ -146,7 +146,7 @@ the answer follows the arrow.
 
 ## Agents as patch nodes
 
-- [x] An agent is a patch node, written inline; top-level `agent` is gone, and a patch of only an agent infers its `start` hook and terminals
+- [x] An agent is a patch node, written inline with an id; top-level `agent` is gone, and there's no short form
 - [x] `patch:<name>` interfaces (patches with one hook) replace `agent:<name>`; `description` moves to the patch; worlds name `patch "<name>"`
 - [x] `default_patch`, triggers, `ivcli call`/`patches` and the TUI name patches; conversations are keyed by `<patch>/<node>`
 - [ ] Replace `default_patch` with a module's exports (#30)

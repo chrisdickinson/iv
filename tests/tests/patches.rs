@@ -24,13 +24,21 @@ world code {
 }
 instance code "code"
 patch reviewer {
-    agent {
+    hook start {
+        param question "string"
+        out "reviewer"
+    }
+    agent reviewer {
         provider "main"
         system "Review code."
         prompt "{{question}}"
         exit verdict {
             param safe "boolean"
         }
+        verdict "verdict"
+    }
+    terminal verdict {
+        param safe "boolean"
     }
 }
 patch review {

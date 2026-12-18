@@ -39,14 +39,26 @@ world judge {
 instance judge "judge"
 
 patch coder {
-    agent {
+    hook start {
+        param message "string"
+        out "coder"
+    }
+    agent coder {
         provider "main"
         using "w"
         prompt "{{message}}"
+        reply "reply"
+    }
+    terminal reply {
+        param text "string"
     }
 }
 patch judge {
-    agent {
+    hook start {
+        param tool "string"
+        out "judge"
+    }
+    agent judge {
         provider "small"
         using "judge"
         prompt "May `{{tool}}` run? Read the conversation first."
@@ -57,6 +69,12 @@ patch judge {
             description "The call is destructive, or nobody asked for it."
             param reason "string"
         }
+        allow "allow"
+        deny "deny"
+    }
+    terminal allow
+    terminal deny {
+        param reason "string"
     }
 }
 patch classify {

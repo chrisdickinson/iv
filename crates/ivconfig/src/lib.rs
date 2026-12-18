@@ -725,9 +725,17 @@ world a {
 instance a "a"
 
 patch a {
-    agent {
+    hook start {
+        param message "string"
+        out "a"
+    }
+    agent a {
         provider "local"
         using "a"
+        reply "reply"
+    }
+    terminal reply {
+        param text "string"
     }
 }
 "#,
@@ -787,9 +795,17 @@ world a {
 instance a "a"
 
 patch a {
-    agent {
+    hook start {
+        param message "string"
+        out "a"
+    }
+    agent a {
         provider "local"
         using "a"
+        reply "reply"
+    }
+    terminal reply {
+        param text "string"
     }
 }
 "#,
@@ -971,9 +987,17 @@ world a {
 instance a "a"
 
 patch a {
-    agent {
+    hook start {
+        param message "string"
+        out "a"
+    }
+    agent a {
         provider "local"
         using "a"
+        reply "reply"
+    }
+    terminal reply {
+        param text "string"
     }
 }
 "#,
@@ -1002,18 +1026,34 @@ world a {
 instance a "a"
 
 patch a {
-    agent {
+    hook start {
+        param message "string"
+        out "a"
+    }
+    agent a {
         provider "local"
         using "a"
+        reply "reply"
+    }
+    terminal reply {
+        param text "string"
     }
 }
 patch b {
     description "Asks b." {
         anthropic "Asks b, Claude."
     }
-    agent {
+    hook start {
+        param question "string"
+        out "b"
+    }
+    agent b {
         provider "local"
         prompt "{{question}}"
+        reply "reply"
+    }
+    terminal reply {
+        param text "string"
     }
 }
 "#,
@@ -1029,12 +1069,10 @@ patch b {
         assert_eq!(b.rename, Some("ask".parse().unwrap()));
         let tool = &b.interface.tools[0];
         assert_eq!(tool.name, "b");
+        // The patch's hook's input.
         assert_eq!(
             tool.parameters.schema,
-            "{{question}}"
-                .parse::<ivagent::Template>()
-                .unwrap()
-                .schema()
+            Schema::object([("question", Schema::string())])
         );
         assert_eq!(
             tool.description
@@ -1062,10 +1100,9 @@ patch b {
                 .unwrap_err()
                 .to_string()
         };
-        assert!(
-            error("agent a {\n    provider \"main\"\n}\n")
-                .contains("agents are patch nodes now: write `patch \"a\" { agent { … } }`")
-        );
+        assert!(error("agent a {\n    provider \"main\"\n}\n").contains(
+            "agents are patch nodes now: write `patch \"a\" { hook start { … }; agent a"
+        ));
         assert!(error("world a {\n    agent \"b\"\n}\n").contains("`patch \"b\"`"));
         assert!(error("default_agent \"a\"\n").contains("use `default_patch`"));
         assert!(
@@ -1073,7 +1110,7 @@ patch b {
                 .contains("agents are written inline now")
         );
         assert!(
-            error("patch p {\n    agent {\n        provider \"main\"\n        description \"x\"\n    }\n}\n")
+            error("patch p {\n    hook start {\n        out \"p\"\n    }\n    agent p {\n        provider \"main\"\n        description \"x\"\n    }\n}\n")
                 .contains("belongs to the patch")
         );
     }
@@ -1243,83 +1280,10 @@ world code {
     profile time
 }
 instance code "code"
-patch helper {
-    agent {
-        provider "main"
-        system "Help."
-        prompt "{{question}}"
-    }
-}
 "#;
 
     fn patch_error(patch: &str) -> String {
         parse_error(&format!("{PATCH_HARNESS}{patch}"))
-    }
-
-    #[test]
-    fn test_a_patch_of_only_an_agent_infers_its_hook_and_terminals() {
-        let config = Config::parse(
-            r#"
-provider main
-patch ask {
-    description "Asks."
-    agent {
-        provider "main"
-        prompt "{{question}}"
-        exit report {
-            param answer "string"
-        }
-        exit give_up
-    }
-}
-patch chat {
-    agent talk {
-        provider "main"
-    }
-}
-"#,
-            Path::new("iv.kdl"),
-        )
-        .unwrap();
-        let names: Vec<&str> = config.agents().map(|agent| agent.name.as_str()).collect();
-        assert_eq!(names, ["ask/ask", "chat/talk"]);
-        let image = build(&config).unwrap();
-        let edges = |patch: &str| -> Vec<String> {
-            image.patches[patch]
-                .edges
-                .iter()
-                .map(ToString::to_string)
-                .collect()
-        };
-        assert_eq!(
-            edges("ask"),
-            [
-                "start.out -> ask",
-                "ask.report -> report",
-                "ask.give_up -> give_up"
-            ]
-        );
-        assert_eq!(edges("chat"), ["start.out -> talk", "talk.reply -> reply"]);
-        assert_eq!(
-            image.patches["ask"].nodes["start"],
-            ivcore::NodeSpec::Hook {
-                schema: "{{question}}"
-                    .parse::<ivagent::Template>()
-                    .unwrap()
-                    .schema()
-            }
-        );
-        // Its interface takes the hook's input, and the patch's description.
-        let interface = &config.interfaces["patch:ask"];
-        assert_eq!(interface.tools[0].name, "ask");
-        assert_eq!(
-            interface.tools[0]
-                .description
-                .fallback
-                .as_ref()
-                .map(ToString::to_string),
-            Some("Asks.".to_owned())
-        );
     }
 
     #[test]
@@ -1358,13 +1322,6 @@ patch two {
             ),
             "parsing `iv.kdl`: line 6: world `w` uses unknown patch `two`, or one without \
              exactly one hook"
-        );
-        assert_eq!(
-            parse_error(
-                "patch p {\n    agent {\n        provider \"main\"\n        exit p\n    }\n}\n"
-            ),
-            "parsing `iv.kdl`: line 1: patch `p`: agent `p` has an output `p`, so it can't infer \
-             a terminal of that name; write the patch's hook and terminals"
         );
     }
 
@@ -1480,61 +1437,60 @@ patch p {{
         let cases = [
             (
                 r#"patch p { hook start { out "x" } }"#,
-                "line 14: patch `p` hook `start` output `out` goes to unknown node `x`",
+                "line 7: patch `p` hook `start` output `out` goes to unknown node `x`",
             ),
             (
                 r#"patch p { hook start { done "end" }; terminal end }"#,
-                "line 14: patch `p` hook `start` has no output `done`; its outputs are `out`",
+                "line 7: patch `p` hook `start` has no output `done`; its outputs are `out`",
             ),
             (
                 r#"patch p { hook a { out "b" }; hook b }"#,
-                "line 14: patch `p` hook `a` output `out` goes to hook `b`; hooks have no \
+                "line 7: patch `p` hook `a` output `out` goes to hook `b`; hooks have no \
                  incoming edges",
             ),
             (
                 r#"patch p { hook a; call c instance="code" profile="time" tool="later" }"#,
-                "line 14: patch `p` call `c`: profile `time` doesn't select a tool `later`",
+                "line 7: patch `p` call `c`: profile `time` doesn't select a tool `later`",
             ),
             (
                 r#"patch p { hook a; call c instance="nope" profile="time" tool="now" }"#,
-                "line 14: patch `p` call `c` names unknown instance `nope`",
+                "line 7: patch `p` call `c` names unknown instance `nope`",
             ),
             (
                 r#"patch p { hook a; agent b "nobody" }"#,
-                "line 14: patch `p` agent `b`: agents are written inline now: give this node \
+                "line 7: patch `p` agent `b`: agents are written inline now: give this node \
                  agent `nobody`'s definition, `agent b { provider …; prompt …; exit … }`, beside \
                  its routes",
             ),
             (
                 r#"patch p { hook a; agent b { provider "main"; verdict "a" } }"#,
-                "line 14: patch `p` agent `b` has no output `verdict`; its outputs are `reply`",
+                "line 7: patch `p` agent `b` has no output `verdict`; its outputs are `reply`",
             ),
             (
                 r#"patch p { hook a; script s instance="code" }"#,
-                "line 14: patch `p` script `s` needs its `source`, a module whose default export \
+                "line 7: patch `p` script `s` needs its `source`, a module whose default export \
                  runs it",
             ),
             (
                 r#"patch p { hook a; script s instance="nowhere" { source "" } }"#,
-                "line 14: patch `p` script `s` names unknown instance `nowhere`",
+                "line 7: patch `p` script `s` names unknown instance `nowhere`",
             ),
             (
                 r#"patch p { hook a; script s instance="code" profile="time" { source "" } }"#,
-                "line 14: patch `p` script `s` takes no `profile=`: it imports a profile's tools \
+                "line 7: patch `p` script `s` takes no `profile=`: it imports a profile's tools \
                  from `iv:<instance>/<profile>`",
             ),
             (
                 r#"patch p { terminal t }"#,
-                "line 14: patch `p` has no hooks; only a patch of a single agent gets one \
-                 inferred",
+                "line 7: patch `p` has no hooks",
             ),
             (
-                r#"patch helper { hook a }"#,
-                "line 14: patch `helper` is defined twice",
+                r#"patch p { hook a; agent { provider "main" } }"#,
+                "line 7: `agent` is missing its name",
             ),
             (
                 r#"patch p { hook a; loop b }"#,
-                "line 14: patch `p` has unknown node kind `loop` (expected hook, terminal, \
+                "line 7: patch `p` has unknown node kind `loop` (expected hook, terminal, \
                  call, next, script, render, agent, wait or select)",
             ),
         ];
@@ -1694,7 +1650,11 @@ world w {
             r#"
 provider local
 patch researcher {
-    agent {
+    hook start {
+        param question "string"
+        out "researcher"
+    }
+    agent researcher {
         provider "local"
         system "Be thorough." {
             anthropic "Be thorough, Claude."
@@ -1712,6 +1672,11 @@ patch researcher {
             }
             param sources "array" items="string" description="Workspace paths."
         }
+        report "report"
+    }
+    terminal report {
+        param answer "string"
+        param sources "array" items="string" description="Workspace paths."
     }
 }
 "#,
@@ -1772,11 +1737,19 @@ provider local {
             r#"
 provider local
 patch a {
-    agent {
+    hook start {
+        param message "string"
+        out "a"
+    }
+    agent a {
         provider "local"
         system {
             anthropic "Hello, Claude."
         }
+        reply "reply"
+    }
+    terminal reply {
+        param text "string"
     }
 }
 "#,
@@ -1865,11 +1838,19 @@ world w {
         let error = Config::parse(
             r#"
 patch a {
-    agent {
+    hook start {
+        param message "string"
+        out "a"
+    }
+    agent a {
         provider "local"
         prompt "{{message}}" {
             anthropic "{{message}} ({{context}})"
         }
+        reply "reply"
+    }
+    terminal reply {
+        param text "string"
     }
 }
 "#,
@@ -1878,7 +1859,7 @@ patch a {
         .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "parsing `iv.kdl`: line 5: patch `a` agent `a`: every `prompt` variant must infer the same \
+            "parsing `iv.kdl`: line 9: patch `a` agent `a`: every `prompt` variant must infer the same \
              input, but `anthropic` infers {message, context, ..} and the fallback infers \
              {message, ..}"
         );
@@ -1889,11 +1870,19 @@ patch a {
         let error = Config::parse(
             r#"
 patch a {
-    agent {
+    hook start {
+        param message "string"
+        out "a"
+    }
+    agent a {
         provider "local"
         system "Hi." {
             "anthropic::claude" "Hi, Claude."
         }
+        reply "reply"
+    }
+    terminal reply {
+        param text "string"
     }
 }
 "#,
@@ -1902,7 +1891,7 @@ patch a {
         .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "parsing `iv.kdl`: line 6: patch `a` agent `a`: `system` variant: `anthropic::claude` is not \
+            "parsing `iv.kdl`: line 10: patch `a` agent `a`: `system` variant: `anthropic::claude` is not \
              a provider path (`:`-separated, non-empty segments)"
         );
     }
@@ -1955,9 +1944,17 @@ patch a {
             r#"
 provider local
 patch a {
-    agent {
+    hook start {
+        param message "string"
+        out "a"
+    }
+    agent a {
         provider "local"
         system "Hi."
+        reply "reply"
+    }
+    terminal reply {
+        param text "string"
     }
 }
 "#,
@@ -2041,18 +2038,32 @@ world a {
 instance a "a"
 
 patch a {
-    agent {
+    hook start {
+        param message "string"
+        out "a"
+    }
+    agent a {
         provider "main"
         using "a"
+        reply "reply"
+    }
+    terminal reply {
+        param text "string"
     }
 }
 patch b {
-    agent {
+    hook start {
+        param message "string"
+        out "b"
+    }
+    agent b {
         provider "main"
         exit done {
             description "Finishes."
         }
+        done "done"
     }
+    terminal done
 }
 "#,
             Path::new("iv.kdl"),
@@ -2096,23 +2107,45 @@ world a {
 instance a "a"
 
 patch a {
-    agent {
+    hook start {
+        param message "string"
+        out "a"
+    }
+    agent a {
         provider "main"
         using "a"
+        reply "reply"
+    }
+    terminal reply {
+        param text "string"
     }
 }
 patch b {
-    agent {
+    hook start {
+        param message "string"
+        out "b"
+    }
+    agent b {
         provider "spare"
+        reply "reply"
+    }
+    terminal reply {
+        param text "string"
     }
 }
 patch c {
-    agent {
+    hook start {
+        param message "string"
+        out "c"
+    }
+    agent c {
         provider "main"
         exit done {
             description "Finishes."
         }
+        done "done"
     }
+    terminal done
 }
 "#,
             Path::new("iv.kdl"),
@@ -2272,8 +2305,16 @@ provider main {
     }
 }
 patch a {
-    agent {
+    hook start {
+        param message "string"
+        out "a"
+    }
+    agent a {
         provider "main"
+        reply "reply"
+    }
+    terminal reply {
+        param text "string"
     }
 }
 "#,
@@ -2349,7 +2390,7 @@ patch a {
     #[test]
     fn test_build_rejects_an_unknown_slot() {
         let config = Config::parse(
-            "patch a {\n    agent {\n        provider \"main\"\n    }\n}\n",
+            "patch a {\n    hook start {\n        out \"a\"\n    }\n    agent a {\n        provider \"main\"\n    }\n}\n",
             Path::new("iv.kdl"),
         )
         .unwrap();
@@ -2389,9 +2430,17 @@ world x {
 instance x "x"
 
 patch x {
-    agent {
+    hook start {
+        param message "string"
+        out "x"
+    }
+    agent x {
         provider "main"
         using "x"
+        reply "reply"
+    }
+    terminal reply {
+        param text "string"
     }
 }
 "#,
@@ -2417,13 +2466,19 @@ world x {
 instance x "x"
 
 patch x {
-    agent {
+    hook start {
+        param message "string"
+        out "x"
+    }
+    agent x {
         provider "main"
         using "x"
         exit now {
             description "Ends."
         }
+        now "now"
     }
+    terminal now
 }
 "#,
             Path::new("iv.kdl"),
@@ -2492,17 +2547,34 @@ patch x {
             r#"
 provider local
 patch ask {
-    agent {
+    hook start {
+        param message "string"
+        out "ask"
+    }
+    agent ask {
         provider "local"
         system "Be brief."
         prompt "{{message}}"
+        reply "reply"
+    }
+    terminal reply {
+        param text "string"
     }
 }
 patch pair {
-    agent {
+    hook start {
+        param a "string"
+        param b "string"
+        out "pair"
+    }
+    agent pair {
         provider "local"
         system "Be brief."
         prompt "{{a}} {{b}}"
+        reply "reply"
+    }
+    terminal reply {
+        param text "string"
     }
 }
 "#,
@@ -2871,9 +2943,17 @@ world a {
 instance a "a"
 
 patch a {
-    agent {
+    hook start {
+        param message "string"
+        out "a"
+    }
+    agent a {
         provider "main"
         using "a"
+        reply "reply"
+    }
+    terminal reply {
+        param text "string"
     }
 }
 "#,
@@ -2947,9 +3027,17 @@ world w {
 }
 instance w "w"
 patch a {
-    agent {
+    hook start {
+        param message "string"
+        out "a"
+    }
+    agent a {
         provider "main"
         using "w"
+        reply "reply"
+    }
+    terminal reply {
+        param text "string"
     }
 }
 "#;
@@ -3151,21 +3239,45 @@ world z {
 instance z "z"
 
 patch x {
-    agent {
+    hook start {
+        param message "string"
+        out "x"
+    }
+    agent x {
         provider "main"
         using "shared"
+        reply "reply"
+    }
+    terminal reply {
+        param text "string"
     }
 }
 patch y {
-    agent {
+    hook start {
+        param message "string"
+        out "y"
+    }
+    agent y {
         provider "main"
         using "shared"
+        reply "reply"
+    }
+    terminal reply {
+        param text "string"
     }
 }
 patch z {
-    agent {
+    hook start {
+        param message "string"
+        out "z"
+    }
+    agent z {
         provider "main"
         using "z"
+        reply "reply"
+    }
+    terminal reply {
+        param text "string"
     }
 }
 "#;
@@ -3183,14 +3295,14 @@ patch z {
     #[test]
     fn test_agents_cannot_hold_a_world() {
         let error = Config::parse(
-            "provider main\npatch a {\n    agent {\n        provider \"main\"\n        world tools \
+            "provider main\npatch a {\n    hook start {\n        out \"a\"\n    }\n    agent a {\n        provider \"main\"\n        world tools \
              {\n        }\n    }\n}\n",
             Path::new("iv.kdl"),
         )
         .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "parsing `iv.kdl`: line 5: patch `a` agent `a`: an agent can't hold a world; define it \
+            "parsing `iv.kdl`: line 8: patch `a` agent `a`: an agent can't hold a world; define it \
              at the top level and name an instance of it, e.g. `world \"tools\" { … }`, `instance \
              \"tools\" \"tools\"`, and `using \"tools\"`"
         );
@@ -3206,15 +3318,31 @@ world tools {
 instance a "tools"
 instance b "tools" scope="call"
 patch a {
-    agent {
+    hook start {
+        param message "string"
+        out "a"
+    }
+    agent a {
         provider "main"
         using "a"
+        reply "reply"
+    }
+    terminal reply {
+        param text "string"
     }
 }
 patch b {
-    agent {
+    hook start {
+        param message "string"
+        out "b"
+    }
+    agent b {
         provider "main"
         using "b"
+        reply "reply"
+    }
+    terminal reply {
+        param text "string"
     }
 }
 "#,
@@ -3233,7 +3361,7 @@ patch b {
         let turns = |line: &str| {
             Config::parse(
                 &format!(
-                    "provider main\npatch a {{\n    agent {{\n        provider \"main\"\n        \
+                    "provider main\npatch a {{\n    hook start {{\n        out \"a\"\n    }}\n    agent a {{\n        provider \"main\"\n        \
                      {line}\n    }}\n}}\n"
                 ),
                 Path::new("iv.kdl"),
@@ -3245,7 +3373,7 @@ patch b {
         assert_eq!(turns("max_turns 8").unwrap(), Some(8));
         assert_eq!(
             turns("max_turns 0").unwrap_err().to_string(),
-            "parsing `iv.kdl`: line 5: patch `a` agent `a`: `max_turns` is a positive integer, or \
+            "parsing `iv.kdl`: line 8: patch `a` agent `a`: `max_turns` is a positive integer, or \
              `unlimited`"
         );
     }
@@ -3263,7 +3391,7 @@ patch b {
              or \"runner\", not `forever`"
         );
         let config = Config::parse(
-            "provider main\ninstance i \"nope\"\npatch a {\n    agent {\n        provider \
+            "provider main\ninstance i \"nope\"\npatch a {\n    hook start {\n        out \"a\"\n    }\n    agent a {\n        provider \
              \"main\"\n    }\n}\n",
             Path::new("iv.kdl"),
         )
@@ -3273,7 +3401,7 @@ patch b {
             "instance `i` instantiates unknown world `nope`"
         );
         let config = Config::parse(
-            "provider main\nworld w {\n}\npatch a {\n    agent {\n        provider \"main\"\n    \
+            "provider main\nworld w {\n}\npatch a {\n    hook start {\n        out \"a\"\n    }\n    agent a {\n        provider \"main\"\n    \
              }\n}\n",
             Path::new("iv.kdl"),
         )
@@ -3305,7 +3433,7 @@ patch b {
     #[test]
     fn test_build_rejects_an_unknown_world() {
         let config = Config::parse(
-            "provider main\npatch a {\n    agent {\n        provider \"main\"\n        using \
+            "provider main\npatch a {\n    hook start {\n        out \"a\"\n    }\n    agent a {\n        provider \"main\"\n        using \
              \"nope\"\n    }\n}\n",
             Path::new("iv.kdl"),
         )
@@ -3331,15 +3459,31 @@ world b {
 instance a "a"
 instance b "b"
 patch a {
-    agent {
+    hook start {
+        param message "string"
+        out "a"
+    }
+    agent a {
         provider "main"
         using "a"
+        reply "reply"
+    }
+    terminal reply {
+        param text "string"
     }
 }
 patch b {
-    agent {
+    hook start {
+        param message "string"
+        out "b"
+    }
+    agent b {
         provider "main"
         using "b"
+        reply "reply"
+    }
+    terminal reply {
+        param text "string"
     }
 }
 "#,
@@ -3403,9 +3547,17 @@ world code {
 }
 instance code "code"
 patch assistant {
-    agent {
+    hook start {
+        param message "string"
+        out "assistant"
+    }
+    agent assistant {
         provider "local"
         using "code"
+        reply "reply"
+    }
+    terminal reply {
+        param text "string"
     }
 }
 patch pass {

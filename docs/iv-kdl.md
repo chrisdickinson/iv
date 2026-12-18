@@ -17,8 +17,9 @@ runner.kdl.
 
 ## default_patch
 
-The patch the TUI opens with: it sends each message to the patch's only hook.
-The first patch by default.
+The patch the TUI opens with. The TUI sends each message to the patch's only
+hook as `{message}`, plus `images` (`[{media_type, data}]`) when it has
+attachments, so that hook should take both. The first patch by default.
 
 ```kdl
 default_patch "assistant"
@@ -193,9 +194,8 @@ patch outline {
 
 An [**Agent**](../taxonomy.md#agent), inline: a model, a prompt, the instance
 whose tools it holds, and optionally exits. Its outputs are its exits, or
-`reply`, and its other children route them. Its id defaults to the patch's
-name; the agent's conversations are keyed by `<patch>/<id>`, so a session
-resumes each agent node's own.
+`reply`, and its other children route them. The agent's conversations are
+keyed by `<patch>/<id>`, so a session resumes each agent node's own.
 
 ```kdl
 patch outline {
@@ -219,25 +219,8 @@ patch outline {
 }
 ```
 
-A patch of only an agent is short for that: it gets a hook, `start`, taking
-the prompt's input, and a terminal for each output, named after it. Patches
-call each other through `patch "<name>"` profiles, so they may call each other
-in cycles; calls nest at most eight deep.
-
-```kdl
-patch researcher {
-    description "Answers a question by reading files in the workspace."
-    agent {
-        provider "main"
-        prompt "{{question}}"
-        using "research"
-        max_turns 24
-        exit report {
-            param answer "string"
-        }
-    }
-}
-```
+Patches call each other through `patch "<name>"` profiles, so they may call
+each other in cycles; calls nest at most eight deep.
 
 An agent's tools come from the [`instance`](#instance) it names with
 [`using`](#patch-agent-using); the instance's [`world`](#world) is defined at
