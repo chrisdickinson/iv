@@ -3,8 +3,8 @@
 //!
 //! An `intercept` names a patch of the image and the tools it covers. Each
 //! covered invocation calls the patch instead of the tool: its `start` hook
-//! receives `{world, profile, interface, tool, arguments}`, and whatever
-//! reaches its `success` terminal is the tool's result; reaching `error`
+//! receives `{tool, world, interface, arguments}`, `tool` being the tool's
+//! address, and whatever reaches its `success` terminal is the tool's result; reaching `error`
 //! (`{error}`) fails the invocation. Inside, the patch continues to the
 //! intercepted destination (the next intercept, and finally the tool) with
 //! an [`NEXT`] node, or, from an agent, the `middleware` interface's `call`
@@ -29,6 +29,7 @@ use ivcore::{
 };
 use serde_json::{Value, json};
 
+use crate::address::{Address, Pattern};
 use crate::agent::START;
 use crate::call::{ERROR, SUCCESS};
 use crate::interface::{Provided, Request};
@@ -52,6 +53,13 @@ pub struct Site {
     pub interface: String,
     /// The tool's name in its interface, before any renaming.
     pub tool: String,
+}
+
+impl Site {
+    /// The tool's address, `<instance>/<profile>/<tool>`.
+    pub fn address(&self) -> Address {
+        Address::tool(&self.instance, &self.profile, &self.tool)
+    }
 }
 
 /// Who invokes a tool: an agent's model, or a patch's Call Action or script.
@@ -81,24 +89,21 @@ pub trait Middleware: Send + Sync {
 /// Which invocations a layer covers. Unset fields match anything.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Selector {
+    /// The tools' addresses.
+    pub tools: Pattern,
     /// A world, matching every instance of it.
     pub world: Option<String>,
-    pub instance: Option<String>,
-    pub profile: Option<String>,
     pub interface: Option<String>,
-    /// A tool's name in its interface.
-    pub tool: Option<String>,
     pub caller: Option<Caller>,
 }
 
 impl Selector {
     pub fn matches(&self, site: &Site, caller: Caller) -> bool {
         let is = |want: &Option<String>, have: &str| want.as_deref().is_none_or(|w| w == have);
-        is(&self.world, &site.world)
-            && is(&self.instance, &site.instance)
-            && is(&self.profile, &site.profile)
+        self.tools
+            .matches(&site.instance, &site.profile, &site.tool)
+            && is(&self.world, &site.world)
             && is(&self.interface, &site.interface)
-            && is(&self.tool, &site.tool)
             && self.caller.is_none_or(|want| want == caller)
     }
 }
@@ -160,11 +165,9 @@ impl Layer {
 /// The input an intercepting patch's `start` hook receives.
 pub fn intercept_input(site: &Site, arguments: Value) -> Value {
     json!({
+        "tool": site.address(),
         "world": site.world,
-        "instance": site.instance,
-        "profile": site.profile,
         "interface": site.interface,
-        "tool": site.tool,
         "arguments": arguments,
     })
 }
@@ -555,7 +558,7 @@ mod tests {
             ..Selector::default()
         };
         let one = Selector {
-            instance: Some("box".into()),
+            tools: "box".parse().unwrap(),
             ..Selector::default()
         };
         assert!(world.matches(&site("box"), Caller::Agent));

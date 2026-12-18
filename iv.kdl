@@ -102,9 +102,12 @@ world research {
 }
 
 // MARK: Instances
-// `instance <name> "<world>"` instantiates a world. Agents name an instance
-// with `using`, patches with `instance=`, and scripts import its tools from
-// `iv:<instance>/<profile>`; whatever names the same instance shares its
+// `instance <name> "<world>"` instantiates a world. Everything names tools by
+// address, `<instance>[/<profile>[/<tool>]]`: agents and scripts name an
+// instance with `using "code"`, a `call` a tool, `"code/workspace/read_file"`,
+// and scripts import a profile's tools from `iv:code/workspace`, so the
+// tool segment is always the interface's name, never a rename. Whatever
+// names the same instance shares its
 // substrate, so a file one of its profiles writes, another reads. `scope=`
 // says who shares it: "call" (a new one on every entry into an agent or
 // patch using it), "tree" (the default: a new one on the first entry,
@@ -200,7 +203,7 @@ patch researcher {
 //     }
 //     // Calls one tool of an instance's profile; `success` carries what the
 //     // interface says it returns.
-//     call read instance="code" profile="workspace" tool="read_file" {
+//     call read "code/workspace/read_file" {
 //         success "ask"
 //         error "error"
 //     }
@@ -232,8 +235,8 @@ patch researcher {
 //
 // A `script` node runs JavaScript, compiled to Wasm when the image links
 // (build the toolchain once with `just script-toolchain`). Its default export
-// takes the input, and its instance's tools are imports from
-// `iv:<instance>/<profile>`, a module per profile. What
+// takes the input, and the tools of the instance it's `using` are imports
+// from `iv:<instance>/<profile>`, a module per profile. What
 // it returns leaves on `success`, checked against `returns`; what it throws,
 // on `error`:
 //
@@ -242,7 +245,8 @@ patch researcher {
 //         param path "string"
 //         out "count"
 //     }
-//     script count instance="code" {
+//     script count {
+//         using "code"
 //         param path "string"
 //         returns "object" {
 //             param lines "integer"
@@ -267,7 +271,8 @@ patch researcher {
 //
 // A patch can stand in for tools: runner.kdl's `middleware { intercept
 // invoke="approve" … }` calls it in place of each tool it selects. Its
-// `start` hook gets the call; `next` continues it (with changed `arguments`,
+// `start` hook gets the call, with `tool` its address (`code/cargo/run`);
+// `next` continues it (with changed `arguments`,
 // if its input has them); whatever reaches `success` is the tool's result,
 // and `error` fails it. Here an `approver` agent (a small model) approves
 // each call; its own tool calls, if it had any, would skip this intercept.
@@ -275,15 +280,13 @@ patch researcher {
 // patch approve {
 //     hook start {
 //         param world "string"
-//         param instance "string"
-//         param profile "string"
 //         param interface "string"
 //         param tool "string"
 //         param arguments "any"
 //         out "ask"
 //     }
 //     render ask {
-//         field tool "`{{tool}}` of `{{profile}}` in `{{instance}}`"
+//         field tool "`{{tool}}`"
 //         out "approver"
 //     }
 //     agent approver {
@@ -321,8 +324,6 @@ patch researcher {
 // patch truncate {
 //     hook start {
 //         param world "string"
-//         param instance "string"
-//         param profile "string"
 //         param interface "string"
 //         param tool "string"
 //         param arguments "any"
@@ -330,8 +331,6 @@ patch researcher {
 //     }
 //     script trim {
 //         param world "string"
-//         param instance "string"
-//         param profile "string"
 //         param interface "string"
 //         param tool "string"
 //         param arguments "any"
@@ -365,7 +364,7 @@ patch voice {
     render options {
         out "listen"
     }
-    call listen instance="voice" profile="mic" tool="transcribe" {
+    call listen "voice/mic/transcribe" {
         success "success"
         error "error"
     }
@@ -387,7 +386,7 @@ patch voice_stop {
     render options {
         out "stop"
     }
-    call stop instance="voice" profile="mic" tool="stop" {
+    call stop "voice/mic/stop" {
         success "success"
         error "error"
     }

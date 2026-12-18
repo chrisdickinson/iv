@@ -4,8 +4,8 @@
 //! `iv.kdl` says what the harness is. A world holds profiles, each naming an
 //! interface: from the prelude (`std.kdl`), the document, or one generated
 //! for each patch (`patch:<name>`, with a tool per hook). A world is a type: `instance <name> "<world>"` instantiates it,
-//! and patches' nodes (`instance=`, and an agent's `using`) name instances,
-//! never worlds. An agent is a patch node: it names a provider slot and the
+//! and patches' nodes (an agent's or script's `using`, a call's address)
+//! name instances, never worlds. An agent is a patch node: it names a provider slot and the
 //! instance it uses. The [`build`] validates the graph and emits an
 //! [`Image`]. `runner.kdl` says where the harness runs: the
 //! provider filling each slot, MCP servers implementing interfaces
@@ -29,10 +29,10 @@ use ivagent::interface::ProfileError;
 use ivagent::mcp::oauth::Browser;
 use ivagent::mcp::{McpServer, Transport};
 use ivagent::{
-    AgentSpec, CALL, CallArgs, Capability, Deployment, Image, ImageInstance, ImageProfile,
-    InstanceConfig, Interface, LinkFailure, NEXT, OBJECT, ObjectArgs, ProfileSpec, ProviderBinding,
-    ProviderPath, Registry, Runtime, SCRIPT, START, ScriptArgs, Services, Slot, Text, Trigger,
-    TriggerError, TriggerSpec,
+    Address, AddressError, AgentSpec, CALL, CallArgs, Capability, Deployment, Depth, Image,
+    ImageInstance, ImageProfile, InstanceConfig, Interface, LinkFailure, NEXT, OBJECT, ObjectArgs,
+    ProfileSpec, ProviderBinding, ProviderPath, Registry, Runtime, SCRIPT, START, ScriptArgs,
+    Services, Slot, Text, Trigger, TriggerError, TriggerSpec,
 };
 use ivcore::{Edge, IntrinsicRef, NodeSpec, PatchSpec, Schema};
 use ivllm::{
@@ -331,18 +331,25 @@ impl RunnerConfig {
         Ok(runner)
     }
 
-    /// Returns the MCP server implementing `name`, an interface or an
-    /// `instance/profile`, spawned in the runner's root.
-    pub fn implementation(&self, name: &str) -> Option<Transport> {
-        let transport = match name.split_once('/') {
-            Some((instance, profile)) => self.instances.implementation(instance, profile)?,
-            None => self.implementations.get(name)?,
+    /// Returns the MCP server implementing `name`, an interface or a
+    /// profile's address, `<instance>/<profile>`, spawned in the runner's
+    /// root.
+    pub fn implementation(&self, name: &str) -> Result<Option<Transport>, AddressError> {
+        let transport = if name.contains('/') {
+            let address = Address::parse_at(name, Depth::Profile)?;
+            let profile = address.profile.as_deref().expect("a profile's address");
+            self.instances.implementation(&address.instance, profile)
+        } else {
+            self.implementations.get(name)
+        };
+        let Some(transport) = transport else {
+            return Ok(None);
         };
         let mut transport = transport.clone();
         if let Transport::Stdio { dir, .. } = &mut transport {
             self.root.clone_into(dir);
         }
-        Some(transport)
+        Ok(Some(transport))
     }
 
     /// Returns `base` with the runner's MCP servers registered.
@@ -668,8 +675,8 @@ mod tests {
     use std::sync::Arc;
 
     use ivagent::{
-        Caller, Capability, Image, ImageError, LayerKind, LinkProblem, MemoryStore, ProviderPath,
-        Registry, SCRIPT, ScriptArgs, Selector, Services, World, tools,
+        Caller, Capability, Image, ImageError, LayerKind, LinkProblem, MemoryStore, Pattern,
+        ProviderPath, Registry, SCRIPT, ScriptArgs, Selector, Services, World, tools,
     };
     use serde_json::{Value, json};
 
@@ -1330,7 +1337,7 @@ patch p {{
     hook start {{
         out "clock" "ask"
     }}
-    call clock instance="code" profile="time" tool="now" {{
+    call clock "code/time/now" {{
         success "first"
         error "first"
     }}
@@ -1384,7 +1391,8 @@ patch p {{
         param zone "string"
         out "clock"
     }}
-    script clock instance="code" {{
+    script clock {{
+        using "code"
         param zone "string"
         returns "object" {{
             param hour "integer"
@@ -1445,11 +1453,11 @@ patch p {{
                  incoming edges",
             ),
             (
-                r#"patch p { hook a; call c instance="code" profile="time" tool="later" }"#,
+                r#"patch p { hook a; call c "code/time/later" }"#,
                 "line 7: patch `p` call `c`: profile `time` doesn't select a tool `later`",
             ),
             (
-                r#"patch p { hook a; call c instance="nope" profile="time" tool="now" }"#,
+                r#"patch p { hook a; call c "nope/time/now" }"#,
                 "line 7: patch `p` call `c` names unknown instance `nope`",
             ),
             (
@@ -1463,18 +1471,33 @@ patch p {{
                 "line 7: patch `p` agent `b` has no output `verdict`; its outputs are `reply`",
             ),
             (
-                r#"patch p { hook a; script s instance="code" }"#,
+                r#"patch p { hook a; script s { using "code" } }"#,
                 "line 7: patch `p` script `s` needs its `source`, a module whose default export \
                  runs it",
             ),
             (
-                r#"patch p { hook a; script s instance="nowhere" { source "" } }"#,
+                r#"patch p { hook a; script s { using "nowhere"; source "" } }"#,
                 "line 7: patch `p` script `s` names unknown instance `nowhere`",
             ),
             (
-                r#"patch p { hook a; script s instance="code" profile="time" { source "" } }"#,
-                "line 7: patch `p` script `s` takes no `profile=`: it imports a profile's tools \
-                 from `iv:<instance>/<profile>`",
+                r#"patch p { hook a; script s instance="code" { source "" } }"#,
+                "line 7: patch `p` script `s`: a script names its instance with `using \
+                 \"<instance>\"`, and imports a profile's tools from `iv:<instance>/<profile>`",
+            ),
+            (
+                r#"patch p { hook a; script s { using "code/time"; source "" } }"#,
+                "line 7: patch `p` script `s`: `code/time` is `<instance>/<profile>`, but this \
+                 takes `<instance>`",
+            ),
+            (
+                r#"patch p { hook a; call c "code/time" }"#,
+                "line 7: patch `p` call `c`: `code/time` is `<instance>/<profile>`, but this \
+                 takes `<instance>/<profile>/<tool>`",
+            ),
+            (
+                r#"patch p { hook a; call c instance="code" profile="time" tool="now" }"#,
+                "line 7: patch `p` call `c`: `call` names its tool by address, e.g. `call c \
+                 \"code/workspace/read_file\"`",
             ),
             (
                 r#"patch p { terminal t }"#,
@@ -1996,7 +2019,7 @@ provider local {
         assert_eq!(read, image);
         assert_eq!(read.hash(), image.hash());
         let file: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(file["format"], 5);
+        assert_eq!(file["format"], 6);
         assert_eq!(file["hash"], image.hash().to_string());
     }
 
@@ -2017,7 +2040,7 @@ provider local {
             Image::from_json(r#"{"format": 1, "hash": "?", "image": {"old": true}}"#).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "the image is format 1; this runner reads format 5"
+            "the image is format 1; this runner reads format 6"
         );
     }
 
@@ -3559,8 +3582,6 @@ patch assistant {
 patch pass {
     hook start {
         param world "string"
-        param instance "string"
-        param profile "string"
         param interface "string"
         param tool "string"
         param arguments "any"
@@ -3627,7 +3648,7 @@ provider local {{
         let runner = intercepted_runner(
             r#"
 middleware {
-    intercept world="code" interface="fs" invoke="approve"
+    intercept "code/*/read_file" world="code" interface="fs" invoke="approve"
     intercept caller="agent" invoke="truncate"
     intercept invoke="pass"
 }
@@ -3646,6 +3667,11 @@ middleware {
         assert_eq!(
             runner.middleware[0].only,
             Selector {
+                tools: Pattern {
+                    instance: Some("code".into()),
+                    profile: None,
+                    tool: Some("read_file".into()),
+                },
                 world: Some("code".into()),
                 interface: Some("fs".into()),
                 ..Selector::default()
@@ -3661,7 +3687,7 @@ middleware {
             r#"
 middleware {
     background interface="command" yield_secs=10
-    background tool="search" yield_secs=0.5
+    background "*/*/search" yield_secs=0.5
 }
 "#,
         );
@@ -3729,9 +3755,8 @@ middleware {
         assert_eq!(
             link_problems(INTERCEPTED, &runner),
             [
-                "intercept `narrow`: hook `start` can't take an intercepted call `{world, \
-                 instance, profile, interface, tool, arguments}` (at `$`: missing required property \
-                 `path`)",
+                "intercept `narrow`: hook `start` can't take an intercepted call `{tool, \
+                 world, interface, arguments}` (at `$`: missing required property `path`)",
                 "intercept `narrow`: its terminals must be `success` and `error`; it has `success`",
                 "intercept `nobody`: the image has no such patch",
             ]

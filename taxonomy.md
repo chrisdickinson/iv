@@ -141,6 +141,19 @@ Each call from outside a patch creates a **Root Frame**.
 
 ---
 
+## Address
+
+How a reference names an **Instance**, one of its profiles, or a tool of
+that profile: one path, `<instance>[/<profile>[/<tool>]]`. Each place that
+takes one takes a single depth: `using` an instance, a **Call Action** a
+tool, `ivcli import` a profile. The tool segment is the **Interface**'s name
+for the tool, never a profile's rename, so renaming for the model changes no
+address. Middleware selects with patterns, which may write `*` for a segment
+and leave later ones off. Definitions (worlds, runner.kdl's `instance`
+blocks) nest rather than use addresses.
+
+---
+
 ## Agent
 
 A type of action, and a kind of **Patch** node: an agent is written inline in
@@ -432,9 +445,10 @@ something arrives.
 
 ## Instance
 
-A named instance of a **World**: `instance <name> "<world>"`. Agents
-(`using`) and patches (`instance=`) name instances, never worlds; scripts
-import an instance's tools from `iv:<instance>/<profile>`. Whatever names
+A named instance of a **World**: `instance <name> "<world>"`. Agents and
+scripts (`using`), Call Actions and middleware name instances by
+**Address**, never worlds; scripts import an instance's tools from
+`iv:<instance>/<profile>`. Whatever names
 the same instance shares its **Substrate**, so a file one of its profiles
 writes, another reads; two instances of one world don't share. The
 **Runner** configures each instance's profiles apart, and may implement one
@@ -553,16 +567,16 @@ conversation.
 ## Middleware
 
 Patches the **Runner** puts between an image's declared tools and their
-implementations. An `intercept` selects invocations (`world=`, matching
-every instance of a world, `instance=`, `profile=`, `interface=`, `tool=`,
-and `caller=`, "agent" or "patch"; unset matches
+implementations. An `intercept` selects invocations (an **Address**
+pattern, with `*` for any segment; `world=`, matching every instance of a
+world; `interface=`; and `caller=`, "agent" or "patch"; unset matches
 anything) and `invoke=`s a patch of the image instead of the tool. **Link**
 wraps each profile's implementations in the intercepts covering them, so a
 Facilitator and a **Call Action** see the same stack; intercepts wrap in the
 order the runner lists them, outermost first.
 
-The patch's `start` hook receives `{world, instance, profile, interface,
-tool, arguments}`. Its terminals are `success` and `error`, like a **Call Action**'s outputs: whatever reaches `success`
+The patch's `start` hook receives `{tool, world, interface, arguments}`,
+`tool` being the tool's **Address**. Its terminals are `success` and `error`, like a **Call Action**'s outputs: whatever reaches `success`
 is the tool's result, and reaching `error` (`{error}`) fails the invocation,
 as does exhaustion or a failed action. Inside, a `next` node continues the
 intercepted call, to the next intercept and finally the tool, with its

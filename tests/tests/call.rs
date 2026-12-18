@@ -8,7 +8,8 @@ use iv_tests::scratch;
 use ivagent::mcp::{McpServer, Transport};
 use ivagent::tools::patch::Agents;
 use ivagent::{
-    CALL, CallArgs, ERROR, LinkContext, LinkedWorld, MemoryStore, Registry, SUCCESS, Services,
+    Address, CALL, CallArgs, ERROR, LinkContext, LinkedWorld, MemoryStore, Registry, SUCCESS,
+    Services,
 };
 use ivconfig::Config;
 use ivcore::{CallOptions, CallOutcome, Edge, IntrinsicRef, NodeSpec, PatchSpec, Schema};
@@ -57,9 +58,7 @@ fn call_spec(profile: &str, tool: &str, hook: Schema) -> PatchSpec {
         to: to.into(),
     };
     let args = CallArgs {
-        instance: "w".to_owned(),
-        profile: profile.to_owned(),
-        tool: tool.to_owned(),
+        tool: Address::tool("w", profile, tool),
     };
     PatchSpec {
         name: "read".into(),

@@ -85,14 +85,15 @@ enum Command {
     /// Connects to the runner's MCP servers now, authorizing any that use
     /// OAuth, rather than when an agent first uses them.
     Login {
-        /// Only servers implementing this interface, or this
-        /// `instance/profile`.
+        /// Only servers implementing this interface, or the profile at this
+        /// address, `<instance>/<profile>`.
         name: Option<String>,
     },
     /// Connects to an MCP server the runner names and writes an interface
     /// for its tools into `--config`, or updates the one already there.
     Import {
-        /// An interface the runner implements, or an `instance/profile`.
+        /// An interface the runner implements, or a profile's address,
+        /// `<instance>/<profile>`.
         name: String,
         /// The interface to write; `name`, or the profile's name, by
         /// default.
@@ -136,10 +137,9 @@ async fn main() -> anyhow::Result<()> {
     {
         let mut runner = RunnerConfig::load(&cli.runner)?;
         runner.browser = Arc::new(SystemBrowser { announce: true });
-        let interface = interface.as_deref().unwrap_or_else(|| {
-            name.split_once('/')
-                .map_or(name.as_str(), |(_, profile)| profile)
-        });
+        let interface = interface
+            .as_deref()
+            .unwrap_or_else(|| name.rsplit('/').next().unwrap_or(name));
         return import(&runner, &cli.config, name, interface, *dry_run).await;
     }
     let image = match &cli.image {
@@ -345,7 +345,7 @@ async fn import(
     dry_run: bool,
 ) -> anyhow::Result<()> {
     let transport = runner
-        .implementation(name)
+        .implementation(name)?
         .with_context(|| format!("the runner implements no `{name}` with an MCP server"))?;
     let server = McpServer::new(transport).with_browser(runner.browser.clone());
     let origin = server.describe();

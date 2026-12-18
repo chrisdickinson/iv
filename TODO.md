@@ -132,7 +132,7 @@ the answer follows the arrow.
 - [x] Factory interface in the prelude: `request`, `ready`, `dispose`
 - [ ] Bind instances on `Frame`: `call` mints on every entry, `tree` on the first and inherits below; today every instance links once
   - [ ] Jobs inherit the binding through `ToolImpl::enter_job`, so a job's frame owns what it mints
-  - [ ] Scripts' `iv:<instance>/<profile>` and `call instance=` resolve against the calling frame's binding
+  - [ ] Scripts' `iv:<instance>/<profile>` and `call`'s address resolve against the calling frame's binding
 - [ ] Runner `instance { factory "<instance>/<profile>"; max N }`: which profile makes it, and a cap shared with jobs per Root Frame
   - [ ] Where the factory's own world lives: a runner-only world, or an image world the runner implements
   - [ ] Link refuses a factory that's itself instanced by a factory, and a non-deterministic `dispose` (an agent)

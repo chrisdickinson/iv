@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use tokio::sync::broadcast;
 
+pub mod address;
 pub mod agent;
 pub mod attach;
 pub mod call;
@@ -26,6 +27,7 @@ pub mod tools;
 pub mod trigger;
 pub mod world;
 
+pub use address::{Address, AddressError, Depth, Pattern};
 pub use agent::{
     Agent, AgentError, AgentSpec, Embedded, ExitSpec, FACILITATOR, PATCH_INTERFACE, RENDER, START,
 };

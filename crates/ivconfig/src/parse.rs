@@ -10,10 +10,10 @@ use indexmap::{IndexMap, IndexSet};
 use ivagent::mcp::oauth::{Browser, OAuth, SystemBrowser};
 use ivagent::mcp::{Auth, McpServer, Transport};
 use ivagent::{
-    AgentSpec, CallArgs, Caller, Capability, ERROR, ExitSpec, Image, ImageInstance, InstanceConfig,
-    InstanceScope, Interface, Layer, LayerKind, ObjectArgs, PATCH_INTERFACE, Parameters,
-    ProfileSpec, ProviderPath, Reason, Remote, Rename, Requirement, SUCCESS, ScriptArgs, Selection,
-    Selector, Slot, Template, Text, ToolSpec,
+    Address, AgentSpec, CallArgs, Caller, Capability, Depth, ERROR, ExitSpec, Image, ImageInstance,
+    InstanceConfig, InstanceScope, Interface, Layer, LayerKind, ObjectArgs, PATCH_INTERFACE,
+    Parameters, Pattern, ProfileSpec, ProviderPath, Reason, Remote, Rename, Requirement, SUCCESS,
+    ScriptArgs, Selection, Selector, Slot, Template, Text, ToolSpec,
 };
 use ivagent::{Delivery, TriggerSpec};
 use ivcore::schema::{Kind, Object};
@@ -1472,8 +1472,9 @@ impl Source<'_> {
 
 impl Source<'_> {
     /// Parses `middleware { intercept … }`: each intercept selects
-    /// invocations by `world=`, `instance=`, `profile=`, `interface=`, `tool=` and
-    /// `caller=` ("agent" or "patch"), and `invoke=`s a patch of the image.
+    /// invocations by an address pattern (`code/cargo/*`), `world=`,
+    /// `interface=` and `caller=` ("agent" or "patch"), and `invoke=`s a
+    /// patch of the image.
     /// A `background` selects the same way (agents' calls only) and lets an
     /// agent stop waiting on a covered call after `yield_secs=`, leaving it
     /// running as a job.
@@ -1488,23 +1489,8 @@ impl Source<'_> {
             .map(|child| {
                 let kind = child.name().value();
                 let keys: &[&str] = match kind {
-                    "intercept" => &[
-                        "world",
-                        "instance",
-                        "profile",
-                        "interface",
-                        "tool",
-                        "caller",
-                        "invoke",
-                    ],
-                    "background" => &[
-                        "world",
-                        "instance",
-                        "profile",
-                        "interface",
-                        "tool",
-                        "yield_secs",
-                    ],
+                    "intercept" => &["world", "interface", "caller", "invoke"],
+                    "background" => &["world", "interface", "yield_secs"],
                     _ => {
                         return Err(self.error(
                             child,
@@ -1516,12 +1502,39 @@ impl Source<'_> {
                     }
                 };
                 if child.children().is_some() {
-                    return Err(self.error(child, format!("`{kind}` takes only properties")));
+                    return Err(self.error(
+                        child,
+                        format!("`{kind}` takes an address pattern and properties, not children"),
+                    ));
+                }
+                if ["instance", "profile", "tool"]
+                    .iter()
+                    .any(|key| child.entry(*key).is_some())
+                {
+                    return Err(self.error(
+                        child,
+                        format!(
+                            "`{kind}` selects tools by address, with `*` for any segment, e.g. \
+                             `{kind} \"code/cargo/*\"`"
+                        ),
+                    ));
                 }
                 let (args, props) = self.entries(child, keys)?;
-                if !args.is_empty() {
-                    return Err(self.error(child, format!("`{kind}` takes only properties")));
-                }
+                let tools = match args[..] {
+                    [] => Pattern::default(),
+                    [pattern] => pattern
+                        .as_string()
+                        .ok_or_else(|| {
+                            self.error(child, format!("`{kind}`'s address pattern is a string"))
+                        })?
+                        .parse()
+                        .map_err(|error| self.error(child, format!("`{kind}`: {error}")))?,
+                    _ => {
+                        return Err(
+                            self.error(child, format!("`{kind}` takes one address pattern"))
+                        );
+                    }
+                };
                 let get = |key: &str| -> Result<Option<String>, ConfigError> {
                     props
                         .get(key)
@@ -1568,11 +1581,9 @@ impl Source<'_> {
                 };
                 Ok(Layer {
                     only: Selector {
+                        tools,
                         world: get("world")?,
-                        instance: get("instance")?,
-                        profile: get("profile")?,
                         interface: get("interface")?,
-                        tool: get("tool")?,
                         caller,
                     },
                     kind,
@@ -1904,7 +1915,7 @@ impl Source<'_> {
             provider: self.required_string(node, "provider")?,
             system: self.child_text(node, "system", owner)?.unwrap_or_default(),
             prompt,
-            instance: self.child_string(node, "using")?,
+            instance: self.using(node, owner)?,
             exits,
             max_turns: self.max_turns(node, owner)?,
         })
@@ -1933,7 +1944,8 @@ impl Source<'_> {
     }
 
     /// Parses `instance <name> "<world>" scope="…"`: an instance of a
-    /// world, which agents name with `using` and patches with `instance=`.
+    /// world, which agents and scripts name with `using`, and calls by
+    /// address.
     fn instance(&self, node: &KdlNode, name: &str) -> Result<ImageInstance, ConfigError> {
         let owner = format!("instance `{name}`");
         if node.children().is_some() {
@@ -2235,70 +2247,73 @@ impl Source<'_> {
                     }
                 }
                 "call" => {
-                    let props =
-                        self.entries_named(child, &["instance", "profile", "tool"], &owner)?;
-                    let prop = |key: &str| {
-                        props
-                            .get(key)
-                            .and_then(|value| value.as_string())
-                            .map(str::to_owned)
-                            .ok_or_else(|| {
-                                self.error(child, format!("{owner} needs `{key}=`, a string"))
-                            })
+                    if ["instance", "profile", "tool"]
+                        .iter()
+                        .any(|key| child.entry(*key).is_some())
+                    {
+                        return Err(self.error(
+                            child,
+                            format!(
+                                "{owner}: `call` names its tool by address, e.g. `call {} \
+                                 \"code/workspace/read_file\"`",
+                                self.name(child)?
+                            ),
+                        ));
+                    }
+                    let (args, _) = self.entries(child, &[])?;
+                    let [_, address] = args[..] else {
+                        return Err(self.error(
+                            child,
+                            format!(
+                                "{owner}: `call` takes its id and a tool's address, \
+                                 `<instance>/<profile>/<tool>`"
+                            ),
+                        ));
                     };
-                    let args = CallArgs {
-                        instance: prop("instance")?,
-                        profile: prop("profile")?,
-                        tool: prop("tool")?,
-                    };
+                    let address = self.address(child, address, Depth::Tool, &owner)?;
+                    let (profile, tool) = address.profile_tool().expect("a tool's address");
                     let world = instances
-                        .get(&args.instance)
+                        .get(&address.instance)
                         .and_then(|instance| worlds.get(&instance.world))
                         .ok_or_else(|| {
                             self.error(
                                 child,
-                                format!("{owner} names unknown instance `{}`", args.instance),
+                                format!("{owner} names unknown instance `{}`", address.instance),
                             )
                         })?;
-                    let profile = world.get(&args.profile).ok_or_else(|| {
+                    let spec = world.get(profile).ok_or_else(|| {
                         self.error(
                             child,
                             format!(
-                                "{owner}: instance `{}` has no profile `{}`",
-                                args.instance, args.profile
+                                "{owner}: instance `{}` has no profile `{profile}`",
+                                address.instance
                             ),
                         )
                     })?;
-                    if !profile.check()?.iter().any(|tool| tool.name == args.tool) {
+                    if !spec.check()?.iter().any(|selected| selected.name == tool) {
                         return Err(self.error(
                             child,
-                            format!(
-                                "{owner}: profile `{}` doesn't select a tool `{}`",
-                                args.profile, args.tool
-                            ),
+                            format!("{owner}: profile `{profile}` doesn't select a tool `{tool}`"),
                         ));
                     }
+                    let args = CallArgs { tool: address };
                     (PatchNode::Call(args), outputs)
                 }
                 "script" => {
-                    if child.entry("profile").is_some() {
+                    if ["instance", "profile"]
+                        .iter()
+                        .any(|key| child.entry(*key).is_some())
+                    {
                         return Err(self.error(
                             child,
                             format!(
-                                "{owner} takes no `profile=`: it imports a profile's tools from \
-                                 `iv:<instance>/<profile>`"
+                                "{owner}: a script names its instance with `using \"<instance>\"`, \
+                                 and imports a profile's tools from `iv:<instance>/<profile>`"
                             ),
                         ));
                     }
-                    let props = self.entries_named(child, &["instance"], &owner)?;
-                    let instance = props
-                        .get("instance")
-                        .map(|value| {
-                            value.as_string().map(str::to_owned).ok_or_else(|| {
-                                self.error(child, format!("{owner}: `instance=` is a string"))
-                            })
-                        })
-                        .transpose()?;
+                    self.entries_named(child, &[], &owner)?;
+                    let instance = self.using(child, &owner)?;
                     if let Some(instance) = &instance
                         && !instances.contains_key(instance)
                     {
@@ -2387,7 +2402,7 @@ impl Source<'_> {
             let reserved: &[&str] = match kind {
                 "hook" => &["param"],
                 "terminal" => &["param", "returns"],
-                "script" => &["param", "returns", "source"],
+                "script" => &["param", "returns", "source", "using"],
                 "render" => &["field"],
                 "agent" => Self::AGENT_KEYS,
                 _ => &[],
@@ -2525,6 +2540,39 @@ impl Source<'_> {
             return Err(self.error(node, format!("{owner} takes only its id as an argument")));
         }
         Ok(props)
+    }
+
+    /// Parses `node`'s `using`, an instance's address, if it has one.
+    fn using(&self, node: &KdlNode, owner: &str) -> Result<Option<String>, ConfigError> {
+        let Some(using) = self.child(node, "using")? else {
+            return Ok(None);
+        };
+        let (args, _) = self.entries(using, &[])?;
+        let [address] = args[..] else {
+            return Err(self.error(using, format!("{owner}: `using` takes an instance")));
+        };
+        Ok(Some(
+            self.address(using, address, Depth::Instance, owner)?
+                .instance,
+        ))
+    }
+
+    /// Parses `value`, an entry of `node`, as an address at `depth`.
+    fn address(
+        &self,
+        node: &KdlNode,
+        value: &KdlValue,
+        depth: Depth,
+        owner: &str,
+    ) -> Result<Address, ConfigError> {
+        let text = value.as_string().ok_or_else(|| {
+            self.error(
+                node,
+                format!("{owner}: an address is a string, {}", depth.form()),
+            )
+        })?;
+        Address::parse_at(text, depth)
+            .map_err(|error| self.error(node, format!("{owner}: {error}")))
     }
 }
 
