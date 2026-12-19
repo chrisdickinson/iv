@@ -48,8 +48,9 @@ pub use import::{Import, import};
 /// What the harness is: `iv.kdl`, parsed.
 #[derive(Clone, Debug)]
 pub struct Config {
-    /// The patch the TUI opens with. Defaults to the first patch.
-    pub default_patch: Option<String>,
+    /// The patches the module exports, in order: its world, one
+    /// `patch:<name>` profile for each. The TUI opens the first.
+    pub exports: Vec<String>,
     /// Provider requirement slots, with the requirements they declare.
     pub slots: IndexMap<String, Slot>,
     /// The prelude's interfaces, then the document's, then each patch's.
@@ -253,10 +254,10 @@ pub enum ConfigError {
     },
     #[error("parsing `{path}`: {message}")]
     Parse { path: PathBuf, message: String },
-    #[error("no patches are configured")]
-    NoPatches,
-    #[error("`default_patch` names unknown patch `{0}`")]
-    UnknownPatch(String),
+    #[error("the image exports nothing; name its patches in `export {{ patch \"<name>\" }}`")]
+    NoExports,
+    #[error("`export` names unknown patch `{0}`")]
+    UnknownExport(String),
     #[error("agent `{agent}` uses unknown provider slot `{slot}`")]
     UnknownSlot { agent: String, slot: String },
     #[error("agent `{agent}` uses unknown instance `{instance}`")]
@@ -411,16 +412,6 @@ fn read(path: &Path) -> Result<String, ConfigError> {
 /// for an agent with exits. Agents may call each other in cycles: an agent
 /// is called by name when its tool runs.
 pub fn build(config: &Config) -> Result<Image, ConfigError> {
-    let default_patch = match &config.default_patch {
-        Some(name) if config.patches.contains_key(name) => name.clone(),
-        Some(name) => return Err(ConfigError::UnknownPatch(name.clone())),
-        None => config
-            .patches
-            .keys()
-            .next()
-            .cloned()
-            .ok_or(ConfigError::NoPatches)?,
-    };
     let mut tools = IndexMap::with_capacity(config.worlds.len());
     for (name, world) in &config.worlds {
         tools.insert(name.as_str(), world_tools(name, world)?);
@@ -481,6 +472,17 @@ pub fn build(config: &Config) -> Result<Image, ConfigError> {
             }
         }
     }
+    // Checked last, so a module's own errors come first.
+    if config.exports.is_empty() {
+        return Err(ConfigError::NoExports);
+    }
+    if let Some(name) = config
+        .exports
+        .iter()
+        .find(|name| !config.patches.contains_key(*name))
+    {
+        return Err(ConfigError::UnknownExport(name.clone()));
+    }
     let used: HashSet<&str> = config
         .worlds
         .values()
@@ -488,7 +490,7 @@ pub fn build(config: &Config) -> Result<Image, ConfigError> {
         .map(|profile| profile.interface.name.as_str())
         .collect();
     Ok(Image {
-        default_patch,
+        exports: config.exports.clone(),
         slots,
         interfaces: config
             .interfaces
@@ -729,6 +731,10 @@ world a {
 }
 instance a "a"
 
+export {
+    patch "a"
+}
+
 patch a {
     hook start {
         param message "string"
@@ -796,6 +802,10 @@ world a {
     profile tracker "issues"
 }
 instance a "a"
+
+export {
+    patch "a"
+}
 
 patch a {
     hook start {
@@ -983,6 +993,10 @@ world a {
 }
 instance a "a"
 
+export {
+    patch "a"
+}
+
 patch a {
     hook start {
         param message "string"
@@ -1020,6 +1034,11 @@ world a {
     profile b "patch:b" { as "ask" }
 }
 instance a "a"
+
+export {
+    patch "a"
+    patch "b"
+}
 
 patch a {
     hook start {
@@ -1119,7 +1138,8 @@ patch b {
             "agents are patch nodes now: write `patch \"a\" { hook start { … }; agent a"
         ));
         assert!(error("world a {\n    agent \"b\"\n}\n").contains("`patch \"b\"`"));
-        assert!(error("default_agent \"a\"\n").contains("use `default_patch`"));
+        assert!(error("default_agent \"a\"\n").contains("the TUI opens the first export"));
+        assert!(error("default_patch \"a\"\n").contains("`export { patch \"<name>\" }`"));
         assert!(
             error("patch p {\n    hook start\n    agent a \"b\"\n}\n")
                 .contains("agents are written inline now")
@@ -1301,6 +1321,11 @@ instance code "code"
     fn test_patch_interfaces_have_a_tool_per_hook() {
         let config = Config::parse(
             r#"
+export {
+    patch "one"
+    patch "two"
+}
+
 patch one {
     hook go {
         param text "string"
@@ -1339,6 +1364,10 @@ patch two {
         let config = Config::parse(
             &format!(
                 r#"{PATCH_HARNESS}
+export {{
+    patch "p"
+}}
+
 patch p {{
     hook start {{
         out "clock" "ask"
@@ -1392,6 +1421,10 @@ patch p {{
         let config = Config::parse(
             &format!(
                 r##"{PATCH_HARNESS}
+export {{
+    patch "p"
+}}
+
 patch p {{
     hook start {{
         param zone "string"
@@ -1673,6 +1706,10 @@ world w {
         let config = Config::parse(
             r#"
 provider local
+export {
+    patch "researcher"
+}
+
 patch researcher {
     hook start {
         param question "string"
@@ -1760,6 +1797,10 @@ provider local {
         let config = Config::parse(
             r#"
 provider local
+export {
+    patch "a"
+}
+
 patch a {
     hook start {
         param message "string"
@@ -1934,7 +1975,10 @@ patch a {
             middleware: Arc::new([]),
         };
         let runtime = assemble(&config, &runner, &services, &Registry::builtin()).unwrap();
-        assert!(runtime.patches.contains_key(&runtime.default_patch));
+        assert_eq!(
+            runtime.patches.keys().collect::<Vec<_>>(),
+            ["assistant", "voice", "voice_stop"]
+        );
         runner.triggers(&runtime).unwrap();
     }
 
@@ -1966,6 +2010,10 @@ patch a {
         let config = Config::parse(
             r#"
 provider local
+export {
+    patch "a"
+}
+
 patch a {
     hook start {
         param message "string"
@@ -2023,7 +2071,7 @@ provider local {
         assert_eq!(read, image);
         assert_eq!(read.hash(), image.hash());
         let file: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(file["format"], 6);
+        assert_eq!(file["format"], 7);
         assert_eq!(file["hash"], image.hash().to_string());
     }
 
@@ -2044,7 +2092,7 @@ provider local {
             Image::from_json(r#"{"format": 1, "hash": "?", "image": {"old": true}}"#).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "the image is format 1; this runner reads format 6"
+            "the image is format 1; this runner reads format 7"
         );
     }
 
@@ -2059,6 +2107,11 @@ world a {
     profile b "patch:b"
 }
 instance a "a"
+
+export {
+    patch "a"
+    patch "b"
+}
 
 patch a {
     hook start {
@@ -2126,6 +2179,12 @@ world a {
     profile tracker "issues"
 }
 instance a "a"
+
+export {
+    patch "a"
+    patch "b"
+    patch "c"
+}
 
 patch a {
     hook start {
@@ -2325,6 +2384,10 @@ provider main {
         context_size_request 32768
     }
 }
+export {
+    patch "a"
+}
+
 patch a {
     hook start {
         param message "string"
@@ -2448,6 +2511,10 @@ world x {
 }
 instance x "x"
 
+export {
+    patch "x"
+}
+
 patch x {
     hook start {
         param message "string"
@@ -2481,6 +2548,10 @@ world x {
     profile time "time"
 }
 instance x "x"
+
+export {
+    patch "x"
+}
 
 patch x {
     hook start {
@@ -2563,6 +2634,11 @@ patch x {
         let config = Config::parse(
             r#"
 provider local
+export {
+    patch "ask"
+    patch "pair"
+}
+
 patch ask {
     hook start {
         param message "string"
@@ -2635,7 +2711,9 @@ patch pair {
             link("trigger a {\n    patch \"ask\"\n    keys \"alt-a\"\n    finish \"nope\"\n}\n")
                 .unwrap_err();
         assert!(
-            error.to_string().contains("unknown patch `nope`"),
+            error
+                .to_string()
+                .contains("patch `nope`, which the image doesn't export"),
             "{error}"
         );
 
@@ -2957,6 +3035,10 @@ world a {
 }
 instance a "a"
 
+export {
+    patch "a"
+}
+
 patch a {
     hook start {
         param message "string"
@@ -3039,6 +3121,10 @@ world w {
     }
 }
 instance w "w"
+export {
+    patch "a"
+}
+
 patch a {
     hook start {
         param message "string"
@@ -3245,6 +3331,12 @@ world z {
 }
 instance z "z"
 
+export {
+    patch "x"
+    patch "y"
+    patch "z"
+}
+
 patch x {
     hook start {
         param message "string"
@@ -3324,6 +3416,11 @@ world tools {
 }
 instance a "tools"
 instance b "tools" scope="call"
+export {
+    patch "a"
+    patch "b"
+}
+
 patch a {
     hook start {
         param message "string"
@@ -3465,6 +3562,11 @@ world b {
 }
 instance a "a"
 instance b "b"
+export {
+    patch "a"
+    patch "b"
+}
+
 patch a {
     hook start {
         param message "string"
@@ -3553,6 +3655,12 @@ world code {
     profile time
 }
 instance code "code"
+export {
+    patch "assistant"
+    patch "pass"
+    patch "narrow"
+}
+
 patch assistant {
     hook start {
         param message "string"
@@ -3629,6 +3737,102 @@ provider local {{
             }
             Err(error) => panic!("{error:?}"),
         }
+    }
+
+    // MARK: Exports
+
+    /// Exports `outer`, which reaches `inner` only through world `w`.
+    const MODULE: &str = r#"
+world w {
+    profile inner "patch:inner"
+}
+instance w "w"
+export {
+    patch "outer"
+}
+
+patch outer {
+    hook start {
+        param text "string"
+        out "inner"
+    }
+    call inner "w/inner/start" {
+        success "done"
+    }
+    terminal done {
+        returns "any"
+    }
+}
+patch inner {
+    hook start {
+        param text "string"
+        out "done"
+    }
+    terminal done {
+        param text "string"
+    }
+}
+"#;
+
+    #[test]
+    fn test_consumers_reach_only_exports() {
+        let runner = intercepted_runner(
+            "trigger t {\n    patch \"inner\"\n    command \"t\"\n}\n\
+             middleware {\n    intercept invoke=\"inner\"\n}\n",
+        );
+        assert_eq!(
+            link_problems(MODULE, &runner),
+            ["intercept `inner`: the image doesn't export it"]
+        );
+        let runner = intercepted_runner("trigger t {\n    patch \"inner\"\n    command \"t\"\n}\n");
+        let config = Config::parse(MODULE, Path::new("iv.kdl")).unwrap();
+        let services = Services {
+            store: Arc::new(MemoryStore::default()),
+            events: tokio::sync::broadcast::channel(1).0,
+            middleware: Arc::new([]),
+        };
+        let runtime = assemble(&config, &runner, &services, &Registry::builtin()).unwrap();
+        assert_eq!(runtime.patches.keys().collect::<Vec<_>>(), ["outer"]);
+        assert_eq!(
+            runner.triggers(&runtime).unwrap_err().to_string(),
+            "trigger `t` calls patch `inner`, which the image doesn't export"
+        );
+    }
+
+    #[test]
+    fn test_exports_name_patches_once() {
+        let module = |exports: &str| MODULE.replace("export {\n    patch \"outer\"\n}\n", exports);
+        let build_error = |exports: &str| {
+            build(&Config::parse(&module(exports), Path::new("iv.kdl")).unwrap())
+                .unwrap_err()
+                .to_string()
+        };
+        assert_eq!(
+            build_error(""),
+            "the image exports nothing; name its patches in `export { patch \"<name>\" }`"
+        );
+        assert_eq!(
+            build_error("export {\n    patch \"nope\"\n}\n"),
+            "`export` names unknown patch `nope`"
+        );
+        let error = |exports: &str| parse_error(&module(exports));
+        let e = error("export {\n    patch \"outer\"\n    patch \"outer\"\n}\n");
+        assert!(e.contains("line 8: patch `outer` is exported twice"), "{e}");
+        let e = error("export {\n    patch \"outer\"\n}\nexport {\n    patch \"inner\"\n}\n");
+        assert!(
+            e.contains("line 9: list every export in one `export`"),
+            "{e}"
+        );
+        let e = error("export {\n    world \"w\"\n}\n");
+        assert!(
+            e.contains("`export` takes `patch \"<name>\"` children, not `world`"),
+            "{e}"
+        );
+        assert!(error("export \"outer\"\n").contains("`export` takes only children"));
+        let runner = RunnerConfig::parse("export {\n    patch \"a\"\n}\n", Path::new("runner.kdl"))
+            .unwrap_err()
+            .to_string();
+        assert!(runner.contains("`export` describes the harness: it belongs in iv.kdl"));
     }
 
     #[test]
@@ -3746,7 +3950,7 @@ middleware {
                 "intercept `narrow`: hook `start` can't take an intercepted call `{tool, \
                  world, interface, arguments}` (at `$`: missing required property `path`)",
                 "intercept `narrow`: its terminals must be `success` and `error`; it has `success`",
-                "intercept `nobody`: the image has no such patch",
+                "intercept `nobody`: the image doesn't export it",
             ]
         );
     }

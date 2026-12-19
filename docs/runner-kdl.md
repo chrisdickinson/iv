@@ -150,7 +150,7 @@ background interface="shell" yield_secs=10
 
 ## middleware intercept
 
-Calls a patch of the image (`invoke=`) in place of each tool it selects.
+Calls a patch the image exports (`invoke=`) in place of each tool it selects.
 `caller=` narrows it to `"agent"` (a model's calls) or `"patch"` (Call
 Actions and scripts). The patch's `start` hook gets `{world, instance,
 profile, interface, tool, arguments}`; its terminals are `success` (the
@@ -212,11 +212,11 @@ root ".."
 
 ## trigger
 
-Calls a patch from the TUI, as a command (`/tidy some text`) or with keys,
+Calls a patch the image exports from the TUI, as a command (`/tidy some text`) or with keys,
 passing the prompt's contents to a hook taking `{text}` or an object with one
 string property.
 
-- `patch`: the patch to call
+- `patch`: the exported patch to call
 - `hook`: which hook; the patch's only hook by default
 - `command`: one word, e.g. `"/tidy"`
 - `keys`: with `ctrl-` or `alt-`, or `f3` to `f24`

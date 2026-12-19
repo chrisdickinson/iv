@@ -206,7 +206,7 @@ impl Trigger {
 
 #[derive(Debug, thiserror::Error)]
 pub enum TriggerError {
-    #[error("trigger `{trigger}` calls unknown patch `{target}`")]
+    #[error("trigger `{trigger}` calls patch `{target}`, which the image doesn't export")]
     UnknownTarget { trigger: String, target: String },
     #[error("trigger `{trigger}`: `{target}` has no hook `{hook}`")]
     UnknownHook {

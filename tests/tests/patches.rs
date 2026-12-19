@@ -22,6 +22,11 @@ world code {
     }
 }
 instance code "code"
+export {
+    patch "reviewer"
+    patch "review"
+}
+
 patch reviewer {
     hook start {
         param question "string"

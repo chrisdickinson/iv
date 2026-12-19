@@ -29,7 +29,7 @@ const START_HOOK: &str = r#"
 /// An intercept that truncates long results with a script, which continues
 /// the call with `iv:middleware`'s `next`; and one that reads a sibling
 /// file instead, by calling `next` with other arguments. Kept out of [`harness`], since each
-/// link compiles its script.
+/// link compiles its script; [`TRUNCATE_EXPORTS`] exports them.
 const TRUNCATE: &str = r##"
 patch truncate {
     hook start {
@@ -99,7 +99,15 @@ patch redirect {
 }
 "##;
 
-fn harness() -> String {
+/// The patches in [`TRUNCATE`].
+const TRUNCATE_EXPORTS: &[&str] = &["truncate", "redirect"];
+
+/// The harness, exporting its patches and `exports`.
+fn harness(exports: &[&str]) -> String {
+    let exports: String = exports
+        .iter()
+        .map(|name| format!("    patch \"{name}\"\n"))
+        .collect();
     format!(
         r##"
 provider main
@@ -116,6 +124,15 @@ world approver {{
     }}
 }}
 instance approver "approver"
+
+export {{
+    patch "reader"
+    patch "read"
+    patch "pass"
+    patch "deny"
+    patch "replace"
+    patch "approve"
+{exports}}}
 
 patch reader {{
     hook start {{
@@ -250,18 +267,20 @@ fn link(
     main: Arc<ScriptedProvider>,
     small: Arc<ScriptedProvider>,
 ) -> Runtime {
-    link_with(root, layers, main, small, "")
+    link_with(root, layers, main, small, &[], "")
 }
 
-/// Links as [`link`] does, with `extra` appended to the harness.
+/// Links as [`link`] does, with `extra` appended to the harness, which
+/// exports `exports` too.
 fn link_with(
     root: &Path,
     layers: Vec<Layer>,
     main: Arc<ScriptedProvider>,
     small: Arc<ScriptedProvider>,
+    exports: &[&str],
     extra: &str,
 ) -> Runtime {
-    let config = Config::parse(&(harness() + extra), Path::new("iv.kdl")).unwrap();
+    let config = Config::parse(&(harness(exports) + extra), Path::new("iv.kdl")).unwrap();
     let binding = |provider: Arc<ScriptedProvider>| ProviderBinding {
         provider,
         path: ProviderPath::default(),
@@ -569,7 +588,14 @@ async fn test_a_script_truncates_what_agents_see() {
         ..Layer::patch("truncate")
     };
     let reader = reading();
-    let runtime = link_with(&root, vec![for_agents], reader.clone(), idle(), TRUNCATE);
+    let runtime = link_with(
+        &root,
+        vec![for_agents],
+        reader.clone(),
+        idle(),
+        TRUNCATE_EXPORTS,
+        TRUNCATE,
+    );
     assert_eq!(
         read_with_agent(&runtime, &reader).await,
         "01234567… [12 more bytes]"
@@ -591,6 +617,7 @@ async fn test_a_script_continues_with_other_arguments() {
         vec![Layer::patch("redirect")],
         idle(),
         idle(),
+        TRUNCATE_EXPORTS,
         TRUNCATE,
     );
     assert_eq!(

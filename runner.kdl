@@ -106,7 +106,7 @@ provider main {
 //     capabilities "tools" "structured_output" "image" context_size=4096
 // }
 
-// A trigger calls a patch from the TUI: as a command (`/tidy some text`) or
+// A trigger calls a patch the image exports from the TUI: as a command (`/tidy some text`) or
 // with keys, which pass the prompt's contents. The hook takes `{text}`, or an
 // object with one string property. `hook` defaults to the patch's only
 // hook. `into` says where the result
@@ -167,7 +167,7 @@ trigger voice {
 // `<instance>/<profile>/<tool>` with `*` for any segment and later segments
 // optional (`"code"` is every tool of `code`), and by `world=` (every
 // instance of a world), `interface=` and `caller=` ("agent" or "patch"),
-// unset matching anything, and `invoke=`s a patch of the image in place of the tool (see iv.kdl's
+// unset matching anything, and `invoke=`s a patch the image exports in place of the tool (see iv.kdl's
 // `approve`). They wrap in the order listed, outermost first. Whatever the
 // patch's `success` gets must satisfy the tool's declared `returns`.
 //

@@ -149,8 +149,15 @@ the answer follows the arrow.
 - [x] An agent is a patch node, written inline with an id; top-level `agent` is gone, and there's no short form
 - [x] `patch:<name>` interfaces (a tool per hook) replace `agent:<name>`; `description` moves to the patch; worlds name `profile <name> "patch:<name>"`
 - [x] `default_patch`, triggers, `ivcli call`/`patches` and the TUI name patches; conversations are keyed by `<patch>/<node>`
-- [ ] Replace `default_patch` with a module's exports (#30)
+- [x] Replace `default_patch` with a module's exports (#30)
 - [ ] Sessions stored before this keep agent names, so their conversations don't resume
+
+## Modules (#30)
+
+- [x] `export { patch … }`: what consumers reach; replaces `default_patch`
+- [ ] The exports as a world (`patch:<name>` per export) that another image imports and instantiates, with names `<instance>/<export>/<hook>`
+- [ ] Inputs: an image-level `binding` the importer passes (#32), or slots the instantiator fills
+- [ ] Serve an image's exported world over MCP, so another harness consumes it
 
 ## Nits
 

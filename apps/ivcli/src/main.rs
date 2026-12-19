@@ -59,12 +59,12 @@ enum Command {
     },
     /// Opens the TUI (the default).
     Tui {
-        /// The patch new sessions talk to.
+        /// The exported patch new sessions talk to; the first by default.
         #[arg(long)]
         patch: Option<String>,
     },
-    /// Calls a patch once and prints the outcome as JSON. Messages are
-    /// echoed to stderr as they arrive.
+    /// Calls an exported patch once and prints the outcome as JSON.
+    /// Messages are echoed to stderr as they arrive.
     Call {
         patch: String,
         /// The hook input, as JSON.
@@ -80,7 +80,7 @@ enum Command {
         #[arg(long)]
         new_session: bool,
     },
-    /// Lists patches with their input and output interfaces.
+    /// Lists exported patches with their input and output interfaces.
     Patches,
     /// Connects to the runner's MCP servers now, authorizing any that use
     /// OAuth, rather than when an agent first uses them.
@@ -219,10 +219,18 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::Tui { patch } => {
             let triggers = runner.triggers(&runtime)?;
-            let patch = patch.unwrap_or(runtime.default_patch);
+            let patch = match patch {
+                Some(patch) => patch,
+                None => runtime
+                    .patches
+                    .keys()
+                    .next()
+                    .context("the image exports nothing")?
+                    .clone(),
+            };
             anyhow::ensure!(
                 runtime.patches.contains_key(&patch),
-                "unknown patch `{patch}`"
+                "the image doesn't export patch `{patch}`"
             );
             let result = ivtui::run(ivtui::Options {
                 harness: harness.clone(),
@@ -247,7 +255,7 @@ async fn main() -> anyhow::Result<()> {
             let patch = runtime
                 .patches
                 .get(&name)
-                .with_context(|| format!("unknown patch `{name}`"))?;
+                .with_context(|| format!("the image doesn't export patch `{name}`"))?;
             let hook: ivcore::NodeId = match hook {
                 Some(hook) => hook.as_str().into(),
                 None => {

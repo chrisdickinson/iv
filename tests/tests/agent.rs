@@ -338,6 +338,10 @@ world r {
     profile r "patch:r" { as "r" }
 }
 instance r "r"
+export {
+    patch "r"
+}
+
 patch r {
     hook start {
         param message "string"

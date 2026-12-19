@@ -2,7 +2,14 @@
 // it runs (the providers, the database, each instance's profile config, and the
 // directory relative paths resolve against) lives in runner.kdl.
 
-default_patch "assistant"
+// What the harness offers: the patches the TUI, `ivcli call` and runner.kdl's
+// triggers and middleware reach. The TUI opens the first. Patches not
+// exported (`researcher`) are reached only through worlds.
+export {
+    patch "assistant"
+    patch "voice"
+    patch "voice_stop"
+}
 
 // A provider requirement slot, filled by runner.kdl. The build adds what its
 // agents imply: tools, and structured output for agents with exits. It may
