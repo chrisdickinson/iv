@@ -30,7 +30,7 @@ use crate::text::ProviderPath;
 use crate::tools::patch::Agents;
 
 /// The image format this build writes and reads.
-pub const FORMAT: u32 = 6;
+pub const FORMAT: u32 = 7;
 
 // MARK: Provider slots
 
@@ -178,8 +178,10 @@ impl fmt::Display for Requirement {
 /// A harness as data.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Image {
-    /// The patch the TUI opens with.
-    pub default_patch: String,
+    /// The patches the image exports, in order: its world, a profile
+    /// `patch:<name>` for each. Consumers (the TUI, `ivcli`, the runner's
+    /// triggers and middleware) reach only these; the TUI opens the first.
+    pub exports: Vec<String>,
     pub slots: IndexMap<String, Slot>,
     /// The interfaces the profiles use, `patch:<name>` ones included.
     pub interfaces: IndexMap<String, Interface>,
@@ -365,12 +367,12 @@ impl fmt::Debug for InstanceConfig {
 #[derive(Debug)]
 pub struct Runtime {
     pub image: ImageHash,
-    /// In the image's order.
+    /// The exported patches, in export order; the first is the one the TUI
+    /// opens. The rest link too, but only patches reach them.
     pub patches: IndexMap<String, Arc<Patch>>,
-    /// What every provider a patch's agents run on declares, by patch; empty
-    /// for a patch without agents.
+    /// What every provider an exported patch's agents run on declares, by
+    /// patch; empty for a patch without agents.
     pub capabilities: IndexMap<String, IndexSet<Capability>>,
-    pub default_patch: String,
 }
 
 /// Why an image can't run on a runner.
@@ -577,8 +579,9 @@ impl Image {
         agents.fill(patches.clone());
         agents.fill_instances(instances.clone());
         let capabilities = self
-            .patches
+            .exports
             .iter()
+            .map(|name| (name, &self.patches[name]))
             .map(|(name, spec)| {
                 let mut slots = embedded(spec).into_iter().map(|agent| {
                     deployment.providers[agent.slot.as_str()]
@@ -592,15 +595,20 @@ impl Image {
                 (name.clone(), common)
             })
             .collect();
+        let patches = self
+            .exports
+            .iter()
+            .map(|name| (name.clone(), patches[name].clone()))
+            .collect();
         Ok(Runtime {
             image,
             patches,
             capabilities,
-            default_patch: self.default_patch.clone(),
         })
     }
 
-    /// Returns a problem for each intercept whose patch the image lacks,
+    /// Returns a problem for each intercept whose patch the image doesn't
+    /// export,
     /// whose `start` hook can't take an intercepted call, or that doesn't
     /// have exactly the terminals `success` and `error`.
     fn check_middleware(&self, layers: &[Layer]) -> Vec<LinkProblem> {
@@ -615,8 +623,8 @@ impl Image {
                     message,
                 });
             };
-            let Some(patch) = self.patches.get(name) else {
-                problem("the image has no such patch".to_owned());
+            let Some(patch) = self.exported(name) else {
+                problem("the image doesn't export it".to_owned());
                 continue;
             };
             let sample = Site {
@@ -655,6 +663,15 @@ impl Image {
             }
         }
         problems
+    }
+
+    /// Returns exported patch `name`.
+    fn exported(&self, name: &str) -> Option<&PatchSpec> {
+        self.exports
+            .iter()
+            .any(|export| export == name)
+            .then(|| self.patches.get(name))
+            .flatten()
     }
 
     /// Returns a problem for each instance the runner configures that the

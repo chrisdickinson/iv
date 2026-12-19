@@ -16,6 +16,10 @@ use tokio::sync::broadcast;
 
 const HARNESS: &str = r#"
 provider main
+export {
+    patch "looker"
+}
+
 patch looker {
     hook start {
         param message "string"

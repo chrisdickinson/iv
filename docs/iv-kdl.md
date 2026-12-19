@@ -15,18 +15,6 @@ runner.kdl.
 
 ---
 
-## default_patch
-
-The patch the TUI opens with. The TUI sends each message to the patch's only
-hook as `{message}`, plus `images` (`[{media_type, data}]`) when it has
-attachments, so that hook should take both. The first patch by default.
-
-```kdl
-default_patch "assistant"
-```
-
----
-
 ## Addresses
 
 References name tools by one path, `<instance>[/<profile>[/<tool>]]`. Each
@@ -36,6 +24,27 @@ import`/`login` a profile (`code/workspace`). Scripts import a profile as
 `iv:code/workspace`. The tool segment is the interface's name for it, never
 a profile's rename. runner.kdl's middleware selects with patterns, which
 may write `*` for a segment and leave later ones off.
+
+---
+
+## export
+
+What the module offers: the patches its consumers reach, each
+`patch "<name>"`, in one `export`. The TUI, `ivcli call` and `patches`, and
+runner.kdl's triggers and middleware reach only exported patches; the rest
+are the module's own, reached through its worlds' `patch:<name>` profiles.
+The image must export at least one.
+
+The TUI opens the first export. It sends each message to that patch's only
+hook as `{message}`, plus `images` (`[{media_type, data}]`) when it has
+attachments, so that hook should take both.
+
+```kdl
+export {
+    patch "assistant"
+    patch "voice"
+}
+```
 
 ---
 

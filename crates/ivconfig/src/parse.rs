@@ -93,7 +93,7 @@ pub(crate) fn config(text: &str, path: &Path) -> Result<Config, ConfigError> {
         interfaces.insert(interface.name.clone(), Arc::new(interface));
     }
 
-    let mut default_patch = None;
+    let mut exports = None;
     let mut slots = IndexMap::new();
     let mut worlds = IndexMap::new();
     let mut instances = IndexMap::new();
@@ -109,11 +109,19 @@ pub(crate) fn config(text: &str, path: &Path) -> Result<Config, ConfigError> {
                     "`database_url` is the runner's: it belongs in runner.kdl",
                 ));
             }
-            "default_patch" => default_patch = Some(source.string(node)?),
-            "default_agent" => {
+            "export" => {
+                if exports.is_some() {
+                    return Err(source.error(node, "list every export in one `export`"));
+                }
+                exports = Some(source.exports(node)?);
+            }
+            name @ ("default_patch" | "default_agent") => {
                 return Err(source.error(
                     node,
-                    "agents are patch nodes now, so the TUI opens a patch: use `default_patch`",
+                    format!(
+                        "`{name}` is gone: the TUI opens the first export, \
+                         `export {{ patch \"<name>\" }}`"
+                    ),
                 ));
             }
             "provider" => {
@@ -171,7 +179,7 @@ pub(crate) fn config(text: &str, path: &Path) -> Result<Config, ConfigError> {
         source.insert(&mut patches, node, "patch", name, patch)?;
     }
     Ok(Config {
-        default_patch,
+        exports: exports.unwrap_or_default(),
         slots,
         interfaces,
         worlds,
@@ -253,7 +261,7 @@ pub(crate) fn runner(text: &str, path: &Path) -> Result<RunnerConfig, ConfigErro
                     transport,
                 )?;
             }
-            name @ ("default_agent" | "interface" | "agent") => {
+            name @ ("default_agent" | "default_patch" | "export" | "interface" | "agent") => {
                 return Err(source.error(
                     node,
                     format!("`{name}` describes the harness: it belongs in iv.kdl"),
@@ -602,6 +610,31 @@ impl Source<'_> {
             .try_map(|text| text.parse::<Template>())
             .map(Some)
             .map_err(|error| self.error(child, format!("{owner}: `{key}`: {error}")))
+    }
+
+    /// Returns the patches `export` names, `patch "<name>"` each, in order.
+    fn exports(&self, node: &KdlNode) -> Result<Vec<String>, ConfigError> {
+        if !node.entries().is_empty() {
+            return Err(self.error(node, "`export` takes only children"));
+        }
+        let mut exports: Vec<String> = Vec::new();
+        for child in node.iter_children() {
+            if child.name().value() != "patch" {
+                return Err(self.error(
+                    child,
+                    format!(
+                        "`export` takes `patch \"<name>\"` children, not `{}`",
+                        child.name().value()
+                    ),
+                ));
+            }
+            let name = self.string(child)?;
+            if exports.contains(&name) {
+                return Err(self.error(child, format!("patch `{name}` is exported twice")));
+            }
+            exports.push(name);
+        }
+        Ok(exports)
     }
 
     /// Returns every argument of `node`, each a string.

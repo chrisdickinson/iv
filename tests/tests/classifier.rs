@@ -33,6 +33,12 @@ world judge {
 }
 instance judge "judge"
 
+export {
+    patch "coder"
+    patch "judge"
+    patch "classify"
+}
+
 patch coder {
     hook start {
         param message "string"
