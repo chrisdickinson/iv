@@ -20,18 +20,48 @@ use crate::image::Runtime;
 /// A trigger as the runner configures it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TriggerSpec {
-    /// A profile of the image's exports.
-    pub target: String,
-    /// The hook to enter through; the patch's only hook by default.
-    pub hook: Option<String>,
+    /// What it calls.
+    pub call: ExportAddress,
     /// The command's name, without its slash.
     pub command: Option<String>,
     pub keys: Option<Keys>,
     pub delivery: Delivery,
-    /// A profile to call, through its patch's only hook, when
-    /// the trigger fires again while its call is running: to tell it to
-    /// finish, e.g. to stop listening and transcribe.
-    pub finish: Option<String>,
+    /// What to call when the trigger fires again while its call is
+    /// running: to tell it to finish, e.g. to stop listening and transcribe.
+    pub finish: Option<ExportAddress>,
+}
+
+/// A tool of the image's exported world, which is unnamed:
+/// `<profile>[/<tool>]`, a tool being a hook of the profile's patch. Without
+/// one, the patch's only hook.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExportAddress {
+    pub profile: String,
+    pub tool: Option<String>,
+}
+
+impl std::str::FromStr for ExportAddress {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let segments: Vec<&str> = text.split('/').collect();
+        if segments.iter().any(|segment| segment.is_empty()) {
+            return Err(format!("`{text}` has an empty segment"));
+        }
+        match segments[..] {
+            [profile] => Ok(Self {
+                profile: profile.to_owned(),
+                tool: None,
+            }),
+            [profile, tool] => Ok(Self {
+                profile: profile.to_owned(),
+                tool: Some(tool.to_owned()),
+            }),
+            _ => Err(format!(
+                "`{text}` isn't an address in the image's exports, `<profile>[/<tool>]`"
+            )),
+        }
+    }
 }
 
 /// Where a trigger's result goes.
@@ -272,11 +302,11 @@ impl Runtime {
         }
         Ok(Trigger {
             name: name.to_owned(),
-            target: self.target(name, &spec.target, spec.hook.as_deref())?,
+            target: self.target(name, &spec.call)?,
             finish: spec
                 .finish
-                .as_deref()
-                .map(|finish| self.target(name, finish, None))
+                .as_ref()
+                .map(|finish| self.target(name, finish))
                 .transpose()?,
             command: spec.command.clone(),
             keys: spec.keys,
@@ -285,7 +315,8 @@ impl Runtime {
     }
 
     /// Resolves `target`, a patch, and `hook` for trigger `name`.
-    fn target(&self, name: &str, target: &str, hook: Option<&str>) -> Result<Target, TriggerError> {
+    fn target(&self, name: &str, address: &ExportAddress) -> Result<Target, TriggerError> {
+        let (target, hook) = (address.profile.as_str(), address.tool.as_deref());
         let patch = self
             .patches
             .get(target)

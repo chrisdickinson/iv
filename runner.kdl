@@ -106,22 +106,23 @@ provider main {
 //     capabilities "tools" "structured_output" "image" context_size=4096
 // }
 
-// A trigger calls a profile of the image's `export` from the TUI: as a
-// command (`/tidy some text`) or with keys, which pass the prompt's contents.
-// The hook takes `{text}`, or an object with one string property. `hook`
-// defaults to the patch's only hook. `into` says where the result
+// A trigger calls a tool of the image's `export` from the TUI: as a command
+// (`/tidy some text`) or with keys, which pass the prompt's contents. `call`
+// names it by address in that unnamed world, `<profile>[/<tool>]`; a tool
+// is a hook of the profile's patch, its only hook if left off. The hook
+// takes `{text}`, or an object with one string property. `into` says where the result
 // goes: "input" (the prompt, at the cursor), "replace" (the prompt, in place
 // of the text it took, unless that changed), "send" (as your message), or
 // "note" (the transcript; the default). Only a result through the patch's
 // first terminal is delivered; another (e.g. `error`) shows as an error.
 // Esc cancels a trigger's call (when no agent turn is running), and nothing
-// is delivered. `finish` names a profile that the trigger calls
+// is delivered. `finish` names a tool, the same way, that the trigger calls
 // instead when it fires again while its call runs, to tell it to finish.
 // Keys need `ctrl-` or `alt-` (or are `f3` to `f24`), and can't be ones the
 // TUI uses; F1 lists triggers.
 //
 // trigger tidy {
-//     profile "tidy"
+//     call "tidy"
 //     command "/tidy"
 //     keys "ctrl-alt-t"
 //     into "replace"
@@ -136,7 +137,7 @@ implement voice {
 }
 
 trigger voice {
-    profile "voice"
+    call "voice"
     command "/voice"
     keys "alt-v"
     into "input"

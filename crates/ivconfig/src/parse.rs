@@ -10,10 +10,10 @@ use indexmap::{IndexMap, IndexSet};
 use ivagent::mcp::oauth::{Browser, OAuth, SystemBrowser};
 use ivagent::mcp::{Auth, McpServer, Transport};
 use ivagent::{
-    Address, AgentSpec, CallArgs, Caller, Capability, Depth, ERROR, ExitSpec, Image, ImageInstance,
-    InstanceConfig, InstanceScope, Interface, Layer, LayerKind, ObjectArgs, PATCH_INTERFACE,
-    Parameters, Pattern, ProfileSpec, ProviderPath, Reason, Remote, Rename, Requirement, SUCCESS,
-    ScriptArgs, Selection, Selector, Slot, Template, Text, ToolSpec,
+    Address, AgentSpec, CallArgs, Caller, Capability, Depth, ERROR, ExitSpec, ExportAddress, Image,
+    ImageInstance, InstanceConfig, InstanceScope, Interface, Layer, LayerKind, ObjectArgs,
+    PATCH_INTERFACE, Parameters, Pattern, ProfileSpec, ProviderPath, Reason, Remote, Rename,
+    Requirement, SUCCESS, ScriptArgs, Selection, Selector, Slot, Template, Text, ToolSpec,
 };
 use ivagent::{Delivery, TriggerSpec};
 use ivcore::schema::{Kind, Object};
@@ -1035,13 +1035,16 @@ impl Source<'_> {
     fn trigger(&self, node: &KdlNode, name: &str) -> Result<TriggerSpec, ConfigError> {
         for child in node.iter_children() {
             let key = child.name().value();
-            if key == "patch" {
+            if ["patch", "profile", "hook"].contains(&key) {
                 return Err(self.error(
                     child,
-                    "a trigger calls a profile of the image's `export`: `profile \"<name>\"`",
+                    format!(
+                        "trigger `{name}`: a trigger calls a tool of the image's `export` by \
+                         address, `call \"<profile>[/<tool>]\"`, in place of `{key}`"
+                    ),
                 ));
             }
-            if !["profile", "hook", "command", "keys", "into", "finish"].contains(&key) {
+            if !["call", "command", "keys", "into", "finish"].contains(&key) {
                 return Err(self.error(
                     child,
                     format!("trigger `{name}` has unknown child node `{key}`"),
@@ -1077,13 +1080,26 @@ impl Source<'_> {
                 .parse()
                 .map_err(|error| self.error(child, format!("trigger `{name}`: {error}")))?,
         };
+        let address = |child: &KdlNode| {
+            self.string(child)?
+                .parse::<ExportAddress>()
+                .map_err(|error| self.error(child, format!("trigger `{name}`: {error}")))
+        };
+        let call = match self.child(node, "call")? {
+            Some(child) => address(child)?,
+            None => {
+                return Err(self.error(
+                    node,
+                    format!("trigger `{name}` is missing `call \"<profile>[/<tool>]\"`"),
+                ));
+            }
+        };
         Ok(TriggerSpec {
-            target: self.required_string(node, "profile")?,
-            hook: self.child_string(node, "hook")?,
+            call,
             command,
             keys,
             delivery,
-            finish: self.child_string(node, "finish")?,
+            finish: self.child(node, "finish")?.map(address).transpose()?,
         })
     }
 }

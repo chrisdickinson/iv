@@ -212,21 +212,23 @@ root ".."
 
 ## trigger
 
-Calls a profile of the image's `export` from the TUI, as a command (`/tidy
+Calls a tool of the image's `export` from the TUI, as a command (`/tidy
 some text`) or with keys, passing the prompt's contents to a hook taking
 `{text}` or an object with one string property.
 
-- `profile`: the exported profile to call
-- `hook`: which hook; the patch's only hook by default
+- `call`: what to call, by address in the image's unnamed world,
+  `<profile>[/<tool>]`: a tool is a hook of the profile's patch, its only
+  hook by default
 - `command`: one word, e.g. `"/tidy"`
 - `keys`: with `ctrl-` or `alt-`, or `f3` to `f24`
 - `into`: where the result goes: `"input"`, `"replace"`, `"send"`, or
   `"note"` (the default)
-- `finish`: what to call instead when it fires again while its call runs
+- `finish`: what to call instead when it fires again while its call runs,
+  an address like `call`'s
 
 ```kdl
 trigger tidy {
-    profile "tidy"
+    call "tidy"
     command "/tidy"
     keys "ctrl-alt-t"
     into "replace"
