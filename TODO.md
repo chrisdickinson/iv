@@ -156,6 +156,10 @@ the answer follows the arrow.
 
 - [x] `export { profile <name> "patch:<patch>" }`: the module's unnamed world, which consumers instantiate; replaces `default_patch`. The TUI talks to `chat`
 - [ ] Consumers instantiate the exported world, which mints the file's instances beneath it (#37)
+  - [x] `Runtime::instantiate` → `ExportInstance`; the TUI (one per run), `ivcli call` (one per call) and triggers call through it; `dispose` cancels everything running under it
+  - [x] Calls into it run under a frame bound to it, inherited by patch tools, jobs and intercepts; scripts import `iv:./<profile>` against that binding
+  - [ ] Mint the file's `tree`/`session` instances beneath it, `runner` ones shared, once instances bind on `Frame` and factories are wired
+  - [ ] `list_modules` lists `iv:./<profile>`
 - [ ] Another image imports a module's world and instantiates it, `<instance>/<profile>/<hook>`
 - [ ] Export profiles of other interfaces than patches'
 - [ ] Inputs: an image-level `binding` the importer passes (#32), or slots the instantiator fills

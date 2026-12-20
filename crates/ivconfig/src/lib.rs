@@ -1768,7 +1768,7 @@ provider local {
         };
         let runtime = assemble(&config, &runner, &services, &Registry::builtin()).unwrap();
         // The agent's internal patch, which the patch's node embeds.
-        let node = runtime.patches["researcher"]
+        let node = runtime.exports.profiles()["researcher"]
             .node(&"researcher".into())
             .unwrap();
         let ivcore::NodeKind::Patch { patch, .. } = &node.kind else {
@@ -1980,7 +1980,7 @@ patch a {
         };
         let runtime = assemble(&config, &runner, &services, &Registry::builtin()).unwrap();
         assert_eq!(
-            runtime.patches.keys().collect::<Vec<_>>(),
+            runtime.exports.profiles().keys().collect::<Vec<_>>(),
             ["chat", "voice", "voice_stop"]
         );
         runner.triggers(&runtime).unwrap();
@@ -2001,7 +2001,7 @@ patch a {
             middleware: Arc::new([]),
         };
         let runtime = assemble(&config, &runner, &services, &Registry::builtin()).unwrap();
-        for (profile, patch) in &runtime.patches {
+        for (profile, patch) in runtime.exports.profiles() {
             let name = &build(&config).unwrap().exports[profile];
             let spec = config.patches[name].spec(name);
             assert_eq!(patch.spec().unwrap(), spec, "{name}");
@@ -2452,7 +2452,7 @@ patch a {
             &Registry::builtin(),
         )
         .unwrap();
-        assert!(runtime.capabilities["a"].contains(&Capability::Image));
+        assert!(runtime.exports.capabilities()["a"].contains(&Capability::Image));
     }
 
     #[test]
@@ -2469,7 +2469,7 @@ patch a {
         };
         let runtime = assemble(&config, &runner, &services, &Registry::builtin()).unwrap();
         assert_eq!(runtime.image, build(&config).unwrap().hash());
-        for patch in runtime.patches.values() {
+        for patch in runtime.exports.profiles().values() {
             assert_eq!(patch.image(), Some(runtime.image));
         }
     }
@@ -3084,7 +3084,7 @@ implement issues {
             middleware: Arc::new([]),
         };
         let runtime = assemble(&config, &runner, &services, &Registry::builtin()).unwrap();
-        assert!(runtime.patches.contains_key("a"));
+        assert!(runtime.exports.profiles().contains_key("a"));
     }
 
     // MARK: Binding and configuration
@@ -3606,7 +3606,10 @@ patch b {
         )
         .unwrap();
         let runtime = assemble(&config, &runner(""), &services(), &Registry::builtin()).unwrap();
-        assert_eq!(runtime.patches.keys().collect::<Vec<_>>(), ["a", "b"]);
+        assert_eq!(
+            runtime.exports.profiles().keys().collect::<Vec<_>>(),
+            ["a", "b"]
+        );
     }
 
     /// Links `WORLDS` against `runner`, returning the root each linking of
@@ -3800,7 +3803,10 @@ patch inner {
             middleware: Arc::new([]),
         };
         let runtime = assemble(&config, &runner, &services, &Registry::builtin()).unwrap();
-        assert_eq!(runtime.patches.keys().collect::<Vec<_>>(), ["front"]);
+        assert_eq!(
+            runtime.exports.profiles().keys().collect::<Vec<_>>(),
+            ["front"]
+        );
         assert_eq!(
             runner.triggers(&runtime).unwrap_err().to_string(),
             "trigger `t` calls profile `inner`, which the image doesn't export"

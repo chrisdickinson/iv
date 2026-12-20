@@ -13,8 +13,8 @@ use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use indexmap::{IndexMap, IndexSet};
-use ivcore::{ImageHash, LinkError, NodeSpec, Patch, PatchSpec, Schema};
+use indexmap::IndexMap;
+use ivcore::{HarnessHandle, ImageHash, LinkError, NodeSpec, PatchSpec, Schema};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -23,6 +23,7 @@ use crate::Services;
 use crate::agent::{START, embedded};
 use crate::attach::Remote;
 use crate::call::{ERROR, SUCCESS};
+use crate::export::{ExportInstance, ExportWorld};
 use crate::interface::{Interface, Linked, ProfileError, ProfileSpec, Rename, Selection};
 use crate::link::{LinkContext, LinkedWorld, ProviderBinding, Registry};
 use crate::middleware::{Layer, LayerKind, Site, Stack, intercept_input};
@@ -363,17 +364,21 @@ impl fmt::Debug for InstanceConfig {
     }
 }
 
-/// A linked image: its patches.
+/// A linked image: its exported world, which consumers instantiate.
 #[derive(Debug)]
 pub struct Runtime {
     pub image: ImageHash,
-    /// The image's world: each exported profile's patch, by profile name,
-    /// in export order. Unexported patches link too, but only patches reach
-    /// them.
-    pub patches: IndexMap<String, Arc<Patch>>,
-    /// What every provider an exported patch's agents run on declares, by
-    /// profile; empty for a patch without agents.
-    pub capabilities: IndexMap<String, IndexSet<Capability>>,
+    /// The image's world: each exported profile's patch. Unexported
+    /// patches link too, but only patches reach them.
+    pub exports: Arc<ExportWorld>,
+}
+
+impl Runtime {
+    /// Mints an instance of the image's exported world, whose calls
+    /// `harness` runs.
+    pub fn instantiate(&self, harness: &HarnessHandle) -> Arc<ExportInstance> {
+        self.exports.instantiate(harness)
+    }
 }
 
 /// Why an image can't run on a runner.
@@ -489,12 +494,15 @@ impl Image {
             .iter()
             .map(|(name, interface)| (name.as_str(), Arc::new(interface.clone())))
             .collect();
-        let agents = Arc::new(Agents::new(
-            self.patches
-                .iter()
-                .map(|(name, patch)| (name.clone(), hooks(patch)))
-                .collect(),
-        ));
+        let agents = Arc::new(
+            Agents::new(
+                self.patches
+                    .iter()
+                    .map(|(name, patch)| (name.clone(), hooks(patch)))
+                    .collect(),
+            )
+            .exporting(self.exports.clone()),
+        );
         problems.extend(self.check_middleware(&deployment.services.middleware));
         // Intercepts name exported profiles; the stack calls their patches.
         let layers: Vec<Layer> = deployment
@@ -616,8 +624,7 @@ impl Image {
             .collect();
         Ok(Runtime {
             image,
-            patches,
-            capabilities,
+            exports: Arc::new(ExportWorld::new(patches, capabilities, agents)),
         })
     }
 

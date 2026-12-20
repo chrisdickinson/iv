@@ -109,7 +109,7 @@ fn link(root: &Path, provider: Arc<ScriptedProvider>) -> Runtime {
 async fn run(runtime: &Runtime, input: Value) -> CallOutcome {
     ivcore::spawn(None)
         .call(
-            &runtime.patches["review"],
+            &runtime.exports.profiles()["review"],
             "start",
             input,
             CallOptions::default(),

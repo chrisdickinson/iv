@@ -21,7 +21,7 @@ use wasmtime_wasi::p1::WasiP1Ctx;
 use wasmtime_wasi::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
 use wasmtime_wasi::{I32Exit, WasiCtxBuilder, p1};
 
-use crate::compile::{World, ascii_json, call_name};
+use crate::compile::{INCOMING, World, ascii_json, call_name};
 use crate::toolchain::{EPOCH, Toolchain};
 
 /// The host call answering `iv:middleware`'s `invocation()`.
@@ -102,7 +102,8 @@ impl Intrinsic for Script {
 
 impl Script {
     /// Compiles `source`, with each of `world`'s profiles' tools as
-    /// `iv:<instance>/<profile>`.
+    /// `iv:<instance>/<profile>`, and each exported profile's hooks as
+    /// `iv:./<profile>`.
     pub(crate) fn compile(
         source: &str,
         world: Option<(&str, &LinkedWorld)>,
@@ -132,6 +133,10 @@ impl Script {
                 imports.profiles.push((profile, names));
             }
         }
+        imports.incoming = agents
+            .exports()
+            .map(|(profile, hooks)| (profile, hooks.keys().map(String::as_str).collect()))
+            .collect();
         let toolchain = Toolchain::shared()?;
         let wasm = toolchain.compile(source, &imports)?;
         let module = Module::new(toolchain.guests(), &wasm).map_err(anyhow::Error::from)?;
@@ -323,11 +328,13 @@ fn memory(caller: &mut Caller<'_, Guest>) -> wasmtime::Result<Memory> {
 /// against what its interface declares, or to an error's message. Tool
 /// [`NEXT`](ivagent::NEXT) continues the intercepted call, with `args`, or
 /// the original arguments if they're `null`; the intercepted tool's stack
-/// checks what it takes and returns.
+/// checks what it takes and returns. A tool of the incoming world,
+/// `./<profile>/<hook>`, calls the hook in the export instance the script
+/// runs under; the harness checks its input.
 async fn call(
     ctx: &ActionContext,
     tools: &IndexMap<String, Tool>,
-    agents: &Agents,
+    agents: &Arc<Agents>,
     request: &[u8],
 ) -> Result<Value, String> {
     let request: Value =
@@ -342,8 +349,17 @@ async fn call(
             .await
             .map_err(|error| format!("{error:#}"));
     }
-    let tool = tools.get(name).ok_or_else(|| format!("no tool `{name}`"))?;
     let args = request["args"].clone();
+    if let Some((profile, hook)) = name
+        .strip_prefix(INCOMING)
+        .and_then(|path| path.strip_prefix('/'))
+        .and_then(|path| path.split_once('/'))
+    {
+        return ivagent::export::call_incoming(agents, ctx, profile, hook, args)
+            .await
+            .map_err(|error| format!("{error:#}"));
+    }
+    let tool = tools.get(name).ok_or_else(|| format!("no tool `{name}`"))?;
     tool.parameters
         .validate(&args)
         .map_err(|error| format!("`{name}` doesn't accept its arguments ({error})"))?;

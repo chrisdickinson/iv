@@ -405,7 +405,7 @@ patch r {
     let harness = ivcore::spawn(None);
     let outcome = harness
         .call(
-            &runtime.patches["r"],
+            &runtime.exports.profiles()["r"],
             START,
             json!({"message": "go"}),
             CallOptions::default(),

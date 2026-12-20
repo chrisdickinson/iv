@@ -15,10 +15,11 @@ use crossterm::event::{
     MouseEventKind,
 };
 use futures::StreamExt;
-use indexmap::{IndexMap, IndexSet};
+use indexmap::IndexMap;
 use ivagent::inbox::Inbox;
 use ivagent::{
-    AgentEvent, Capability, ConversationStore, Delivery, IMAGES, Key, Keys, REPLY, Session, Trigger,
+    AgentEvent, Capability, ConversationStore, Delivery, ExportInstance, IMAGES, Key, Keys, REPLY,
+    Session, Trigger,
 };
 use ivcore::{
     CallOptions, CallOutcome, HarnessHandle, NodeId, Patch, RecordId, RecordState, RecordView,
@@ -52,12 +53,11 @@ pub struct Options {
     pub harness: HarnessHandle,
     pub store: Arc<dyn ConversationStore>,
     pub events: broadcast::Receiver<AgentEvent>,
-    pub patches: IndexMap<String, Arc<Patch>>,
-    /// The patch new sessions talk to.
+    /// The instance of the image's exported world the TUI calls into.
+    pub export: Arc<ExportInstance>,
+    /// The exported profile new sessions talk to.
     pub patch: String,
-    /// What every provider a patch's agents run on declares, by patch.
-    pub capabilities: IndexMap<String, IndexSet<Capability>>,
-    /// Commands and keys that call patches.
+    /// Commands and keys that call exported profiles.
     pub triggers: Vec<Trigger>,
 }
 
@@ -67,12 +67,15 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
         harness,
         store,
         events,
-        patches,
+        export,
         patch,
-        capabilities,
         triggers,
     } = options;
-    let images = capabilities
+    let patches = export.world().profiles().clone();
+    let images = export
+        .world()
+        .capabilities()
+        .clone()
         .into_iter()
         .filter(|(_, declared)| declared.contains(&Capability::Image))
         .map(|(patch, _)| patch)
@@ -85,6 +88,7 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
     let mut app = App {
         harness,
         store,
+        export,
         patches,
         default_patch: patch.clone(),
         patch,
@@ -166,6 +170,8 @@ struct Live {
 struct App {
     harness: HarnessHandle,
     store: Arc<dyn ConversationStore>,
+    export: Arc<ExportInstance>,
+    /// The exported world's profiles' patches, by profile.
     patches: IndexMap<String, Arc<Patch>>,
     /// The patch new sessions start with; the sessions list names others.
     default_patch: String,
@@ -565,8 +571,8 @@ impl App {
             session: None,
             caller: Some(format!("trigger:{}", trigger.name)),
         };
-        let call = self.harness.call(
-            &target.patch,
+        let call = self.export.call(
+            &target.profile,
             target.hook.clone(),
             target.input(text),
             options,
@@ -576,10 +582,10 @@ impl App {
             prompt: prompt.filter(|p| !p.is_empty() && !finish),
             finish,
         };
-        self.triggered.insert(call.root, fired);
+        self.triggered.insert(call.root(), fired);
         let outcomes = outcomes.clone();
         tokio::spawn(async move {
-            let root = call.root;
+            let root = call.root();
             let outcome = call.outcome().await;
             let _ = outcomes.send((root, outcome));
         });
@@ -608,7 +614,11 @@ impl App {
         };
         let data = match outcome {
             CallOutcome::Returned { terminal, data } => {
-                let first = target.patch.terminals().next().map(|(id, _)| id.as_str());
+                let first = self
+                    .patches
+                    .get(&target.profile)
+                    .and_then(|patch| patch.terminals().next())
+                    .map(|(id, _)| id.as_str());
                 if terminal.as_str() != REPLY
                     && first.is_some_and(|first| first != terminal.as_str())
                 {
@@ -860,14 +870,14 @@ impl App {
             caller: Some("tui".to_owned()),
         };
         let call = self
-            .harness
-            .call(&patch, hook, input(message, images), options)?;
+            .export
+            .call(&self.patch, hook, input(message, images), options)?;
         self.input.submit(text);
         self.scroll = 0;
-        self.running = Some(call.root);
+        self.running = Some(call.root());
         let outcomes = outcomes.clone();
         tokio::spawn(async move {
-            let root = call.root;
+            let root = call.root();
             let outcome = call.outcome().await;
             // The UI may have quit; nothing is left to report to.
             let _ = outcomes.send((root, outcome));

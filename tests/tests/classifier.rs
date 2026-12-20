@@ -220,7 +220,7 @@ async fn run(
 ) -> String {
     let outcome = ivcore::spawn(None)
         .call(
-            &linked.runtime.patches["coder"],
+            &linked.runtime.exports.profiles()["coder"],
             START,
             json!({"message": message}),
             CallOptions {

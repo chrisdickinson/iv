@@ -9,6 +9,7 @@ pub mod address;
 pub mod agent;
 pub mod attach;
 pub mod call;
+pub mod export;
 pub mod facilitator;
 pub mod history;
 pub mod image;
@@ -33,6 +34,7 @@ pub use agent::{
 };
 pub use attach::{AttachFailure, AttachProblem, Attachment, Connection, Offer, Remote, Scope};
 pub use call::{CALL, CallArgs, CallError, ERROR, SUCCESS};
+pub use export::{ExportCall, ExportError, ExportInstance, ExportWorld};
 pub use facilitator::{Facilitator, FacilitatorParts, IMAGES, REPLY, image_schema};
 pub use image::{
     Capability, Deployment, Image, ImageError, ImageInstance, ImageProfile, InstanceConfig,

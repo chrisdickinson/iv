@@ -200,12 +200,19 @@ const MIDDLEWARE: &str = concat!(
     "export const next = args => __iv_call(\"iv:next\", args === undefined ? null : args);\n",
 );
 
-/// A world a script imports from: its name, and its profiles' tools.
+/// The worlds a script imports from: an instance, by its name, and its
+/// profiles' tools; and the incoming world, the image's exports, whose
+/// profiles' tools are their patches' hooks.
 #[derive(Debug, Default)]
 pub struct World<'a> {
     pub name: &'a str,
     pub profiles: Vec<(&'a str, Vec<&'a str>)>,
+    pub incoming: Vec<(&'a str, Vec<&'a str>)>,
 }
+
+/// The prefix of the incoming world's modules and calls, in place of an
+/// instance's name.
+pub const INCOMING: &str = ".";
 
 /// The name a script's call to `tool` of `profile` crosses to the host as.
 pub fn call_name(profile: &str, tool: &str) -> String {
@@ -214,8 +221,8 @@ pub fn call_name(profile: &str, tool: &str) -> String {
 
 /// Returns the module map Porffor's compiler reads: the script, with its
 /// default export bound to a name the entry runs, `iv:host`,
-/// `iv:middleware`, and `iv:<instance>/<profile>` for each of `world`'s
-/// profiles.
+/// `iv:middleware`, `iv:<instance>/<profile>` for each of `world`'s
+/// profiles, and `iv:./<profile>` for each of the incoming world's.
 fn modules(source: &str, world: &World<'_>) -> Result<Value, CompileError> {
     const DEFAULT: &str = "export default";
     let at = source.find(DEFAULT).ok_or(CompileError::NoDefaultExport)?;
@@ -232,23 +239,42 @@ fn modules(source: &str, world: &World<'_>) -> Result<Value, CompileError> {
         MIDDLEWARE.into(),
     );
     for (profile, tools) in &world.profiles {
-        // Aliased, so a tool may be named `call`.
-        let mut module = String::from("import { call as __iv_call } from \"iv:host\";\n");
-        for tool in tools {
-            if !is_identifier(tool) {
-                return Err(CompileError::ToolName((*tool).to_owned()));
-            }
-            module.push_str(&format!(
-                "export const {tool} = args => __iv_call({}, args);\n",
-                Value::from(call_name(profile, tool))
-            ));
-        }
+        let module = profile_module(tools, |tool| call_name(profile, tool))?;
         modules.insert(
             format!("{RUNTIME_ROOT}/node/iv:{}/{profile}.js", world.name),
             module.into(),
         );
     }
+    for (profile, hooks) in &world.incoming {
+        // An export's hooks are the image's, not the script's to name: one
+        // that isn't an identifier is left out rather than failing it.
+        let hooks: Vec<&str> = hooks.iter().copied().filter(|h| is_identifier(h)).collect();
+        let module = profile_module(&hooks, |hook| {
+            call_name(&format!("{INCOMING}/{profile}"), hook)
+        })?;
+        modules.insert(
+            format!("{RUNTIME_ROOT}/node/iv:{INCOMING}/{profile}.js"),
+            module.into(),
+        );
+    }
     Ok(json!({"entry": ENTRY, "modules": modules}))
+}
+
+/// Returns a profile's module: a function for each of `tools`, calling the
+/// host by the name `call` gives it.
+fn profile_module(tools: &[&str], call: impl Fn(&str) -> String) -> Result<String, CompileError> {
+    // Aliased, so a tool may be named `call`.
+    let mut module = String::from("import { call as __iv_call } from \"iv:host\";\n");
+    for tool in tools {
+        if !is_identifier(tool) {
+            return Err(CompileError::ToolName((*tool).to_owned()));
+        }
+        module.push_str(&format!(
+            "export const {tool} = args => __iv_call({}, args);\n",
+            Value::from(call(tool))
+        ));
+    }
+    Ok(module)
 }
 
 fn is_identifier(name: &str) -> bool {
@@ -419,6 +445,7 @@ mod tests {
         let world = World {
             name: "w",
             profiles: vec![("files", vec!["read_file"])],
+            incoming: vec![("chat", vec!["start", "not-a-name"])],
         };
         let modules = modules("export default async () => 1;", &world).unwrap();
         let entry = modules["modules"][ENTRY].as_str().unwrap();
@@ -434,6 +461,16 @@ mod tests {
                 r#"export const read_file = args => __iv_call("files/read_file", args);"#
             )
         );
+        // The incoming world's hooks, under `./`; a hook that isn't an
+        // identifier is left out.
+        let chat = modules["modules"]["/@porffor-runtime/node/iv:./chat.js"]
+            .as_str()
+            .unwrap();
+        assert!(
+            chat.contains(r#"export const start = args => __iv_call("./chat/start", args);"#),
+            "{chat}"
+        );
+        assert!(!chat.contains("not-a-name"), "{chat}");
     }
 
     #[test]
@@ -452,6 +489,7 @@ mod tests {
                 &World {
                     name: "w",
                     profiles: vec![("p", vec!["read-file"])],
+                    ..World::default()
                 }
             ),
             Err(CompileError::ToolName(_))
@@ -462,6 +500,7 @@ mod tests {
                 &World {
                     name: "w",
                     profiles: vec![("p", vec!["delete"])],
+                    ..World::default()
                 }
             ),
             Err(CompileError::ToolName(_))

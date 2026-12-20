@@ -119,6 +119,12 @@ id!(
 );
 
 id!(
+    /// Identifies an instance of a world, minted when a consumer
+    /// instantiates one, e.g. an image's exported world.
+    InstanceId
+);
+
+id!(
     /// Correlates calls made on behalf of one external conversation, such as
     /// a TUI chat. The harness carries it on Root Frames but never interprets
     /// it.

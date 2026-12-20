@@ -28,15 +28,18 @@ may write `*` for a segment and leave later ones off.
 A consumer that instantiates the image's [`export`](#export) without naming
 it, as runner.kdl's triggers and middleware do, addresses that incoming
 world with `./` in place of an instance: `./<profile>[/<tool>]`, e.g.
-`"./voice/start"`.
+`"./voice/start"`. A script imports it as `iv:./<profile>`.
 
 ---
 
 ## export
 
-The module's own world, unnamed: what its consumers instantiate. Its
-profiles are patches, `profile <name> "patch:<patch>"`, and take no
-children. The TUI, `ivcli call` and `patches`, and runner.kdl's triggers
+The module's own world, unnamed: what its consumers instantiate. Each
+consumer mints its own instance: the TUI one for its run, `ivcli call` one
+per call. Everything a call into it starts, nested patches and jobs
+included, runs under that instance, and ends when the consumer disposes
+of it. Its profiles are patches, `profile <name> "patch:<patch>"`, and take
+no children. The TUI, `ivcli call` and `patches`, and runner.kdl's triggers
 and middleware name these profiles, and reach no other patch; the rest are
 the module's own, reached through its worlds. One `export` per file, with
 at least one profile.
@@ -419,7 +422,11 @@ Runs JavaScript, compiled to Wasm when the image links. `source` is an ES
 module whose default export takes the input ([`param`](#param)s) and
 returns the result ([`returns`](#returns)). With `using "<instance>"`, it
 imports that instance's tools from `iv:<instance>/<profile>`; inside an intercept,
-`next` and `invocation` from `iv:middleware`. Outputs: `success` and `error`.
+`next` and `invocation` from `iv:middleware`. Any script imports the
+[`export`](#export) instance it runs under from `iv:./<profile>`, a
+function per hook of the profile's patch, returning `{terminal, output}`;
+outside one, e.g. a patch called by another, such a call fails. Outputs:
+`success` and `error`.
 
 ```kdl
 script count {

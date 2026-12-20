@@ -71,7 +71,7 @@ async fn call(capabilities: &[Capability], provider: Arc<ScriptedProvider>) -> C
     });
     ivcore::spawn(None)
         .call(
-            &runtime.patches["looker"],
+            &runtime.exports.profiles()["looker"],
             START,
             input,
             CallOptions::default(),

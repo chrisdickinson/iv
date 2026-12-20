@@ -9,10 +9,9 @@
 
 use std::fmt;
 use std::str::FromStr;
-use std::sync::Arc;
 
 use ivcore::schema::Kind;
-use ivcore::{NodeId, Patch, Schema};
+use ivcore::{NodeId, Schema};
 use serde_json::{Value, json};
 
 use crate::image::Runtime;
@@ -208,7 +207,7 @@ impl fmt::Display for Keys {
     }
 }
 
-/// A trigger bound to the patches it calls.
+/// A trigger bound to the exported profiles it calls.
 #[derive(Clone, Debug)]
 pub struct Trigger {
     pub name: String,
@@ -220,10 +219,11 @@ pub struct Trigger {
     pub delivery: Delivery,
 }
 
-/// A patch a trigger calls, and the hook it enters through.
+/// An exported profile a trigger calls, and the hook of its patch it
+/// enters through.
 #[derive(Clone, Debug)]
 pub struct Target {
-    pub patch: Arc<Patch>,
+    pub profile: String,
     pub hook: NodeId,
     /// The hook input's property that takes the text.
     field: String,
@@ -286,7 +286,7 @@ pub enum TriggerError {
 }
 
 impl Runtime {
-    /// Binds `specs` to the patches they call, checking that each hook takes
+    /// Binds `specs` to the exported profiles they call, checking that each hook takes
     /// text and that no two triggers share a command or keys.
     pub fn triggers<'a>(
         &self,
@@ -333,13 +333,14 @@ impl Runtime {
     /// Resolves `target`, a patch, and `hook` for trigger `name`.
     fn target(&self, name: &str, address: &ExportAddress) -> Result<Target, TriggerError> {
         let (target, hook) = (address.profile.as_str(), address.tool.as_deref());
-        let patch = self
-            .patches
-            .get(target)
-            .ok_or_else(|| TriggerError::UnknownTarget {
-                trigger: name.to_owned(),
-                target: target.to_owned(),
-            })?;
+        let patch =
+            self.exports
+                .profiles()
+                .get(target)
+                .ok_or_else(|| TriggerError::UnknownTarget {
+                    trigger: name.to_owned(),
+                    target: target.to_owned(),
+                })?;
         let hook: NodeId = match hook {
             Some(hook) => hook.into(),
             None => {
@@ -367,7 +368,7 @@ impl Runtime {
             schema: schema.brief().to_string(),
         })?;
         Ok(Target {
-            patch: patch.clone(),
+            profile: target.to_owned(),
             hook,
             field,
         })
