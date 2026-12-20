@@ -150,7 +150,7 @@ background interface="shell" yield_secs=10
 
 ## middleware intercept
 
-Calls a patch the image exports (`invoke=`) in place of each tool it selects.
+Calls a profile of the image's `export` (`invoke=`) in place of each tool it selects.
 `caller=` narrows it to `"agent"` (a model's calls) or `"patch"` (Call
 Actions and scripts). The patch's `start` hook gets `{world, instance,
 profile, interface, tool, arguments}`; its terminals are `success` (the
@@ -212,11 +212,11 @@ root ".."
 
 ## trigger
 
-Calls a patch the image exports from the TUI, as a command (`/tidy some text`) or with keys,
-passing the prompt's contents to a hook taking `{text}` or an object with one
-string property.
+Calls a profile of the image's `export` from the TUI, as a command (`/tidy
+some text`) or with keys, passing the prompt's contents to a hook taking
+`{text}` or an object with one string property.
 
-- `patch`: the exported patch to call
+- `profile`: the exported profile to call
 - `hook`: which hook; the patch's only hook by default
 - `command`: one word, e.g. `"/tidy"`
 - `keys`: with `ctrl-` or `alt-`, or `f3` to `f24`
@@ -226,7 +226,7 @@ string property.
 
 ```kdl
 trigger tidy {
-    patch "tidy"
+    profile "tidy"
     command "/tidy"
     keys "ctrl-alt-t"
     into "replace"

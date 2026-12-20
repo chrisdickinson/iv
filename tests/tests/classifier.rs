@@ -34,9 +34,9 @@ world judge {
 instance judge "judge"
 
 export {
-    patch "coder"
-    patch "judge"
-    patch "classify"
+    profile coder "patch:coder"
+    profile judge "patch:judge"
+    profile classify "patch:classify"
 }
 
 patch coder {

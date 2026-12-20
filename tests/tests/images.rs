@@ -17,7 +17,7 @@ use tokio::sync::broadcast;
 const HARNESS: &str = r#"
 provider main
 export {
-    patch "looker"
+    profile looker "patch:looker"
 }
 
 patch looker {

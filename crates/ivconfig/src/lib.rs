@@ -31,8 +31,8 @@ use ivagent::mcp::{McpServer, Transport};
 use ivagent::{
     Address, AddressError, AgentSpec, CALL, CallArgs, Capability, Deployment, Depth, Image,
     ImageInstance, ImageProfile, InstanceConfig, Interface, LinkFailure, NEXT, OBJECT, ObjectArgs,
-    ProfileSpec, ProviderBinding, ProviderPath, Registry, Runtime, SCRIPT, START, ScriptArgs,
-    Services, Slot, Text, Trigger, TriggerError, TriggerSpec,
+    PATCH_INTERFACE, ProfileSpec, ProviderBinding, ProviderPath, Registry, Runtime, SCRIPT, START,
+    ScriptArgs, Services, Slot, Text, Trigger, TriggerError, TriggerSpec,
 };
 use ivcore::{Edge, IntrinsicRef, NodeSpec, PatchSpec, Schema};
 use ivllm::{
@@ -48,9 +48,9 @@ pub use import::{Import, import};
 /// What the harness is: `iv.kdl`, parsed.
 #[derive(Clone, Debug)]
 pub struct Config {
-    /// The patches the module exports, in order: its world, one
-    /// `patch:<name>` profile for each. The TUI opens the first.
-    pub exports: Vec<String>,
+    /// The module's world, unnamed: what its consumers reach. Each
+    /// profile is a patch's interface, `patch:<name>`.
+    pub exports: World,
     /// Provider requirement slots, with the requirements they declare.
     pub slots: IndexMap<String, Slot>,
     /// The prelude's interfaces, then the document's, then each patch's.
@@ -254,10 +254,11 @@ pub enum ConfigError {
     },
     #[error("parsing `{path}`: {message}")]
     Parse { path: PathBuf, message: String },
-    #[error("the image exports nothing; name its patches in `export {{ patch \"<name>\" }}`")]
+    #[error(
+        "the image exports nothing; export a patch as a profile, \
+         `export {{ profile <name> \"patch:<patch>\" }}`"
+    )]
     NoExports,
-    #[error("`export` names unknown patch `{0}`")]
-    UnknownExport(String),
     #[error("agent `{agent}` uses unknown provider slot `{slot}`")]
     UnknownSlot { agent: String, slot: String },
     #[error("agent `{agent}` uses unknown instance `{instance}`")]
@@ -476,13 +477,6 @@ pub fn build(config: &Config) -> Result<Image, ConfigError> {
     if config.exports.is_empty() {
         return Err(ConfigError::NoExports);
     }
-    if let Some(name) = config
-        .exports
-        .iter()
-        .find(|name| !config.patches.contains_key(*name))
-    {
-        return Err(ConfigError::UnknownExport(name.clone()));
-    }
     let used: HashSet<&str> = config
         .worlds
         .values()
@@ -490,7 +484,15 @@ pub fn build(config: &Config) -> Result<Image, ConfigError> {
         .map(|profile| profile.interface.name.as_str())
         .collect();
     Ok(Image {
-        exports: config.exports.clone(),
+        exports: config
+            .exports
+            .iter()
+            .map(|(profile, spec)| {
+                let patch = spec.interface.name.strip_prefix(PATCH_INTERFACE);
+                let patch = patch.expect("exports are patches' interfaces");
+                (profile.clone(), patch.to_owned())
+            })
+            .collect(),
         slots,
         interfaces: config
             .interfaces
@@ -732,7 +734,7 @@ world a {
 instance a "a"
 
 export {
-    patch "a"
+    profile a "patch:a"
 }
 
 patch a {
@@ -804,7 +806,7 @@ world a {
 instance a "a"
 
 export {
-    patch "a"
+    profile a "patch:a"
 }
 
 patch a {
@@ -994,7 +996,7 @@ world a {
 instance a "a"
 
 export {
-    patch "a"
+    profile a "patch:a"
 }
 
 patch a {
@@ -1036,8 +1038,8 @@ world a {
 instance a "a"
 
 export {
-    patch "a"
-    patch "b"
+    profile a "patch:a"
+    profile b "patch:b"
 }
 
 patch a {
@@ -1138,8 +1140,10 @@ patch b {
             "agents are patch nodes now: write `patch \"a\" { hook start { … }; agent a"
         ));
         assert!(error("world a {\n    agent \"b\"\n}\n").contains("`patch \"b\"`"));
-        assert!(error("default_agent \"a\"\n").contains("the TUI opens the first export"));
-        assert!(error("default_patch \"a\"\n").contains("`export { patch \"<name>\" }`"));
+        assert!(error("default_agent \"a\"\n").contains("the TUI opens the `chat` profile"));
+        assert!(
+            error("default_patch \"a\"\n").contains("`export { profile chat \"patch:<patch>\" }`")
+        );
         assert!(
             error("patch p {\n    hook start\n    agent a \"b\"\n}\n")
                 .contains("agents are written inline now")
@@ -1322,8 +1326,8 @@ instance code "code"
         let config = Config::parse(
             r#"
 export {
-    patch "one"
-    patch "two"
+    profile one "patch:one"
+    profile two "patch:two"
 }
 
 patch one {
@@ -1365,7 +1369,7 @@ patch two {
             &format!(
                 r#"{PATCH_HARNESS}
 export {{
-    patch "p"
+    profile p "patch:p"
 }}
 
 patch p {{
@@ -1422,7 +1426,7 @@ patch p {{
             &format!(
                 r##"{PATCH_HARNESS}
 export {{
-    patch "p"
+    profile p "patch:p"
 }}
 
 patch p {{
@@ -1707,7 +1711,7 @@ world w {
             r#"
 provider local
 export {
-    patch "researcher"
+    profile researcher "patch:researcher"
 }
 
 patch researcher {
@@ -1798,7 +1802,7 @@ provider local {
             r#"
 provider local
 export {
-    patch "a"
+    profile a "patch:a"
 }
 
 patch a {
@@ -1977,7 +1981,7 @@ patch a {
         let runtime = assemble(&config, &runner, &services, &Registry::builtin()).unwrap();
         assert_eq!(
             runtime.patches.keys().collect::<Vec<_>>(),
-            ["assistant", "voice", "voice_stop"]
+            ["chat", "voice", "voice_stop"]
         );
         runner.triggers(&runtime).unwrap();
     }
@@ -1997,7 +2001,8 @@ patch a {
             middleware: Arc::new([]),
         };
         let runtime = assemble(&config, &runner, &services, &Registry::builtin()).unwrap();
-        for (name, patch) in &runtime.patches {
+        for (profile, patch) in &runtime.patches {
+            let name = &build(&config).unwrap().exports[profile];
             let spec = config.patches[name].spec(name);
             assert_eq!(patch.spec().unwrap(), spec, "{name}");
             let json = serde_json::to_value(&**patch).unwrap();
@@ -2011,7 +2016,7 @@ patch a {
             r#"
 provider local
 export {
-    patch "a"
+    profile a "patch:a"
 }
 
 patch a {
@@ -2109,8 +2114,8 @@ world a {
 instance a "a"
 
 export {
-    patch "a"
-    patch "b"
+    profile a "patch:a"
+    profile b "patch:b"
 }
 
 patch a {
@@ -2181,9 +2186,9 @@ world a {
 instance a "a"
 
 export {
-    patch "a"
-    patch "b"
-    patch "c"
+    profile a "patch:a"
+    profile b "patch:b"
+    profile c "patch:c"
 }
 
 patch a {
@@ -2385,7 +2390,7 @@ provider main {
     }
 }
 export {
-    patch "a"
+    profile a "patch:a"
 }
 
 patch a {
@@ -2512,7 +2517,7 @@ world x {
 instance x "x"
 
 export {
-    patch "x"
+    profile x "patch:x"
 }
 
 patch x {
@@ -2550,7 +2555,7 @@ world x {
 instance x "x"
 
 export {
-    patch "x"
+    profile x "patch:x"
 }
 
 patch x {
@@ -2635,8 +2640,8 @@ patch x {
             r#"
 provider local
 export {
-    patch "ask"
-    patch "pair"
+    profile ask "patch:ask"
+    profile pair "patch:pair"
 }
 
 patch ask {
@@ -2691,7 +2696,7 @@ patch pair {
             runner.triggers(&runtime)
         };
         let triggers = link(
-            "trigger ask {\n    patch \"ask\"\n    command \"/ask\"\n    keys \"alt-a\"\n    \
+            "trigger ask {\n    profile \"ask\"\n    command \"/ask\"\n    keys \"alt-a\"\n    \
              into \"send\"\n}\n",
         )
         .unwrap();
@@ -2704,33 +2709,34 @@ patch pair {
         assert!(ask.finish.is_none());
         // `finish` is another target, through its own hook.
         let triggers =
-            link("trigger a {\n    patch \"ask\"\n    keys \"alt-a\"\n    finish \"ask\"\n}\n")
+            link("trigger a {\n    profile \"ask\"\n    keys \"alt-a\"\n    finish \"ask\"\n}\n")
                 .unwrap();
         assert!(triggers[0].finish.is_some());
         let error =
-            link("trigger a {\n    patch \"ask\"\n    keys \"alt-a\"\n    finish \"nope\"\n}\n")
+            link("trigger a {\n    profile \"ask\"\n    keys \"alt-a\"\n    finish \"nope\"\n}\n")
                 .unwrap_err();
         assert!(
             error
                 .to_string()
-                .contains("patch `nope`, which the image doesn't export"),
+                .contains("profile `nope`, which the image doesn't export"),
             "{error}"
         );
 
-        let error = link("trigger p {\n    patch \"pair\"\n    command \"pair\"\n}\n").unwrap_err();
+        let error =
+            link("trigger p {\n    profile \"pair\"\n    command \"pair\"\n}\n").unwrap_err();
         assert!(
             error.to_string().contains("a trigger passes text"),
             "{error}"
         );
         let error = link(
-            "trigger a {\n    patch \"ask\"\n    keys \"alt-a\"\n}\n\
-             trigger b {\n    patch \"ask\"\n    keys \"alt-a\"\n}\n",
+            "trigger a {\n    profile \"ask\"\n    keys \"alt-a\"\n}\n\
+             trigger b {\n    profile \"ask\"\n    keys \"alt-a\"\n}\n",
         )
         .unwrap_err();
         assert!(error.to_string().contains("both bind Alt+A"), "{error}");
-        assert!(runner("trigger a {\n    patch \"ask\"\n    keys \"v\"\n}\n").is_err());
-        assert!(runner("trigger a {\n    patch \"ask\"\n    into \"stdout\"\n}\n").is_err());
-        let error = link("trigger a {\n    patch \"ask\"\n}\n").unwrap_err();
+        assert!(runner("trigger a {\n    profile \"ask\"\n    keys \"v\"\n}\n").is_err());
+        assert!(runner("trigger a {\n    profile \"ask\"\n    into \"stdout\"\n}\n").is_err());
+        let error = link("trigger a {\n    profile \"ask\"\n}\n").unwrap_err();
         assert!(error.to_string().contains("nothing can fire it"), "{error}");
     }
 
@@ -3036,7 +3042,7 @@ world a {
 instance a "a"
 
 export {
-    patch "a"
+    profile a "patch:a"
 }
 
 patch a {
@@ -3122,7 +3128,7 @@ world w {
 }
 instance w "w"
 export {
-    patch "a"
+    profile a "patch:a"
 }
 
 patch a {
@@ -3332,9 +3338,9 @@ world z {
 instance z "z"
 
 export {
-    patch "x"
-    patch "y"
-    patch "z"
+    profile x "patch:x"
+    profile y "patch:y"
+    profile z "patch:z"
 }
 
 patch x {
@@ -3417,8 +3423,8 @@ world tools {
 instance a "tools"
 instance b "tools" scope="call"
 export {
-    patch "a"
-    patch "b"
+    profile a "patch:a"
+    profile b "patch:b"
 }
 
 patch a {
@@ -3563,8 +3569,8 @@ world b {
 instance a "a"
 instance b "b"
 export {
-    patch "a"
-    patch "b"
+    profile a "patch:a"
+    profile b "patch:b"
 }
 
 patch a {
@@ -3656,9 +3662,9 @@ world code {
 }
 instance code "code"
 export {
-    patch "assistant"
-    patch "pass"
-    patch "narrow"
+    profile assistant "patch:assistant"
+    profile pass "patch:pass"
+    profile narrow "patch:narrow"
 }
 
 patch assistant {
@@ -3741,14 +3747,15 @@ provider local {{
 
     // MARK: Exports
 
-    /// Exports `outer`, which reaches `inner` only through world `w`.
+    /// Exports patch `outer` as profile `front`; `outer` reaches `inner`
+    /// only through world `w`.
     const MODULE: &str = r#"
 world w {
     profile inner "patch:inner"
 }
 instance w "w"
 export {
-    patch "outer"
+    profile front "patch:outer"
 }
 
 patch outer {
@@ -3777,14 +3784,15 @@ patch inner {
     #[test]
     fn test_consumers_reach_only_exports() {
         let runner = intercepted_runner(
-            "trigger t {\n    patch \"inner\"\n    command \"t\"\n}\n\
+            "trigger t {\n    profile \"inner\"\n    command \"t\"\n}\n\
              middleware {\n    intercept invoke=\"inner\"\n}\n",
         );
         assert_eq!(
             link_problems(MODULE, &runner),
             ["intercept `inner`: the image doesn't export it"]
         );
-        let runner = intercepted_runner("trigger t {\n    patch \"inner\"\n    command \"t\"\n}\n");
+        let runner =
+            intercepted_runner("trigger t {\n    profile \"inner\"\n    command \"t\"\n}\n");
         let config = Config::parse(MODULE, Path::new("iv.kdl")).unwrap();
         let services = Services {
             store: Arc::new(MemoryStore::default()),
@@ -3792,16 +3800,18 @@ patch inner {
             middleware: Arc::new([]),
         };
         let runtime = assemble(&config, &runner, &services, &Registry::builtin()).unwrap();
-        assert_eq!(runtime.patches.keys().collect::<Vec<_>>(), ["outer"]);
+        assert_eq!(runtime.patches.keys().collect::<Vec<_>>(), ["front"]);
         assert_eq!(
             runner.triggers(&runtime).unwrap_err().to_string(),
-            "trigger `t` calls patch `inner`, which the image doesn't export"
+            "trigger `t` calls profile `inner`, which the image doesn't export"
         );
     }
 
     #[test]
-    fn test_exports_name_patches_once() {
-        let module = |exports: &str| MODULE.replace("export {\n    patch \"outer\"\n}\n", exports);
+    fn test_exports_are_a_world_of_patches() {
+        let module = |exports: &str| {
+            MODULE.replace("export {\n    profile front \"patch:outer\"\n}\n", exports)
+        };
         let build_error = |exports: &str| {
             build(&Config::parse(&module(exports), Path::new("iv.kdl")).unwrap())
                 .unwrap_err()
@@ -3809,30 +3819,53 @@ patch inner {
         };
         assert_eq!(
             build_error(""),
-            "the image exports nothing; name its patches in `export { patch \"<name>\" }`"
-        );
-        assert_eq!(
-            build_error("export {\n    patch \"nope\"\n}\n"),
-            "`export` names unknown patch `nope`"
+            "the image exports nothing; export a patch as a profile, \
+             `export { profile <name> \"patch:<patch>\" }`"
         );
         let error = |exports: &str| parse_error(&module(exports));
-        let e = error("export {\n    patch \"outer\"\n    patch \"outer\"\n}\n");
-        assert!(e.contains("line 8: patch `outer` is exported twice"), "{e}");
-        let e = error("export {\n    patch \"outer\"\n}\nexport {\n    patch \"inner\"\n}\n");
-        assert!(
-            e.contains("line 9: list every export in one `export`"),
-            "{e}"
-        );
-        let e = error("export {\n    world \"w\"\n}\n");
-        assert!(
-            e.contains("`export` takes `patch \"<name>\"` children, not `world`"),
-            "{e}"
-        );
-        assert!(error("export \"outer\"\n").contains("`export` takes only children"));
-        let runner = RunnerConfig::parse("export {\n    patch \"a\"\n}\n", Path::new("runner.kdl"))
+        let cases = [
+            (
+                "export {\n    profile a \"patch:nope\"\n}\n",
+                "unknown interface `patch:nope`",
+            ),
+            (
+                "export {\n    profile a \"patch:outer\"\n    profile a \"patch:inner\"\n}\n",
+                "line 8: world `export` profile `a` is defined twice",
+            ),
+            (
+                "export {\n    profile a \"patch:outer\"\n}\nexport {\n    profile b \"patch:inner\"\n}\n",
+                "line 9: list every export in one `export`",
+            ),
+            (
+                "export {\n    patch \"outer\"\n}\n",
+                "`export` is a world: export a patch as a profile, `profile outer \"patch:outer\"`",
+            ),
+            (
+                "export {\n    profile t \"time\"\n}\n",
+                "line 7: `export`: profile `t` is `time`, but only patches are exported for now",
+            ),
+            (
+                "export {\n    profile a \"patch:outer\" {\n        as \"b\"\n    }\n}\n",
+                "a profile takes only its name and interface",
+            ),
+            ("export \"outer\"\n", "`export` takes only children"),
+        ];
+        for (exports, expected) in cases {
+            let e = error(exports);
+            assert!(e.contains(expected), "{e}");
+        }
+        let runner = RunnerConfig::parse("export {\n}\n", Path::new("runner.kdl"))
             .unwrap_err()
             .to_string();
         assert!(runner.contains("`export` describes the harness: it belongs in iv.kdl"));
+        let runner =
+            RunnerConfig::parse("trigger t {\n    patch \"a\"\n}\n", Path::new("runner.kdl"))
+                .unwrap_err()
+                .to_string();
+        assert!(
+            runner.contains("a trigger calls a profile of the image's `export`"),
+            "{runner}"
+        );
     }
 
     #[test]

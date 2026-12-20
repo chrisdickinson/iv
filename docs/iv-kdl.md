@@ -29,20 +29,23 @@ may write `*` for a segment and leave later ones off.
 
 ## export
 
-What the module offers: the patches its consumers reach, each
-`patch "<name>"`, in one `export`. The TUI, `ivcli call` and `patches`, and
-runner.kdl's triggers and middleware reach only exported patches; the rest
-are the module's own, reached through its worlds' `patch:<name>` profiles.
-The image must export at least one.
+The module's own world, unnamed: what its consumers instantiate. Its
+profiles are patches, `profile <name> "patch:<patch>"`, and take no
+children. The TUI, `ivcli call` and `patches`, and runner.kdl's triggers
+and middleware name these profiles, and reach no other patch; the rest are
+the module's own, reached through its worlds. One `export` per file, with
+at least one profile.
 
-The TUI opens the first export. It sends each message to that patch's only
-hook as `{message}`, plus `images` (`[{media_type, data}]`) when it has
-attachments, so that hook should take both.
+The TUI is an application that integrates the world, so it picks profiles
+by name: it talks to `chat` (or `ivcli tui --profile <name>`), sending each
+message to that patch's only hook as `{message}`, plus `images`
+(`[{media_type, data}]`) when it has attachments, so that hook should take
+both.
 
 ```kdl
 export {
-    patch "assistant"
-    patch "voice"
+    profile chat "patch:assistant"
+    profile voice "patch:voice"
 }
 ```
 
