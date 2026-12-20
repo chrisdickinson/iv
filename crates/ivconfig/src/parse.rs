@@ -33,6 +33,16 @@ const DEFAULT_PROMPT: &str = "{{message}}";
 
 /// Parses `text`, read from `path`, into a configuration.
 pub(crate) fn config(text: &str, path: &Path) -> Result<Config, ConfigError> {
+    config_importing(text, path, &mut Vec::new())
+}
+
+/// Parses `text`, read from `path`, which the files in `importing` import,
+/// each the one before it.
+fn config_importing(
+    text: &str,
+    path: &Path,
+    importing: &mut Vec<PathBuf>,
+) -> Result<Config, ConfigError> {
     let prelude = Source {
         path: Path::new("std.kdl"),
         text: PRELUDE,
@@ -98,9 +108,76 @@ pub(crate) fn config(text: &str, path: &Path) -> Result<Config, ConfigError> {
     let mut worlds = IndexMap::new();
     let mut instances = IndexMap::new();
     let mut patch_nodes = Vec::new();
+    // Then each import's world, and the interfaces of its profiles, named
+    // `<world>.<interface>`.
+    let mut modules = IndexMap::new();
+    for node in doc.nodes() {
+        if node.name().value() != "import" {
+            continue;
+        }
+        let name = source.name(node)?;
+        let (args, _) = source.entries(node, &[])?;
+        let file = match args.as_slice() {
+            [_, file] => file.as_string(),
+            _ => None,
+        }
+        .ok_or_else(|| {
+            source.error(
+                node,
+                format!("import `{name}` names the file it imports: `import {name} \"<path>\"`"),
+            )
+        })?;
+        let file = path.parent().unwrap_or(Path::new("")).join(file);
+        let canonical = file.canonicalize().unwrap_or_else(|_| file.clone());
+        if importing.contains(&canonical) || canonical == path.canonicalize().unwrap_or_default() {
+            return Err(source.error(
+                node,
+                format!("import `{name}`: `{}` imports itself", file.display()),
+            ));
+        }
+        let text = std::fs::read_to_string(&file).map_err(|error| {
+            source.error(
+                node,
+                format!("import `{name}`: reading `{}`: {error}", file.display()),
+            )
+        })?;
+        importing.push(path.canonicalize().unwrap_or_else(|_| path.to_owned()));
+        let module = config_importing(&text, &file, importing);
+        importing.pop();
+        let module = module?;
+        let mut world = IndexMap::new();
+        for (profile, spec) in &module.exports {
+            let mut interface = Interface::clone(&spec.interface);
+            interface.name = format!("{name}.{}", interface.name);
+            // Models see a one-hook profile's tool by the profile's name,
+            // and another's hooks as `<profile>_<hook>`, so every patch's
+            // `start` stays apart; addresses name the hook.
+            let rename = spec.rename.clone().or_else(|| {
+                Some(match interface.tools.len() {
+                    1 => Rename::Exact(profile.clone()),
+                    _ => Rename::Pattern {
+                        prefix: format!("{profile}_"),
+                        suffix: String::new(),
+                    },
+                })
+            });
+            let interface = Arc::new(interface);
+            interfaces.insert(interface.name.clone(), interface.clone());
+            world.insert(
+                profile.clone(),
+                ProfileSpec {
+                    interface,
+                    rename,
+                    ..spec.clone()
+                },
+            );
+        }
+        source.insert(&mut worlds, node, "world", name.clone(), world)?;
+        modules.insert(name, module);
+    }
     for node in doc.nodes() {
         match node.name().value() {
-            "interface" => {}
+            "interface" | "import" => {}
             // Parsed last: their nodes name instances.
             "patch" => patch_nodes.push(node),
             "database_url" => {
@@ -203,6 +280,7 @@ pub(crate) fn config(text: &str, path: &Path) -> Result<Config, ConfigError> {
         worlds,
         instances,
         patches,
+        modules,
     })
 }
 
@@ -362,10 +440,11 @@ impl RunnerInstances {
         let mut instances = IndexMap::with_capacity(self.instances.len());
         for (instance, runner) in &self.instances {
             let mut config = InstanceConfig::default();
+            let (image, instance_name) = within(image, instance);
             for (name, node) in &runner.profiles {
                 let interface = image
                     .instances
-                    .get(instance)
+                    .get(instance_name)
                     .and_then(|instance| image.worlds.get(&instance.world))
                     .and_then(|profiles| profiles.get(name))
                     .and_then(|profile| image.interfaces.get(&profile.interface));
@@ -396,6 +475,17 @@ impl RunnerInstances {
             instances.insert(instance.clone(), config);
         }
         Ok(instances)
+    }
+}
+
+/// Returns the image, `image` or a module it imports, that names
+/// `name` (`<module>/…/<name>`), and the name within it.
+fn within<'a>(image: &'a Image, name: &'a str) -> (&'a Image, &'a str) {
+    match name.split_once('/') {
+        Some((module, rest)) if image.modules.contains_key(module) => {
+            within(&image.modules[module], rest)
+        }
+        _ => (image, name),
     }
 }
 
@@ -2170,8 +2260,31 @@ impl Source<'_> {
     ) -> Result<ImageInstance, ConfigError> {
         let kind = node.name().value();
         let what = format!("{kind} `{name}`");
-        if node.children().is_some() {
-            return Err(self.error(node, format!("{what} takes no children")));
+        // What an instance of a module's world passes as its inputs.
+        let mut inputs = IndexMap::new();
+        for child in node.iter_children() {
+            if kind != "instance" || child.name().value() != "input" {
+                return Err(self.error(
+                    child,
+                    format!(
+                        "{what} takes no children but an instance of a module's world's \
+                         `input <name> \"<instance>\"`"
+                    ),
+                ));
+            }
+            let input = self.name(child)?;
+            let (args, _) = self.entries(child, &[])?;
+            let passed = match args.as_slice() {
+                [_, passed] => passed.as_string().map(str::to_owned),
+                _ => None,
+            }
+            .ok_or_else(|| {
+                self.error(
+                    child,
+                    format!("{what}: `input {input} \"<instance>\"` names what it passes"),
+                )
+            })?;
+            self.insert(&mut inputs, child, "input", input, passed)?;
         }
         if node.entry("scope").is_some() {
             return Err(self.error(
@@ -2194,7 +2307,11 @@ impl Source<'_> {
                 format!("{what} names the world it instantiates: `{kind} \"{name}\" \"<world>\"`"),
             )
         })?;
-        Ok(ImageInstance { world, owner })
+        Ok(ImageInstance {
+            world,
+            owner,
+            inputs,
+        })
     }
 
     /// Returns an agent's prompt, checking that every variant infers the

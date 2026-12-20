@@ -89,6 +89,23 @@ impl ExportWorld {
             .expect("the runtime's own instances are the world's inputs")
     }
 
+    /// Mints an instance of the world, as an importer's instance of it,
+    /// passing it `inputs`, which the image's build checked.
+    pub(crate) fn instantiate_passing(
+        self: &Arc<Self>,
+        harness: &HarnessHandle,
+        inputs: IndexMap<String, Arc<Mint>>,
+    ) -> Arc<ExportInstance> {
+        Arc::new(ExportInstance {
+            id: InstanceId::generate(),
+            world: self.clone(),
+            harness: harness.clone(),
+            mints: Mutex::new(self.agents.locals()),
+            inputs,
+            state: Mutex::default(),
+        })
+    }
+
     /// Mints an instance of the world, whose calls `harness` runs, passing
     /// it `inputs`: an instance for each of its inputs, by name.
     pub fn instantiate_with(
@@ -228,6 +245,34 @@ impl ExportInstance {
             call,
             _frame: frame,
         })
+    }
+
+    /// Calls `hook` of profile `profile`'s patch from the tool call `ctx`,
+    /// `depth` patches deep: an importer's call into its instance of the
+    /// module.
+    pub(crate) async fn call_nested(
+        self: &Arc<Self>,
+        ctx: &ActionContext,
+        profile: &str,
+        hook: NodeId,
+        input: Value,
+        depth: usize,
+    ) -> anyhow::Result<Value> {
+        let patch = self
+            .world
+            .profiles
+            .get(profile)
+            .ok_or_else(|| ExportError::UnknownProfile(profile.to_owned()))?;
+        if self.disposed() {
+            anyhow::bail!(ExportError::Disposed(self.id));
+        }
+        let frame = Frame {
+            depth: depth + 1,
+            export: Some(self.clone()),
+            locals: self.world.agents.locals(),
+            ..Frame::default()
+        };
+        patch::call_framed(ctx, patch, hook, input, Some((&self.world.agents, frame))).await
     }
 
     /// Cancels everything running under the instance and refuses new

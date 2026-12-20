@@ -163,7 +163,11 @@ the answer follows the arrow.
   - [x] Calls into it run under a frame bound to it, inherited by patch tools, jobs and intercepts; scripts import `iv:./<profile>` against that binding
   - [x] It mints the file's top-level instances, and takes its `input`s from the instantiator
   - [ ] `list_modules` lists `iv:./<profile>`
-- [ ] Another image imports a module's world and instantiates it, `<instance>/<profile>/<hook>`
+- [x] Another file imports a module's world and instantiates it, `<instance>/<profile>/<hook>`: `import <world> "<path>"`; an instance of it is an `ExportInstance` of the module, minted where it's declared, passed its `input`s
+  - [ ] Map a module's provider slots (today they're filled by name)
+  - [ ] Middleware inside a module: the importer's intercepts see calls into it, not its calls to instances it was passed
+  - [ ] Import by URL or from a built image, pinned by hash
+  - [ ] Agents' tool names for a module's profiles (`<profile>` or `<profile>_<hook>`): settle against `rename`
 - [ ] Export profiles of other interfaces than patches'
 - [ ] Inputs: an image-level `binding` the importer passes (#32), or slots the instantiator fills
 - [ ] Serve an image's exported world over MCP, so another harness consumes it

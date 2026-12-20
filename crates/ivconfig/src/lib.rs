@@ -61,6 +61,8 @@ pub struct Config {
     /// Instances of the worlds, by name.
     pub instances: IndexMap<String, ImageInstance>,
     pub patches: IndexMap<String, PatchConfig>,
+    /// Imported modules, by the world each one's export is here.
+    pub modules: IndexMap<String, Config>,
 }
 
 /// A patch as written: its nodes, by id, and the edges their outputs name.
@@ -269,6 +271,13 @@ pub enum ConfigError {
     UnknownInstance { agent: String, instance: String },
     #[error("instance `{instance}` instantiates unknown world `{world}`")]
     UnknownWorld { instance: String, world: String },
+    #[error("module `{world}`: {source}")]
+    Module {
+        world: String,
+        source: Box<ConfigError>,
+    },
+    #[error("instance `{instance}`: {message}")]
+    ModuleInput { instance: String, message: String },
     #[error("world `{world}` has no instance; name one with `instance \"<name>\" \"{world}\"`")]
     UninstantiatedWorld { world: String },
     #[error(
@@ -448,11 +457,110 @@ fn read(path: &Path) -> Result<String, ConfigError> {
 
 // MARK: Building
 
+/// Checks what `instance` passes as its world's module's inputs: an
+/// instance for each one, of a world with the same profiles, that a node
+/// using `instance` may use too.
+fn check_inputs(config: &Config, name: &str, instance: &ImageInstance) -> Result<(), ConfigError> {
+    let error = |message: String| ConfigError::ModuleInput {
+        instance: name.to_owned(),
+        message,
+    };
+    let Some(module) = config.modules.get(&instance.world) else {
+        if instance.inputs.is_empty() {
+            return Ok(());
+        }
+        return Err(error(format!(
+            "it passes inputs, but `{}` is no module's world",
+            instance.world
+        )));
+    };
+    let expected: IndexMap<&String, &ImageInstance> = module
+        .instances
+        .iter()
+        .filter(|(_, instance)| instance.owner == InstanceOwner::Input)
+        .collect();
+    for (input, expects) in &expected {
+        let passed = instance.inputs.get(*input).ok_or_else(|| {
+            error(format!(
+                "module `{}` takes input `{input}`, an instance of its world `{}`; pass one with \
+                 `input {input} \"<instance>\"`",
+                instance.world, expects.world
+            ))
+        })?;
+        let source = config
+            .instances
+            .get(passed)
+            .ok_or_else(|| error(format!("input `{input}`: there's no instance `{passed}`")))?;
+        if let InstanceOwner::Patch { patch } = &source.owner
+            && instance.owner != source.owner
+        {
+            return Err(error(format!(
+                "input `{input}`: instance `{passed}` belongs to patch `{patch}`, so only an \
+                 instance declared in `{patch}` may pass it"
+            )));
+        }
+        let shape = |world: &World| -> Vec<(String, String)> {
+            world
+                .iter()
+                .map(|(profile, spec)| (profile.clone(), spec.interface.name.clone()))
+                .collect()
+        };
+        let wants = module
+            .worlds
+            .get(&expects.world)
+            .map(shape)
+            .unwrap_or_default();
+        // An unknown world is reported where the instance is checked.
+        let Some(has) = config.worlds.get(&source.world).map(shape) else {
+            continue;
+        };
+        if wants != has {
+            let list = |shape: &[(String, String)]| {
+                shape
+                    .iter()
+                    .map(|(profile, interface)| format!("{profile} \"{interface}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            return Err(error(format!(
+                "input `{input}`: module `{}` wants profiles [{}], but `{passed}`'s world `{}` \
+                 has [{}]",
+                instance.world,
+                list(&wants),
+                source.world,
+                list(&has)
+            )));
+        }
+    }
+    if let Some(input) = instance
+        .inputs
+        .keys()
+        .find(|input| !expected.contains_key(input))
+    {
+        return Err(error(format!(
+            "module `{}` takes no input `{input}`",
+            instance.world
+        )));
+    }
+    Ok(())
+}
+
 /// Validates `config` and builds its image. Each slot's requirements are
 /// those it declares plus those its agents imply, e.g. structured output
 /// for an agent with exits. Agents may call each other in cycles: an agent
 /// is called by name when its tool runs.
 pub fn build(config: &Config) -> Result<Image, ConfigError> {
+    let mut modules = IndexMap::with_capacity(config.modules.len());
+    for (world, module) in &config.modules {
+        let image = build(module).map_err(|source| ConfigError::Module {
+            world: world.clone(),
+            source: Box::new(source),
+        })?;
+        modules.insert(world.clone(), image);
+    }
+    for (name, instance) in &config.instances {
+        check_inputs(config, name, instance)?;
+    }
     let mut tools = IndexMap::with_capacity(config.worlds.len());
     for (name, world) in &config.worlds {
         tools.insert(name.as_str(), world_tools(name, world)?);
@@ -576,6 +684,7 @@ pub fn build(config: &Config) -> Result<Image, ConfigError> {
             })
             .collect(),
         instances: config.instances.clone(),
+        modules,
         patches: config
             .patches
             .iter()
@@ -2142,7 +2251,7 @@ provider local {
         assert_eq!(read, image);
         assert_eq!(read.hash(), image.hash());
         let file: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(file["format"], 8);
+        assert_eq!(file["format"], 9);
         assert_eq!(file["hash"], image.hash().to_string());
     }
 
@@ -2163,7 +2272,7 @@ provider local {
             Image::from_json(r#"{"format": 1, "hash": "?", "image": {"old": true}}"#).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "the image is format 1; this runner reads format 8"
+            "the image is format 1; this runner reads format 9"
         );
     }
 

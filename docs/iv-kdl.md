@@ -59,6 +59,43 @@ export {
 
 ---
 
+## import
+
+Imports another file as a module: `import <world> "<path>"`, the path
+relative to this file. The module's [`export`](#export) becomes world
+`<world>` here, and an [`instance`](#instance) of it is an instance of the
+module. It mints the module's top-level instances, and is passed what the
+module takes as [`input`](#input)s. Where the instance is declared says when
+it's minted, as for any instance. The image embeds the module, so it still
+has one hash.
+
+Its profiles' tools are named, for agents, by the profile alone when its
+patch has one hook (`tinker`), and `<profile>_<hook>` otherwise; addresses
+name the hook, `helper/tinker/start`. The module's provider slots are filled
+by name, as this file's are. The runner configures its instances and gives
+its worlds factories by qualified name: `instance "tinkerer/box"`,
+`world "tinkerer/sandbox"`. Middleware sees calls into the module, not the
+module's own calls.
+
+```kdl
+import tinkerer "./tinkerer.kdl"
+
+instance box "sandbox"
+
+patch chat {
+    instance helper "tinkerer" {
+        input box "box"
+    }
+    …
+    agent assistant {
+        using "helper"
+        …
+    }
+}
+```
+
+---
+
 ## input
 
 An instance of a world the image takes from whoever instantiates it:
@@ -92,6 +129,11 @@ instance is the runner's host.
 ```kdl
 instance scratch "sandbox"
 ```
+
+An instance of an [`import`](#import)ed module's world passes the module's
+inputs as children, `input <input> "<instance>"`: each an instance of a
+world with the same profiles as the module's input world. An instance a
+patch owns may be passed only by an instance that patch owns.
 
 ---
 
