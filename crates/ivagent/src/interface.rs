@@ -632,6 +632,28 @@ impl Linked {
         Some((selected[index], &self.implementations[index]))
     }
 
+    /// Returns the profile as configured.
+    pub fn spec(&self) -> &ProfileSpec {
+        &self.profile
+    }
+
+    /// Replaces each tool's implementation with what `resolve` makes of it,
+    /// before middleware wraps it.
+    pub(crate) fn resolve_with(
+        &mut self,
+        resolve: impl Fn(&str, Arc<dyn ToolImpl>) -> Arc<dyn ToolImpl>,
+    ) {
+        let Ok(selected) = self.profile.check() else {
+            return;
+        };
+        let names: Vec<String> = selected.iter().map(|spec| spec.name.clone()).collect();
+        for (index, name) in names.iter().enumerate() {
+            let resolved = resolve(name, self.implementations[index].clone());
+            self.implementations[index] = resolved.clone();
+            self.for_agents[index] = resolved;
+        }
+    }
+
     /// Returns the names of the tools the profile selects, before renaming.
     pub fn selected(&self) -> Vec<&str> {
         self.profile

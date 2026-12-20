@@ -29,9 +29,10 @@ use ivagent::interface::ProfileError;
 use ivagent::mcp::oauth::Browser;
 use ivagent::mcp::{McpServer, Transport};
 use ivagent::{
-    Address, AddressError, AgentSpec, CALL, CallArgs, Capability, Deployment, Depth, Image,
-    ImageInstance, ImageProfile, InstanceConfig, Interface, LinkFailure, NEXT, OBJECT, ObjectArgs,
-    PATCH_INTERFACE, ProfileSpec, ProviderBinding, ProviderPath, Registry, Runtime, SCRIPT, START,
+    Address, AddressError, AgentSpec, CALL, CallArgs, Capability, Deployment, Depth,
+    FactoryBinding, Image, ImageInstance, ImageProfile, InstanceConfig, InstanceFactory,
+    InstanceOwner, Interface, LinkFailure, LocalFactory, NEXT, OBJECT, ObjectArgs, PATCH_INTERFACE,
+    ProfileSpec, ProviderBinding, ProviderPath, Registry, RemoteFactory, Runtime, SCRIPT, START,
     ScriptArgs, Services, Slot, Text, Trigger, TriggerError, TriggerSpec,
 };
 use ivcore::{Edge, IntrinsicRef, NodeSpec, PatchSpec, Schema};
@@ -169,6 +170,9 @@ pub struct RunnerConfig {
     /// Configuration by instance and profile; see
     /// [`RunnerConfig::instance_config`].
     pub(crate) instances: parse::RunnerInstances,
+    /// How it makes instances of each world, by world; see
+    /// [`RunnerConfig::factories`].
+    pub(crate) worlds: IndexMap<String, parse::RunnerWorld>,
 }
 
 #[derive(Clone, Debug)]
@@ -267,6 +271,15 @@ pub enum ConfigError {
     UnknownWorld { instance: String, world: String },
     #[error("world `{world}` has no instance; name one with `instance \"<name>\" \"{world}\"`")]
     UninstantiatedWorld { world: String },
+    #[error(
+        "patch `{patch}` uses instance `{instance}`, which belongs to patch `{owner}`; a patch's \
+         instances are its own"
+    )]
+    ForeignInstance {
+        patch: String,
+        instance: String,
+        owner: String,
+    },
     #[error("world `{world}` has two tools named `{tool}`")]
     DuplicateTool { world: String, tool: String },
     #[error("agent `{agent}`: exit `{exit}` shadows a tool in world `{world}`")]
@@ -378,6 +391,33 @@ impl RunnerConfig {
 
     /// Binds the runner's triggers to the patches `runtime` linked, checking
     /// each hook takes text.
+    /// Returns how the runner makes instances of each world, by world: the
+    /// `local` factory makes directories under `$IV_STATE_DIR/instances`.
+    pub fn factories(&self) -> IndexMap<String, FactoryBinding> {
+        self.worlds
+            .iter()
+            .map(|(world, spec)| {
+                let factory: Arc<dyn InstanceFactory> = match &spec.factory {
+                    parse::FactorySpec::Local { seed } => Arc::new(LocalFactory {
+                        seed: seed.as_ref().map(|seed| self.root.join(seed)),
+                        dir: ivagent::mcp::oauth::state_dir().join("instances"),
+                    }),
+                    parse::FactorySpec::Remote(transport) => {
+                        let mut transport = transport.clone();
+                        if let Transport::Stdio { dir, .. } = &mut transport {
+                            self.root.clone_into(dir);
+                        }
+                        let server = McpServer::new(transport).with_browser(self.browser.clone());
+                        Arc::new(RemoteFactory {
+                            remote: Arc::new(server),
+                        })
+                    }
+                };
+                (world.clone(), FactoryBinding::new(factory, spec.max))
+            })
+            .collect()
+    }
+
     pub fn triggers(&self, runtime: &Runtime) -> Result<Vec<Trigger>, ConfigError> {
         Ok(runtime.triggers(&self.triggers)?)
     }
@@ -435,6 +475,30 @@ pub fn build(config: &Config) -> Result<Image, ConfigError> {
         return Err(ConfigError::UninstantiatedWorld {
             world: world.clone(),
         });
+    }
+    // A patch's instances are its nodes' alone.
+    for (patch, spec) in &config.patches {
+        for node in spec.nodes.values() {
+            let instance = match node {
+                PatchNode::Call(args) => Some(&args.tool.instance),
+                PatchNode::Script(args) => args.instance.as_ref(),
+                PatchNode::Agent(agent) => agent.instance.as_ref(),
+                _ => None,
+            };
+            if let Some(instance) = instance
+                && let Some(ImageInstance {
+                    owner: InstanceOwner::Patch { patch: owner },
+                    ..
+                }) = config.instances.get(instance)
+                && owner != patch
+            {
+                return Err(ConfigError::ForeignInstance {
+                    patch: patch.clone(),
+                    instance: instance.clone(),
+                    owner: owner.clone(),
+                });
+            }
+        }
     }
     let mut slots = config.slots.clone();
     for spec in config.agents() {
@@ -556,11 +620,13 @@ pub fn assemble(
     let providers = runner.providers()?;
     let instances = runner.instance_config(&image)?;
     let registry = runner.registry(registry);
+    let factories = runner.factories();
     Ok(image.link(Deployment {
         registry: &registry,
         services,
         providers: &providers,
         instances: &instances,
+        factories: &factories,
         root: &runner.root,
     })?)
 }
@@ -2076,7 +2142,7 @@ provider local {
         assert_eq!(read, image);
         assert_eq!(read.hash(), image.hash());
         let file: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(file["format"], 7);
+        assert_eq!(file["format"], 8);
         assert_eq!(file["hash"], image.hash().to_string());
     }
 
@@ -2097,7 +2163,7 @@ provider local {
             Image::from_json(r#"{"format": 1, "hash": "?", "image": {"old": true}}"#).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "the image is format 1; this runner reads format 7"
+            "the image is format 1; this runner reads format 8"
         );
     }
 
@@ -2922,6 +2988,74 @@ provider main {
         assert_eq!(runner.root, Path::new("deploy/../.."));
     }
 
+    #[test]
+    fn test_runner_worlds_name_their_factories() {
+        let runner = RunnerConfig::parse(
+            "world box {\n    factory \"local\" {\n        seed \"seed\"\n    }\n    max 2\n}\n\
+             world vm {\n    factory {\n        command \"make-vm\" \"--fast\"\n    }\n}\n",
+            Path::new("deploy/runner.kdl"),
+        )
+        .unwrap();
+        assert!(matches!(
+            &runner.worlds["box"],
+            crate::parse::RunnerWorld {
+                factory: crate::parse::FactorySpec::Local { seed: Some(seed) },
+                max: Some(2),
+            } if seed == Path::new("seed")
+        ));
+        assert!(matches!(
+            &runner.worlds["vm"].factory,
+            crate::parse::FactorySpec::Remote(Transport::Stdio { command, .. }) if command == "make-vm"
+        ));
+        let factories = runner.factories();
+        assert_eq!(
+            factories["box"].factory.describe(),
+            "local copies of deploy/seed"
+        );
+        let error = |text: &str| {
+            RunnerConfig::parse(text, Path::new("runner.kdl"))
+                .unwrap_err()
+                .to_string()
+        };
+        assert_eq!(
+            error("world box {\n    max 2\n}\n"),
+            "parsing `runner.kdl`: line 1: world `box` needs a `factory` to make its instances"
+        );
+        assert_eq!(
+            error("world box {\n    factory \"local\"\n    max 0\n}\n"),
+            "parsing `runner.kdl`: line 3: world `box`: `max` is a positive integer"
+        );
+    }
+
+    #[test]
+    fn test_patches_own_their_instances() {
+        let source = |user: &str| {
+            format!(
+                "world w {{\n}}\npatch a {{\n    instance own \"w\"\n    hook start {{\n        \
+                 out \"run\"\n    }}\n    script run {{\n        using \"own\"\n        source \
+                 \"export default () => 1;\"\n        success \"done\"\n        error \"done\"\n    \
+                 }}\n    terminal done\n}}\npatch b {{\n    hook start {{\n        out \"run\"\n    \
+                 }}\n    script run {{\n        using \"{user}\"\n        source \"export default () \
+                 => 1;\"\n        success \"done\"\n        error \"done\"\n    }}\n    terminal \
+                 done\n}}\n"
+            )
+        };
+        let config = Config::parse(&source("none"), Path::new("iv.kdl"));
+        assert!(config.is_err());
+        let config = Config::parse(&source("own"), Path::new("iv.kdl")).unwrap();
+        assert_eq!(
+            config.instances["own"].owner,
+            ivagent::InstanceOwner::Patch {
+                patch: "a".to_owned()
+            }
+        );
+        assert_eq!(
+            build(&config).unwrap_err().to_string(),
+            "patch `b` uses instance `own`, which belongs to patch `a`; a patch's instances are \
+             its own"
+        );
+    }
+
     // MARK: Implementations
 
     #[test]
@@ -3421,7 +3555,7 @@ provider main
 world tools {
 }
 instance a "tools"
-instance b "tools" scope="call"
+input b "tools"
 export {
     profile a "patch:a"
     profile b "patch:b"
@@ -3461,8 +3595,8 @@ patch b {
         .unwrap();
         assert_eq!(agent(&config, "b").instance.as_deref(), Some("b"));
         let image = build(&config).unwrap();
-        assert_eq!(image.instances["a"].scope, ivagent::InstanceScope::Tree);
-        assert_eq!(image.instances["b"].scope, ivagent::InstanceScope::Call);
+        assert_eq!(image.instances["a"].owner, ivagent::InstanceOwner::Export);
+        assert_eq!(image.instances["b"].owner, ivagent::InstanceOwner::Input);
         assert_eq!(image.instances["b"].world, "tools");
     }
 
@@ -3497,8 +3631,9 @@ patch b {
         .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "parsing `iv.kdl`: line 3: instance `i`: `scope=` is \"call\", \"tree\", \"session\" \
-             or \"runner\", not `forever`"
+            "parsing `iv.kdl`: line 3: instance `i`: `scope=` is gone; where an instance is \
+             declared says when it's minted: in a patch, one per entry into it; at the top level, \
+             one per instance of the image; as an `input`, whatever its instantiator passes"
         );
         let config = Config::parse(
             "provider main\ninstance i \"nope\"\npatch a {\n    hook start {\n        out \"a\"\n    }\n    agent a {\n        provider \

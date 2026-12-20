@@ -19,6 +19,7 @@ pub mod jobs;
 pub mod link;
 pub mod mcp;
 pub mod middleware;
+pub mod mint;
 pub mod object;
 pub mod script;
 pub mod store;
@@ -38,7 +39,7 @@ pub use export::{ExportCall, ExportError, ExportInstance, ExportWorld};
 pub use facilitator::{Facilitator, FacilitatorParts, IMAGES, REPLY, image_schema};
 pub use image::{
     Capability, Deployment, Image, ImageError, ImageInstance, ImageProfile, InstanceConfig,
-    InstanceScope, LinkFailure, LinkProblem, Reason, Requirement, Runtime, Slot,
+    InstanceOwner, LinkFailure, LinkProblem, Reason, Requirement, Runtime, Slot,
 };
 pub use interface::{
     Factory, Interface, Linked, Mismatch, ProfileError, ProfileSpec, Provided, Rename, Selection,
@@ -51,6 +52,7 @@ pub use link::{
 pub use middleware::{
     Caller, Layer, LayerKind, MIDDLEWARE_INTERFACE, Middleware, NEXT, Selector, Site, Stack,
 };
+pub use mint::{FactoryBinding, InstanceFactory, LocalFactory, Mint, RemoteFactory};
 pub use object::{OBJECT, ObjectArgs};
 pub use script::{SCRIPT, ScriptArgs};
 pub use store::{AgentEvent, ConversationStore, Entry, MemoryStore, NewConversation, Session};

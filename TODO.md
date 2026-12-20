@@ -130,19 +130,22 @@ the answer follows the arrow.
 - [x] The runner configures instances (`instance <name> { profile … }`), not worlds
 - [x] Middleware selects a world (`world=`, every instance of it) or one instance (`instance=`); `start` gets both
 - [x] Factory interface in the prelude: `request`, `ready`, `dispose`
-- [ ] Bind instances on `Frame`: `call` mints on every entry, `tree` on the first and inherits below; today every instance links once
-  - [ ] Jobs inherit the binding through `ToolImpl::enter_job`, so a job's frame owns what it mints
-  - [ ] Scripts' `iv:<instance>/<profile>` and `call`'s address resolve against the calling frame's binding
-- [ ] Runner `instance { factory "<instance>/<profile>"; max N }`: which profile makes it, and a cap shared with jobs per Root Frame
-  - [ ] Where the factory's own world lives: a runner-only world, or an image world the runner implements
+- [x] Where an instance is declared says who owns it, replacing `scope=` (#32): in a patch, minted per entry into it; at the top level, per instance of the exported world; `input`, passed by the instantiator (the TUI and `ivcli` pass the runner's own)
+- [x] Bind instances on `Frame`: tools resolve their instance when called, through the calling frame (`Resolve`); jobs inherit the frame, so they share its patch entry's instances
+- [x] Runner `world <name> { factory …; max N }`: the built-in `local` factory (a seed copied per instance, profiles on the host rooted there) or an MCP server implementing `factory`; `max` makes a use wait
+  - [x] The factory's world is the runner's
+  - [ ] A factory written as a patch the image exports (`factory "./<profile>"`), kept out of what consumers see
   - [ ] Link refuses a factory that's itself instanced by a factory, and a non-deterministic `dispose` (an agent)
-- [ ] Attach an instance's profiles to the servers `ready` returns, with `Scope::Instance(id)`; built-in profiles run in the box as `iv serve <interface>`
+- [x] Attach a minted instance's profiles to the servers `ready` returns (`{url}`, `{command}`), or run them on the host with `{config}`
+  - [ ] Attach with `Scope::Instance(id)`, and OAuth grants per instance; built-in profiles run in the box as `iv serve <interface>`
+  - [ ] Interface text rendered from config (e.g. a root) still shows the host's
+- [ ] Pass an instance to a patch it calls, explicitly (#32's binding values): a patch's instances are its own today
 - [ ] Persist instances (Postgres): minted id, world, handle, owner, state; sweep with `dispose` at startup, as abandoned records are
 - [ ] `caller="factory"` for middleware, so an approval can gate `request` and never `dispose`
 - [ ] An instance's end (out of memory, a wall-clock limit) posts to its conversation's **Inbox**
 - [ ] Capability requests: an image says what an instance must guarantee (`isolated`, no network), the runner what its factory provides; link checks
 - [ ] Forking an instance from another (`factory_fork`), for N copies of one state
-- [ ] `session` scope needs persisted sessions and a TTL
+- [ ] Instances that outlive a TUI run: an instantiator that mints per **Session** needs persisted sessions and a TTL
 
 ## Agents as patch nodes
 
@@ -158,7 +161,7 @@ the answer follows the arrow.
 - [ ] Consumers instantiate the exported world, which mints the file's instances beneath it (#37)
   - [x] `Runtime::instantiate` → `ExportInstance`; the TUI (one per run), `ivcli call` (one per call) and triggers call through it; `dispose` cancels everything running under it
   - [x] Calls into it run under a frame bound to it, inherited by patch tools, jobs and intercepts; scripts import `iv:./<profile>` against that binding
-  - [ ] Mint the file's `tree`/`session` instances beneath it, `runner` ones shared, once instances bind on `Frame` and factories are wired
+  - [x] It mints the file's top-level instances, and takes its `input`s from the instantiator
   - [ ] `list_modules` lists `iv:./<profile>`
 - [ ] Another image imports a module's world and instantiates it, `<instance>/<profile>/<hook>`
 - [ ] Export profiles of other interfaces than patches'

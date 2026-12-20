@@ -204,6 +204,7 @@ async fn main() -> anyhow::Result<()> {
     };
     let providers = runner.providers()?;
     let instances = runner.instance_config(&image)?;
+    let factories = runner.factories();
     let mut builtin = Registry::builtin();
     ivscript::register(&mut builtin);
     let registry = runner.registry(&builtin);
@@ -212,6 +213,7 @@ async fn main() -> anyhow::Result<()> {
         services: &services,
         providers: &providers,
         instances: &instances,
+        factories: &factories,
         root: &runner.root,
     })?;
     tracing::info!(image = %runtime.image, "linked");

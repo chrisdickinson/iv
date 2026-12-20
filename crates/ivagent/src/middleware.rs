@@ -381,6 +381,7 @@ impl Middleware for PatchIntercept {
             options,
         )?;
         let mut frame = self.agents.frame(ctx.root);
+        frame.locals = self.agents.locals();
         frame.intercepts.push(Arc::new(Pending {
             layer: self.id,
             ctx: ctx.clone(),

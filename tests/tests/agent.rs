@@ -399,6 +399,7 @@ patch r {
             services: &services,
             providers: &providers,
             instances: &IndexMap::new(),
+            factories: &IndexMap::new(),
             root: Path::new("."),
         })
         .unwrap();

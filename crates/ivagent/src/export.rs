@@ -17,7 +17,8 @@ use ivcore::{
 };
 use serde_json::Value;
 
-use crate::image::Capability;
+use crate::image::{Capability, InstanceOwner};
+use crate::mint::{Mint, Mints};
 use crate::tools::patch::{self, Agents, Frame, HeldFrame};
 
 /// The image's exported world, linked: each profile's patch.
@@ -52,16 +53,79 @@ impl ExportWorld {
         &self.capabilities
     }
 
-    /// Mints an instance of the world, whose calls `harness` runs.
+    /// The names of the instances whoever instantiates the world passes in,
+    /// with each one's world.
+    pub fn inputs(&self) -> Vec<(&str, &str)> {
+        let Ok(minting) = self.agents.minting() else {
+            return Vec::new();
+        };
+        minting
+            .instances
+            .iter()
+            .filter(|(_, spec)| spec.owner == InstanceOwner::Input)
+            .map(|(name, spec)| (name.as_str(), spec.world.as_str()))
+            .collect()
+    }
+
+    /// Returns a new instance for input `name`, minted when first used, to
+    /// pass to [`ExportWorld::instantiate_with`]; whoever holds it owns it.
+    pub fn mint(&self, name: &str) -> anyhow::Result<Arc<Mint>> {
+        Mint::new(self.agents.minting()?, name)
+    }
+
+    /// Mints an instance of the world, whose calls `harness` runs, passing
+    /// it the runtime's own instance for each input: inputs shared by every
+    /// instance of the world.
     pub fn instantiate(self: &Arc<Self>, harness: &HarnessHandle) -> Arc<ExportInstance> {
+        let inputs = match self.agents.detached() {
+            Ok(detached) => self
+                .inputs()
+                .into_iter()
+                .filter_map(|(name, _)| Some((name.to_owned(), detached.get(name).ok()?)))
+                .collect(),
+            Err(_) => IndexMap::new(),
+        };
+        self.instantiate_with(harness, inputs)
+            .expect("the runtime's own instances are the world's inputs")
+    }
+
+    /// Mints an instance of the world, whose calls `harness` runs, passing
+    /// it `inputs`: an instance for each of its inputs, by name.
+    pub fn instantiate_with(
+        self: &Arc<Self>,
+        harness: &HarnessHandle,
+        inputs: IndexMap<String, Arc<Mint>>,
+    ) -> Result<Arc<ExportInstance>, ExportError> {
+        let expected = self.inputs();
+        for (name, world) in &expected {
+            match inputs.get(*name) {
+                None => return Err(ExportError::MissingInput((*name).to_owned())),
+                Some(mint) if mint.world() != *world => {
+                    return Err(ExportError::InputWorld {
+                        input: (*name).to_owned(),
+                        world: (*world).to_owned(),
+                        passed: mint.world().to_owned(),
+                    });
+                }
+                Some(_) => {}
+            }
+        }
+        if let Some(name) = inputs
+            .keys()
+            .find(|name| !expected.iter().any(|(n, _)| n == name))
+        {
+            return Err(ExportError::UnknownInput(name.clone()));
+        }
         let instance = Arc::new(ExportInstance {
             id: InstanceId::generate(),
             world: self.clone(),
             harness: harness.clone(),
+            mints: Mutex::new(self.agents.locals()),
+            inputs,
             state: Mutex::default(),
         });
         tracing::debug!(instance = %instance.id, "instantiated the exported world");
-        instance
+        Ok(instance)
     }
 }
 
@@ -73,6 +137,16 @@ pub enum ExportError {
     Disposed(InstanceId),
     #[error(transparent)]
     Call(#[from] ivcore::CallError),
+    #[error("the image takes input `{0}`, but it wasn't passed")]
+    MissingInput(String),
+    #[error("the image takes no input `{0}`")]
+    UnknownInput(String),
+    #[error("input `{input}` is an instance of `{world}`, not of `{passed}`")]
+    InputWorld {
+        input: String,
+        world: String,
+        passed: String,
+    },
 }
 
 /// An instance of the exported world.
@@ -80,6 +154,10 @@ pub struct ExportInstance {
     id: InstanceId,
     world: Arc<ExportWorld>,
     harness: HarnessHandle,
+    /// The image's own instances, minted on first use; gone once disposed.
+    mints: Mutex<Option<Arc<Mints>>>,
+    /// The instances passed in.
+    inputs: IndexMap<String, Arc<Mint>>,
     state: Mutex<State>,
 }
 
@@ -141,6 +219,7 @@ impl ExportInstance {
         };
         let frame = Frame {
             export: Some(self.clone()),
+            locals: self.world.agents.locals(),
             ..Frame::default()
         };
         let frame = self.world.agents.hold(call.root, frame);
@@ -162,6 +241,8 @@ impl ExportInstance {
             state.disposed = true;
             state.running.iter().copied().collect()
         };
+        // Its instances are disposed once nothing running holds them.
+        drop(self.mints.lock().unwrap_or_else(|p| p.into_inner()).take());
         for root in running {
             self.harness.cancel(root);
         }
@@ -189,6 +270,23 @@ impl ExportInstance {
         if disposed {
             self.harness.cancel(root);
         }
+    }
+
+    /// The image's own instances, until it's disposed.
+    pub(crate) fn mints(&self) -> anyhow::Result<Arc<Mints>> {
+        self.mints
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!(ExportError::Disposed(self.id)))
+    }
+
+    /// The instance passed in as input `name`.
+    pub(crate) fn input(&self, name: &str) -> anyhow::Result<Arc<Mint>> {
+        self.inputs
+            .get(name)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!(ExportError::MissingInput(name.to_owned())))
     }
 
     pub(crate) fn untrack(&self, root: RecordId) {

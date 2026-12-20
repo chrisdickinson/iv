@@ -59,24 +59,38 @@ export {
 
 ---
 
+## input
+
+An instance of a world the image takes from whoever instantiates it:
+`input <name> "<world>"`. It's named like any [`instance`](#instance). The
+TUI and `ivcli` pass the runner's own, shared by every call; a consumer of
+the image may pass its own.
+
+```kdl
+input code "code"
+```
+
+---
+
 ## instance
 
 An [**Instance**](../taxonomy.md#instance) of a world:
 `instance <name> "<world>"`. Agents and scripts (`using`), calls and
 middleware name instances, never worlds; whatever names the same instance
-shares its substrate. Instance names are their own
-namespace, so an instance may share its world's name.
+shares its substrate. Instance names are their own namespace, so an
+instance may share its world's name, and every instance in the file has
+its own name.
 
-`scope=` says who shares it, and so how long it lives: `"call"` (a new one
-on every entry into an agent or patch using it), `"tree"` (the default: a
-new one on the first entry, inherited below it), `"session"`, or
-`"runner"`. Without a [**Factory**](../taxonomy.md#factory) every instance is
-the runner's host, linked once, whatever its scope.
+Where it's declared says when it's minted, on first use, and how long it
+lives. At the top level, one per instance of the image's
+[`export`](#export), disposed with it. In a patch
+([`patch instance`](#patch-instance)), one per entry into the patch. As an
+[`input`](#input), whichever one the instantiator passes. runner.kdl's
+[`world`](runner-kdl.md#world) gives a world a factory; without one, every
+instance is the runner's host.
 
 ```kdl
-instance code "code" scope="runner"
-instance box "sandbox"
-instance scratch "sandbox" scope="call"
+instance scratch "sandbox"
 ```
 
 ---
@@ -382,6 +396,33 @@ for its input. Output: `out`. An intercept's patch has a hook `start` taking
 hook start {
     param path "string"
     out "read"
+}
+```
+
+---
+
+## patch instance
+
+An [`instance`](#instance) the patch owns: minted per entry into the patch,
+on first use, and disposed when the entry ends. Only the patch's own nodes
+use it; a patch it calls gets its own.
+
+```kdl
+patch tinker {
+    instance box "sandbox"
+    hook start {
+        param task "string"
+        out "worker"
+    }
+    agent worker {
+        provider "main"
+        prompt "{{task}}"
+        using "box"
+        reply "reply"
+    }
+    terminal reply {
+        param text "string"
+    }
 }
 ```
 

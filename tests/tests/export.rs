@@ -93,6 +93,7 @@ fn link() -> Runtime {
             services: &services,
             providers: &IndexMap::new(),
             instances: &IndexMap::new(),
+            factories: &IndexMap::new(),
             root: Path::new("."),
         })
         .unwrap()

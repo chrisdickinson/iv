@@ -74,9 +74,6 @@ instance code {
 }
 ```
 
-Not yet: naming a [**Factory**](../taxonomy.md#factory) that makes the
-instance's substrate. Today every instance is the runner's host.
-
 ---
 
 ## instance implement
@@ -233,5 +230,36 @@ trigger tidy {
     command "/tidy"
     keys "ctrl-alt-t"
     into "replace"
+}
+```
+
+---
+
+## world
+
+Gives one of the image's worlds a [**Factory**](../taxonomy.md#factory),
+which mints its [**Instances**](../taxonomy.md#instance) when they're first
+used and disposes of them when their owner ends. A world without one is
+minted on the runner's host. `max` caps how many of its instances are alive
+at once; past it, a use waits for one to be disposed.
+
+`factory "local"` copies `seed` (relative to the root; an empty directory
+without one) under `$IV_STATE_DIR/instances` per instance, cloning on APFS,
+and runs the world's profiles on the host with `root` there. Otherwise the
+factory is an MCP server implementing the prelude's `factory` interface,
+written as an [`implement`](#implement)'s children.
+
+```kdl
+world sandbox {
+    factory "local" {
+        seed "./sandbox-seed"
+    }
+    max 4
+}
+
+world vm {
+    factory {
+        command "my-vm-factory"
+    }
 }
 ```

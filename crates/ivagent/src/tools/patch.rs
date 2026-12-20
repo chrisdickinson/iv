@@ -16,6 +16,7 @@ use crate::export::ExportInstance;
 use crate::interface::{Factory, Provided, Request};
 use crate::link::LinkedWorld;
 use crate::middleware::Pending;
+use crate::mint::{Minting, Mints};
 use crate::world::{Tool, ToolImpl, ToolProfile};
 
 /// How deep patches may call patches through their tools, counting the
@@ -116,6 +117,10 @@ pub struct Agents {
     patches: OnceLock<IndexMap<String, Arc<Patch>>>,
     /// The linked world instances, for tools that run code against one.
     instances: OnceLock<IndexMap<String, LinkedWorld>>,
+    /// What instances are minted from, once linked.
+    minting: OnceLock<Arc<Minting>>,
+    /// The instances calls outside an export instance use, minted once.
+    detached: OnceLock<Arc<Mints>>,
     /// What each running root frame inherited from the call that started
     /// it, by its root frame.
     frames: Mutex<HashMap<RecordId, Frame>>,
@@ -137,6 +142,9 @@ pub(crate) struct Frame {
     /// The instance of the exported world its calls into `./` reach: the
     /// one a consumer called into, inherited below.
     pub(crate) export: Option<Arc<ExportInstance>>,
+    /// The instances its patch entry owns, minted on first use; everything
+    /// it runs, and its jobs, share them. A patch it calls gets its own.
+    pub(crate) locals: Option<Arc<Mints>>,
 }
 
 impl Default for Frame {
@@ -145,6 +153,7 @@ impl Default for Frame {
             depth: 1,
             intercepts: Vec::new(),
             export: None,
+            locals: None,
         }
     }
 }
@@ -157,6 +166,8 @@ impl Agents {
             exports: IndexMap::new(),
             patches: OnceLock::new(),
             instances: OnceLock::new(),
+            minting: OnceLock::new(),
+            detached: OnceLock::new(),
             frames: Mutex::default(),
         }
     }
@@ -192,6 +203,33 @@ impl Agents {
     /// Fills the table of linked instances. Later calls are ignored.
     pub fn fill_instances(&self, instances: IndexMap<String, LinkedWorld>) {
         let _ = self.instances.set(instances);
+    }
+
+    /// Fills what instances are minted from. Later calls are ignored.
+    pub(crate) fn fill_minting(&self, minting: Arc<Minting>) {
+        let _ = self.detached.set(Mints::new(minting.clone()));
+        let _ = self.minting.set(minting);
+    }
+
+    pub(crate) fn minting(&self) -> anyhow::Result<&Arc<Minting>> {
+        self.minting
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("instances aren't linked"))
+    }
+
+    /// The instances calls outside an export instance use.
+    pub(crate) fn detached(&self) -> anyhow::Result<&Arc<Mints>> {
+        self.detached
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("instances aren't linked"))
+    }
+
+    /// Returns a new set of instances for an entry into a patch, once
+    /// instances are linked.
+    pub(crate) fn locals(&self) -> Option<Arc<Mints>> {
+        self.minting
+            .get()
+            .map(|minting| Mints::new(minting.clone()))
     }
 
     /// Returns the linked instance `name`, once instances are linked.
@@ -323,6 +361,7 @@ pub(crate) async fn call(
         Some(agents) => {
             let mut frame = agents.frame(ctx.root);
             frame.depth += 1;
+            frame.locals = agents.locals();
             anyhow::ensure!(
                 frame.depth <= MAX_DEPTH,
                 "`{}` would run {} patches deep; the limit is {MAX_DEPTH}",

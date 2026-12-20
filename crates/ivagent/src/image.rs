@@ -27,11 +27,12 @@ use crate::export::{ExportInstance, ExportWorld};
 use crate::interface::{Interface, Linked, ProfileError, ProfileSpec, Rename, Selection};
 use crate::link::{LinkContext, LinkedWorld, ProviderBinding, Registry};
 use crate::middleware::{Layer, LayerKind, Site, Stack, intercept_input};
+use crate::mint::{FactoryBinding, MintSpec, Minting, Resolve};
 use crate::text::ProviderPath;
 use crate::tools::patch::Agents;
 
 /// The image format this build writes and reads.
-pub const FORMAT: u32 = 7;
+pub const FORMAT: u32 = 8;
 
 // MARK: Provider slots
 
@@ -199,47 +200,33 @@ pub struct Image {
     pub patches: IndexMap<String, PatchSpec>,
 }
 
-/// An instance of a world: the world it instantiates and how far it's
-/// shared.
+/// An instance of a world: the world it instantiates, and who owns it,
+/// which says when it's minted and how long it lives.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ImageInstance {
     pub world: String,
-    #[serde(default)]
-    pub scope: InstanceScope,
+    #[serde(default, skip_serializing_if = "InstanceOwner::is_export")]
+    pub owner: InstanceOwner,
 }
 
-/// Who shares an instance, and so how long it lives: the frame or session
-/// that owns it is both.
-///
-/// Instances aren't minted per frame yet: without a factory, every instance
-/// is the runner's host, linked once, whatever its scope.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum InstanceScope {
-    /// A new instance on every entry into an agent or patch using it,
-    /// nested entries included.
-    Call,
-    /// A new instance on the first entry; everything below that frame
-    /// inherits it.
+/// Who owns an instance: where it's declared.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum InstanceOwner {
+    /// Declared at the top level: minted once per instance of the image's
+    /// exported world, on first use, and disposed with it.
     #[default]
-    Tree,
-    /// One instance per session.
-    Session,
-    /// One instance for the runner's lifetime.
-    Runner,
+    Export,
+    /// Declared in a patch: minted per entry into the patch, on first use,
+    /// and disposed when the entry ends. Only the patch's own nodes use it.
+    Patch { patch: String },
+    /// Declared with `input`: whoever instantiates the image passes it.
+    Input,
 }
 
-impl FromStr for InstanceScope {
-    type Err = ();
-
-    fn from_str(s: &str) -> Result<Self, ()> {
-        Ok(match s {
-            "call" => Self::Call,
-            "tree" => Self::Tree,
-            "session" => Self::Session,
-            "runner" => Self::Runner,
-            _ => return Err(()),
-        })
+impl InstanceOwner {
+    fn is_export(&self) -> bool {
+        *self == Self::Export
     }
 }
 
@@ -333,6 +320,9 @@ pub struct Deployment<'a> {
     pub providers: &'a IndexMap<String, ProviderBinding>,
     /// How the runner configures each instance's profiles, by instance.
     pub instances: &'a IndexMap<String, InstanceConfig>,
+    /// How the runner makes instances of each world, by world; a world
+    /// without one is minted on the host.
+    pub factories: &'a IndexMap<String, FactoryBinding>,
     /// The directory relative paths in profile config resolve against.
     pub root: &'a Path,
 }
@@ -426,6 +416,8 @@ pub enum LinkProblem {
     MissingWorld { instance: String, world: String },
     #[error("the runner configures instance `{instance}`, which the image doesn't have")]
     UnknownInstance { instance: String },
+    #[error("the runner gives world `{world}` a factory, but the image has no such world")]
+    UnknownFactory { world: String },
     #[error(
         "the runner configures profile `{profile}` in instance `{instance}`, whose world doesn't \
          have it"
@@ -489,6 +481,15 @@ impl Image {
         }
 
         problems.extend(self.unknown_config(deployment.instances));
+        problems.extend(
+            deployment
+                .factories
+                .keys()
+                .filter(|world| !self.worlds.contains_key(*world))
+                .map(|world| LinkProblem::UnknownFactory {
+                    world: world.clone(),
+                }),
+        );
         let interfaces: IndexMap<&str, Arc<Interface>> = self
             .interfaces
             .iter()
@@ -519,6 +520,7 @@ impl Image {
             .collect();
         let stack = Stack::new(&layers, &agents);
         let mut instances = IndexMap::new();
+        let mut mint_specs = IndexMap::new();
         let mut failed_instances = HashSet::new();
         for (instance, image_instance) in &self.instances {
             let world = &image_instance.world;
@@ -532,6 +534,7 @@ impl Image {
             };
             let config = deployment.instances.get(instance);
             let mut profiles = IndexMap::new();
+            let mut host = IndexMap::new();
             for (profile, image_profile) in world_profiles {
                 let linked = match interfaces.get(image_profile.interface.as_str()) {
                     None => Err(LinkProblem::MissingInterface {
@@ -554,6 +557,18 @@ impl Image {
                 };
                 match linked {
                     Ok(mut linked) => {
+                        host.insert(profile.clone(), linked.clone());
+                        // Each tool calls the instance its caller's frame
+                        // holds, inside the middleware around it.
+                        linked.resolve_with(|tool, implementation| {
+                            Arc::new(Resolve {
+                                instance: instance.clone(),
+                                profile: profile.clone(),
+                                tool: tool.to_owned(),
+                                host: implementation,
+                                agents: agents.clone(),
+                            })
+                        });
                         linked.wrap(&stack, world, instance);
                         profiles.insert(profile.clone(), linked);
                     }
@@ -564,6 +579,15 @@ impl Image {
                 }
             }
             instances.insert(instance.clone(), LinkedWorld { profiles });
+            mint_specs.insert(
+                instance.clone(),
+                MintSpec {
+                    world: world.clone(),
+                    owner: image_instance.owner.clone(),
+                    factory: deployment.factories.get(world).cloned(),
+                    profiles: LinkedWorld { profiles: host },
+                },
+            );
         }
 
         let ctx = LinkContext {
@@ -600,6 +624,12 @@ impl Image {
         }
         agents.fill(patches.clone());
         agents.fill_instances(instances.clone());
+        agents.fill_minting(Arc::new(Minting {
+            instances: mint_specs,
+            registry: deployment.registry.clone(),
+            services: deployment.services.clone(),
+            root: deployment.root.to_owned(),
+        }));
         let capabilities = self
             .exports
             .iter()
