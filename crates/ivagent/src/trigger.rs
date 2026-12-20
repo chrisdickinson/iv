@@ -31,9 +31,9 @@ pub struct TriggerSpec {
     pub finish: Option<ExportAddress>,
 }
 
-/// A tool of the image's exported world, which is unnamed:
-/// `<profile>[/<tool>]`, a tool being a hook of the profile's patch. Without
-/// one, the patch's only hook.
+/// A tool of the incoming world: the image's exports, which a consumer
+/// instantiates without naming. `./<profile>[/<tool>]`, a tool being a hook
+/// of the profile's patch; without one, the patch's only hook.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExportAddress {
     pub profile: String,
@@ -44,7 +44,13 @@ impl std::str::FromStr for ExportAddress {
     type Err = String;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let segments: Vec<&str> = text.split('/').collect();
+        let form = "`./<profile>[/<tool>]`";
+        let Some(path) = text.strip_prefix("./") else {
+            return Err(format!(
+                "`{text}` isn't an address in the incoming world, {form}"
+            ));
+        };
+        let segments: Vec<&str> = path.split('/').collect();
         if segments.iter().any(|segment| segment.is_empty()) {
             return Err(format!("`{text}` has an empty segment"));
         }
@@ -58,8 +64,18 @@ impl std::str::FromStr for ExportAddress {
                 tool: Some(tool.to_owned()),
             }),
             _ => Err(format!(
-                "`{text}` isn't an address in the image's exports, `<profile>[/<tool>]`"
+                "`{text}` isn't an address in the incoming world, {form}"
             )),
+        }
+    }
+}
+
+impl fmt::Display for ExportAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "./{}", self.profile)?;
+        match &self.tool {
+            Some(tool) => write!(f, "/{tool}"),
+            None => Ok(()),
         }
     }
 }

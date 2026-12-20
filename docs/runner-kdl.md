@@ -126,8 +126,8 @@ of a world) and `interface=`, unset matching anything.
 
 ```kdl
 middleware {
-    intercept "code/cargo" invoke="approve"
-    intercept caller="agent" interface="fs" invoke="truncate"
+    intercept "code/cargo" invoke="./approve"
+    intercept caller="agent" interface="fs" invoke="./truncate"
     background interface="shell" yield_secs=10
 }
 ```
@@ -150,14 +150,15 @@ background interface="shell" yield_secs=10
 
 ## middleware intercept
 
-Calls a profile of the image's `export` (`invoke=`) in place of each tool it selects.
+Calls a profile of the image's `export` (`invoke="./<profile>"`) in place
+of each tool it selects.
 `caller=` narrows it to `"agent"` (a model's calls) or `"patch"` (Call
 Actions and scripts). The patch's `start` hook gets `{world, instance,
 profile, interface, tool, arguments}`; its terminals are `success` (the
 tool's result) and `error`, and a `next` node continues the call.
 
 ```kdl
-intercept world="sandbox" caller="agent" invoke="approve"
+intercept world="sandbox" caller="agent" invoke="./approve"
 ```
 
 ---
@@ -216,9 +217,9 @@ Calls a tool of the image's `export` from the TUI, as a command (`/tidy
 some text`) or with keys, passing the prompt's contents to a hook taking
 `{text}` or an object with one string property.
 
-- `call`: what to call, by address in the image's unnamed world,
-  `<profile>[/<tool>]`: a tool is a hook of the profile's patch, its only
-  hook by default
+- `call`: what to call, by address in the incoming world (the image's
+  `export`), `./<profile>[/<tool>]`: a tool is a hook of the profile's
+  patch, its only hook by default
 - `command`: one word, e.g. `"/tidy"`
 - `keys`: with `ctrl-` or `alt-`, or `f3` to `f24`
 - `into`: where the result goes: `"input"`, `"replace"`, `"send"`, or
@@ -228,7 +229,7 @@ some text`) or with keys, passing the prompt's contents to a hook taking
 
 ```kdl
 trigger tidy {
-    call "tidy"
+    call "./tidy"
     command "/tidy"
     keys "ctrl-alt-t"
     into "replace"

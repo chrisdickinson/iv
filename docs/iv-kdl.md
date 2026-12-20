@@ -25,6 +25,11 @@ import`/`login` a profile (`code/workspace`). Scripts import a profile as
 a profile's rename. runner.kdl's middleware selects with patterns, which
 may write `*` for a segment and leave later ones off.
 
+A consumer that instantiates the image's [`export`](#export) without naming
+it, as runner.kdl's triggers and middleware do, addresses that incoming
+world with `./` in place of an instance: `./<profile>[/<tool>]`, e.g.
+`"./voice/start"`.
+
 ---
 
 ## export
