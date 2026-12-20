@@ -27,12 +27,12 @@ use crate::export::{ExportInstance, ExportWorld};
 use crate::interface::{Interface, Linked, ProfileError, ProfileSpec, Rename, Selection};
 use crate::link::{LinkContext, LinkedWorld, ProviderBinding, Registry};
 use crate::middleware::{Layer, LayerKind, Site, Stack, intercept_input};
-use crate::mint::{FactoryBinding, MintSpec, Minting, Resolve};
+use crate::mint::{FactoryBinding, MintSpec, Minting, ModuleSpec, Resolve};
 use crate::text::ProviderPath;
 use crate::tools::patch::Agents;
 
 /// The image format this build writes and reads.
-pub const FORMAT: u32 = 8;
+pub const FORMAT: u32 = 9;
 
 // MARK: Provider slots
 
@@ -198,6 +198,10 @@ pub struct Image {
     /// Patches the harness writes, by name. Their nodes call tools of
     /// instances and run agents, whose internal patches they embed.
     pub patches: IndexMap<String, PatchSpec>,
+    /// Imported modules, by the world each one's exported world is here:
+    /// an instance of that world is an instance of the module.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub modules: IndexMap<String, Image>,
 }
 
 /// An instance of a world: the world it instantiates, and who owns it,
@@ -207,6 +211,10 @@ pub struct ImageInstance {
     pub world: String,
     #[serde(default, skip_serializing_if = "InstanceOwner::is_export")]
     pub owner: InstanceOwner,
+    /// For an instance of a module's world: the instance passed as each of
+    /// the module's inputs, by input.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub inputs: IndexMap<String, String>,
 }
 
 /// Who owns an instance: where it's declared.
@@ -418,6 +426,11 @@ pub enum LinkProblem {
     UnknownInstance { instance: String },
     #[error("the runner gives world `{world}` a factory, but the image has no such world")]
     UnknownFactory { world: String },
+    #[error("module `{world}`: {}", .failure.problems.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))]
+    Module {
+        world: String,
+        failure: Box<LinkFailure>,
+    },
     #[error(
         "the runner configures profile `{profile}` in instance `{instance}`, whose world doesn't \
          have it"
@@ -485,7 +498,9 @@ impl Image {
             deployment
                 .factories
                 .keys()
-                .filter(|world| !self.worlds.contains_key(*world))
+                .filter(|world| {
+                    !self.worlds.contains_key(*world) && self.module_of(world).is_none()
+                })
                 .map(|world| LinkProblem::UnknownFactory {
                     world: world.clone(),
                 }),
@@ -519,6 +534,44 @@ impl Image {
             })
             .collect();
         let stack = Stack::new(&layers, &agents);
+        // Each module links once, with the runner's config for it, named
+        // `<world>/…`; the importer's middleware wraps only its boundary.
+        let mut modules = IndexMap::new();
+        for (world, module) in &self.modules {
+            let prefixed =
+                |name: &String| name.strip_prefix(&format!("{world}/")).map(str::to_owned);
+            let instances = deployment
+                .instances
+                .iter()
+                .filter_map(|(name, config)| Some((prefixed(name)?, config.clone())))
+                .collect();
+            let factories = deployment
+                .factories
+                .iter()
+                .filter_map(|(name, factory)| Some((prefixed(name)?, factory.clone())))
+                .collect();
+            let services = Services {
+                middleware: Arc::new([]),
+                ..deployment.services.clone()
+            };
+            let linked = module.link(Deployment {
+                registry: deployment.registry,
+                services: &services,
+                providers: deployment.providers,
+                instances: &instances,
+                factories: &factories,
+                root: deployment.root,
+            });
+            match linked {
+                Ok(runtime) => {
+                    modules.insert(world.clone(), runtime.exports);
+                }
+                Err(failure) => problems.push(LinkProblem::Module {
+                    world: world.clone(),
+                    failure: Box::new(failure),
+                }),
+            }
+        }
         let mut instances = IndexMap::new();
         let mut mint_specs = IndexMap::new();
         let mut failed_instances = HashSet::new();
@@ -535,6 +588,59 @@ impl Image {
             let config = deployment.instances.get(instance);
             let mut profiles = IndexMap::new();
             let mut host = IndexMap::new();
+            if self.modules.contains_key(world) {
+                let Some(module) = modules.get(world) else {
+                    failed_instances.insert(instance.as_str());
+                    continue;
+                };
+                for (profile, image_profile) in world_profiles {
+                    let linked = match interfaces.get(image_profile.interface.as_str()) {
+                        None => Err(LinkProblem::MissingInterface {
+                            world: world.clone(),
+                            profile: profile.clone(),
+                            interface: image_profile.interface.clone(),
+                        }),
+                        Some(interface) => link_module_profile(
+                            instance,
+                            profile,
+                            image_profile,
+                            interface,
+                            module,
+                            &deployment,
+                            &agents,
+                        )
+                        .map_err(|source| LinkProblem::Profile {
+                            instance: instance.clone(),
+                            source,
+                        }),
+                    };
+                    match linked {
+                        Ok(mut linked) => {
+                            linked.wrap(&stack, world, instance);
+                            profiles.insert(profile.clone(), linked);
+                        }
+                        Err(problem) => {
+                            problems.push(problem);
+                            failed_instances.insert(instance.as_str());
+                        }
+                    }
+                }
+                instances.insert(instance.clone(), LinkedWorld { profiles });
+                mint_specs.insert(
+                    instance.clone(),
+                    MintSpec {
+                        world: world.clone(),
+                        owner: image_instance.owner.clone(),
+                        factory: None,
+                        profiles: LinkedWorld::default(),
+                        module: Some(ModuleSpec {
+                            world: module.clone(),
+                            inputs: image_instance.inputs.clone(),
+                        }),
+                    },
+                );
+                continue;
+            }
             for (profile, image_profile) in world_profiles {
                 let linked = match interfaces.get(image_profile.interface.as_str()) {
                     None => Err(LinkProblem::MissingInterface {
@@ -586,6 +692,7 @@ impl Image {
                     owner: image_instance.owner.clone(),
                     factory: deployment.factories.get(world).cloned(),
                     profiles: LinkedWorld { profiles: host },
+                    module: None,
                 },
             );
         }
@@ -629,6 +736,7 @@ impl Image {
             registry: deployment.registry.clone(),
             services: deployment.services.clone(),
             root: deployment.root.to_owned(),
+            agents: Arc::downgrade(&agents),
         }));
         let capabilities = self
             .exports
@@ -724,9 +832,20 @@ impl Image {
     /// Returns a problem for each instance the runner configures that the
     /// image doesn't have, and each profile it configures in an instance
     /// whose world doesn't have it.
+    /// The module whose names `name` is qualified with: `<world>/…`.
+    fn module_of(&self, name: &str) -> Option<&str> {
+        let (world, _) = name.split_once('/')?;
+        self.modules
+            .get_key_value(world)
+            .map(|(world, _)| world.as_str())
+    }
+
     fn unknown_config(&self, config: &IndexMap<String, InstanceConfig>) -> Vec<LinkProblem> {
         let mut problems = Vec::new();
         for (instance, instance_config) in config {
+            if self.module_of(instance).is_some() {
+                continue;
+            }
             let Some(image_instance) = self.instances.get(instance) else {
                 problems.push(LinkProblem::UnknownInstance {
                     instance: instance.clone(),
@@ -752,6 +871,35 @@ impl Image {
         }
         problems
     }
+}
+
+/// Links profile `profile` of `instance`, an instance of a module's world:
+/// each of its tools calls the hook it's named after, of the exported
+/// patch, in the module instance the calling frame holds.
+fn link_module_profile(
+    instance: &str,
+    profile: &str,
+    image_profile: &ImageProfile,
+    interface: &Arc<Interface>,
+    module: &Arc<ExportWorld>,
+    deployment: &Deployment<'_>,
+    agents: &Arc<Agents>,
+) -> Result<Linked, ProfileError> {
+    let spec = ProfileSpec {
+        name: profile.to_owned(),
+        interface: interface.clone(),
+        selection: image_profile.selection.clone(),
+        binding: image_profile.binding.clone(),
+        config: json!({}),
+        rename: image_profile.rename.clone(),
+    };
+    let factory = crate::mint::ModuleFactory {
+        instance: instance.to_owned(),
+        profile: profile.to_owned(),
+        module: module.clone(),
+        agents: agents.clone(),
+    };
+    Linked::link(&factory, &spec, deployment.root)
 }
 
 /// Configures `profile` with its instance's `config` and links it to the

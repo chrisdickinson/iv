@@ -13,20 +13,21 @@
 //! implementation of the tool.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use async_trait::async_trait;
 use indexmap::IndexMap;
 use ivcore::schema::Kind;
-use ivcore::{ActionContext, InstanceId, RecordId};
+use ivcore::{ActionContext, InstanceId, NodeId, RecordId};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
 
 use crate::Services;
 use crate::attach::{Remote, Scope};
+use crate::export::{ExportInstance, ExportWorld};
 use crate::image::InstanceOwner;
-use crate::interface::{Linked, ProfileSpec};
+use crate::interface::{Factory, Linked, ProfileSpec, Provided, Request};
 use crate::link::{LinkedWorld, Registry};
 use crate::mcp::{Auth, McpServer, Transport};
 use crate::tools::patch::Agents;
@@ -213,6 +214,16 @@ pub(crate) struct Minting {
     pub(crate) registry: Registry,
     pub(crate) services: Services,
     pub(crate) root: PathBuf,
+    /// The runtime's agents, which hold this.
+    pub(crate) agents: Weak<Agents>,
+}
+
+impl Minting {
+    fn agents(&self) -> anyhow::Result<Arc<Agents>> {
+        self.agents
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("the runtime is gone"))
+    }
 }
 
 pub(crate) struct MintSpec {
@@ -222,6 +233,15 @@ pub(crate) struct MintSpec {
     /// The instance's profiles, linked on the host and configured by the
     /// runner, before any resolving or middleware.
     pub(crate) profiles: LinkedWorld,
+    /// For an instance of an imported module's world: the module.
+    pub(crate) module: Option<ModuleSpec>,
+}
+
+/// An imported module, and what an instance of it is passed.
+pub(crate) struct ModuleSpec {
+    pub(crate) world: Arc<ExportWorld>,
+    /// The instance passed as each of the module's inputs, by input.
+    pub(crate) inputs: IndexMap<String, String>,
 }
 
 /// The instances one owner holds, minted on first use.
@@ -298,17 +318,36 @@ impl Mint {
         &self.minting.instances[&self.name]
     }
 
-    /// Returns the minted instance, minting it if it isn't yet.
-    pub(crate) async fn minted(&self, agents: &Arc<Agents>) -> anyhow::Result<Arc<Minted>> {
+    /// Returns the minted instance, minting it if it isn't yet, for the
+    /// call `ctx`.
+    pub(crate) async fn minted(&self, ctx: &ActionContext) -> anyhow::Result<Arc<Minted>> {
         self.cell
-            .get_or_try_init(|| async { self.mint(agents).await.map(Arc::new) })
+            .get_or_try_init(|| async { self.mint(ctx).await.map(Arc::new) })
             .await
             .cloned()
     }
 
-    async fn mint(&self, agents: &Arc<Agents>) -> anyhow::Result<Minted> {
+    async fn mint(&self, ctx: &ActionContext) -> anyhow::Result<Minted> {
         let spec = self.spec();
+        let agents = &self.minting.agents()?;
         let id = InstanceId::generate();
+        if let Some(module) = &spec.module {
+            // Its inputs are the instances the calling frame holds.
+            let mut inputs = IndexMap::new();
+            for (input, instance) in &module.inputs {
+                inputs.insert(input.clone(), agents.mint(ctx.root, instance)?);
+            }
+            let export = module.world.instantiate_passing(&ctx.harness, inputs);
+            tracing::debug!(instance = %self.name, id = %export.id(), "instantiated a module");
+            return Ok(Minted {
+                id: export.id(),
+                handle: Value::Null,
+                factory: None,
+                profiles: IndexMap::new(),
+                export: Some(export),
+                _permit: None,
+            });
+        }
         let Some(binding) = &spec.factory else {
             tracing::debug!(instance = %self.name, %id, "minted on the host");
             return Ok(Minted {
@@ -316,6 +355,7 @@ impl Mint {
                 handle: Value::Null,
                 factory: None,
                 profiles: IndexMap::new(),
+                export: None,
                 _permit: None,
             });
         };
@@ -337,6 +377,7 @@ impl Mint {
             handle,
             factory: Some(factory.clone()),
             profiles: IndexMap::new(),
+            export: None,
             _permit: permit,
         };
         let servers = factory.ready(id, &minted.handle).await?;
@@ -426,11 +467,16 @@ pub(crate) struct Minted {
     handle: Value,
     factory: Option<Arc<dyn InstanceFactory>>,
     profiles: IndexMap<String, Linked>,
+    /// An instance of an imported module.
+    export: Option<Arc<ExportInstance>>,
     _permit: Option<OwnedSemaphorePermit>,
 }
 
 impl Drop for Minted {
     fn drop(&mut self) {
+        if let Some(export) = self.export.take() {
+            export.dispose();
+        }
         let Some(factory) = self.factory.take() else {
             return;
         };
@@ -471,7 +517,7 @@ pub(crate) struct Resolve {
 impl ToolImpl for Resolve {
     async fn invoke(&self, ctx: &ActionContext, arguments: Value) -> anyhow::Result<Value> {
         let mint = self.agents.mint(ctx.root, &self.instance)?;
-        let minted = mint.minted(&self.agents).await?;
+        let minted = mint.minted(ctx).await?;
         let Some(linked) = minted.profiles.get(&self.profile) else {
             return self.host.invoke(ctx, arguments).await;
         };
@@ -512,5 +558,65 @@ impl Agents {
             Some(mint) => mint,
             None => self.detached()?.get(instance),
         }
+    }
+}
+
+/// Implements a profile of an instance of an imported module's world: each
+/// tool calls the hook it's named after, of the profile's patch, in the
+/// module instance the calling frame holds.
+pub(crate) struct ModuleFactory {
+    pub(crate) instance: String,
+    pub(crate) profile: String,
+    pub(crate) module: Arc<ExportWorld>,
+    pub(crate) agents: Arc<Agents>,
+}
+
+impl Factory for ModuleFactory {
+    fn provide(&self, request: &Request<'_>) -> anyhow::Result<Vec<Provided>> {
+        let patch =
+            self.module.profiles().get(&self.profile).ok_or_else(|| {
+                anyhow::anyhow!("the module exports no profile `{}`", self.profile)
+            })?;
+        Ok(request
+            .tools
+            .iter()
+            .filter_map(|tool| {
+                let hook = NodeId::from(*tool);
+                let parameters = patch.hook(&hook)?.clone();
+                Some(Provided {
+                    name: (*tool).to_owned(),
+                    parameters,
+                    returns: crate::agent::returns(),
+                    implementation: Arc::new(ModuleTool {
+                        instance: self.instance.clone(),
+                        profile: self.profile.clone(),
+                        hook,
+                        agents: self.agents.clone(),
+                    }),
+                })
+            })
+            .collect())
+    }
+}
+
+struct ModuleTool {
+    instance: String,
+    profile: String,
+    hook: NodeId,
+    agents: Arc<Agents>,
+}
+
+#[async_trait]
+impl ToolImpl for ModuleTool {
+    async fn invoke(&self, ctx: &ActionContext, arguments: Value) -> anyhow::Result<Value> {
+        let mint = self.agents.mint(ctx.root, &self.instance)?;
+        let minted = mint.minted(ctx).await?;
+        let export = minted.export.clone().ok_or_else(|| {
+            anyhow::anyhow!("instance `{}` isn't an instance of a module", self.instance)
+        })?;
+        let depth = self.agents.frame(ctx.root).depth;
+        export
+            .call_nested(ctx, &self.profile, self.hook.clone(), arguments, depth)
+            .await
     }
 }

@@ -356,21 +356,32 @@ pub(crate) async fn call(
     arguments: Value,
     agents: Option<&Arc<Agents>>,
 ) -> anyhow::Result<Value> {
-    let frame = match agents {
-        None => None,
-        Some(agents) => {
-            let mut frame = agents.frame(ctx.root);
-            frame.depth += 1;
-            frame.locals = agents.locals();
-            anyhow::ensure!(
-                frame.depth <= MAX_DEPTH,
-                "`{}` would run {} patches deep; the limit is {MAX_DEPTH}",
-                patch.name(),
-                frame.depth
-            );
-            Some((agents, frame))
-        }
-    };
+    let frame = agents.map(|agents| {
+        let mut frame = agents.frame(ctx.root);
+        frame.depth += 1;
+        frame.locals = agents.locals();
+        (agents, frame)
+    });
+    call_framed(ctx, patch, hook, arguments, frame).await
+}
+
+/// Calls `hook` of `patch` from the tool call `ctx`, as [`call`] does,
+/// under `frame` of its agents.
+pub(crate) async fn call_framed(
+    ctx: &ActionContext,
+    patch: &Arc<Patch>,
+    hook: NodeId,
+    arguments: Value,
+    frame: Option<(&Arc<Agents>, Frame)>,
+) -> anyhow::Result<Value> {
+    if let Some((_, frame)) = &frame {
+        anyhow::ensure!(
+            frame.depth <= MAX_DEPTH,
+            "`{}` would run {} patches deep; the limit is {MAX_DEPTH}",
+            patch.name(),
+            frame.depth
+        );
+    }
     let options = CallOptions {
         session: None,
         caller: Some(format!("tool:{}", ctx.record)),

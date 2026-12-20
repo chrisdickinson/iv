@@ -66,6 +66,8 @@ have different roots. Children: [`profile`](#instance-profile) and
 [`implement`](#instance-implement). Unconfigured profiles get their
 defaults, e.g. `root` is the runner's root.
 
+An imported module's instances are named `<import>/<instance>`.
+
 ```kdl
 instance code {
     profile deps {
@@ -240,7 +242,8 @@ trigger tidy {
 Gives one of the image's worlds a [**Factory**](../taxonomy.md#factory),
 which mints its [**Instances**](../taxonomy.md#instance) when they're first
 used and disposes of them when their owner ends. A world without one is
-minted on the runner's host. `max` caps how many of its instances are alive
+minted on the runner's host. An imported module's worlds are named
+`<import>/<world>`. `max` caps how many of its instances are alive
 at once; past it, a use waits for one to be disposed.
 
 `factory "local"` copies `seed` (relative to the root; an empty directory
