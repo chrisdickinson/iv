@@ -1039,8 +1039,9 @@ impl Source<'_> {
                 return Err(self.error(
                     child,
                     format!(
-                        "trigger `{name}`: a trigger calls a tool of the image's `export` by \
-                         address, `call \"<profile>[/<tool>]\"`, in place of `{key}`"
+                        "trigger `{name}`: a trigger calls a tool of the incoming world (the \
+                         image's `export`) by address, `call \"./<profile>[/<tool>]\"`, in \
+                         place of `{key}`"
                     ),
                 ));
             }
@@ -1090,7 +1091,7 @@ impl Source<'_> {
             None => {
                 return Err(self.error(
                     node,
-                    format!("trigger `{name}` is missing `call \"<profile>[/<tool>]\"`"),
+                    format!("trigger `{name}` is missing `call \"./<profile>[/<tool>]\"`"),
                 ));
             }
         };
@@ -1659,9 +1660,26 @@ impl Source<'_> {
                         yield_after: Duration::from_secs_f64(secs),
                     }
                 } else {
-                    LayerKind::Patch(get("invoke")?.ok_or_else(|| {
-                        self.error(child, "`intercept` needs `invoke=`, the patch it calls")
-                    })?)
+                    let invoke = get("invoke")?.ok_or_else(|| {
+                        self.error(
+                            child,
+                            "`intercept` needs `invoke=\"./<profile>\"`, the exported profile \
+                             whose patch it calls",
+                        )
+                    })?;
+                    let address = invoke
+                        .parse::<ExportAddress>()
+                        .map_err(|error| self.error(child, format!("`invoke=`: {error}")))?;
+                    if address.tool.is_some() {
+                        return Err(self.error(
+                            child,
+                            format!(
+                                "`invoke=\"{invoke}\"` names a profile, `./<profile>`: its \
+                                 patch's `start` hook takes the call"
+                            ),
+                        ));
+                    }
+                    LayerKind::Patch(address.profile)
                 };
                 Ok(Layer {
                     only: Selector {

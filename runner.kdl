@@ -108,7 +108,7 @@ provider main {
 
 // A trigger calls a tool of the image's `export` from the TUI: as a command
 // (`/tidy some text`) or with keys, which pass the prompt's contents. `call`
-// names it by address in that unnamed world, `<profile>[/<tool>]`; a tool
+// names it by address in that incoming world, `./<profile>[/<tool>]`; a tool
 // is a hook of the profile's patch, its only hook if left off. The hook
 // takes `{text}`, or an object with one string property. `into` says where the result
 // goes: "input" (the prompt, at the cursor), "replace" (the prompt, in place
@@ -122,7 +122,7 @@ provider main {
 // TUI uses; F1 lists triggers.
 //
 // trigger tidy {
-//     call "tidy"
+//     call "./tidy"
 //     command "/tidy"
 //     keys "ctrl-alt-t"
 //     into "replace"
@@ -137,11 +137,11 @@ implement voice {
 }
 
 trigger voice {
-    call "voice"
+    call "./voice"
     command "/voice"
     keys "alt-v"
     into "input"
-    finish "voice_stop"
+    finish "./voice_stop"
 }
 
 // An MCP server can implement an interface in place of the built-in one, in
@@ -168,7 +168,8 @@ trigger voice {
 // `<instance>/<profile>/<tool>` with `*` for any segment and later segments
 // optional (`"code"` is every tool of `code`), and by `world=` (every
 // instance of a world), `interface=` and `caller=` ("agent" or "patch"),
-// unset matching anything, and `invoke=`s a profile of the image's `export` in place of the tool (see iv.kdl's
+// unset matching anything, and `invoke=`s a profile of the image's `export`,
+// `./<profile>`, in place of the tool (see iv.kdl's
 // `approve`). They wrap in the order listed, outermost first. Whatever the
 // patch's `success` gets must satisfy the tool's declared `returns`.
 //
@@ -179,7 +180,7 @@ trigger voice {
 // `background` covering a tool wins.
 //
 // middleware {
-//     intercept "code/cargo" invoke="approve"
-//     intercept caller="agent" interface="fs" invoke="truncate"
+//     intercept "code/cargo" invoke="./approve"
+//     intercept caller="agent" interface="fs" invoke="./truncate"
 //     background interface="shell" yield_secs=10
 // }

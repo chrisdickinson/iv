@@ -270,7 +270,7 @@ patch researcher {
 // }
 //
 // A patch can stand in for tools: runner.kdl's `middleware { intercept
-// invoke="approve" … }` calls it in place of each tool it selects. Its
+// invoke="./approve" … }` calls it in place of each tool it selects. Its
 // `start` hook gets the call, with `tool` its address (`code/cargo/run`);
 // `next` continues it (with changed `arguments`,
 // if its input has them); whatever reaches `success` is the tool's result,
@@ -318,7 +318,7 @@ patch researcher {
 // A script can continue the call too, with `next` from `iv:middleware`:
 // `next(args)` calls the intercepted tool with `args`, `next()` with the
 // original arguments, and `invocation()` returns the call as `start` got it. This one shortens long results; runner.kdl's `intercept caller="agent" interface="fs"
-// invoke="truncate"` would apply it to what models read, while patches still
+// invoke="./truncate"` would apply it to what models read, while patches still
 // get whole files.
 //
 // patch truncate {

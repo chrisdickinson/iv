@@ -117,7 +117,8 @@ pub struct Layer {
 
 #[derive(Clone)]
 pub enum LayerKind {
-    /// Calls a profile of the image's exports, by name, which
+    /// Calls a profile of the image's exports (`./<profile>` in
+    /// runner.kdl), by name, which
     /// [`Image::link`](crate::Image::link) resolves to its patch.
     Patch(String),
     Custom(Arc<dyn Middleware>),
