@@ -12,9 +12,11 @@ use ivcore::{
 use ivllm::ToolDefinition;
 use serde_json::{Value, json};
 
+use crate::export::ExportInstance;
 use crate::interface::{Factory, Provided, Request};
 use crate::link::LinkedWorld;
 use crate::middleware::Pending;
+use crate::mint::{Minting, Mints};
 use crate::world::{Tool, ToolImpl, ToolProfile};
 
 /// How deep patches may call patches through their tools, counting the
@@ -110,12 +112,24 @@ fn single(
 pub struct Agents {
     /// The schema of each patch's hooks, by patch and hook.
     hooks: IndexMap<String, IndexMap<String, Schema>>,
+    /// The image's exported world: each profile's patch, by profile.
+    exports: IndexMap<String, String>,
     patches: OnceLock<IndexMap<String, Arc<Patch>>>,
     /// The linked world instances, for tools that run code against one.
     instances: OnceLock<IndexMap<String, LinkedWorld>>,
+    /// What instances are minted from, once linked.
+    minting: OnceLock<Arc<Minting>>,
+    /// The instances calls outside an export instance use, minted once.
+    detached: OnceLock<Arc<Mints>>,
     /// What each running root frame inherited from the call that started
     /// it, by its root frame.
     frames: Mutex<HashMap<RecordId, Frame>>,
+}
+
+impl std::fmt::Debug for Agents {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Agents").finish_non_exhaustive()
+    }
 }
 
 /// What a root frame inherits from the tool call that started it.
@@ -125,6 +139,12 @@ pub(crate) struct Frame {
     pub(crate) depth: usize,
     /// The intercepted calls it's inside, innermost last.
     pub(crate) intercepts: Vec<Arc<Pending>>,
+    /// The instance of the exported world its calls into `./` reach: the
+    /// one a consumer called into, inherited below.
+    pub(crate) export: Option<Arc<ExportInstance>>,
+    /// The instances its patch entry owns, minted on first use; everything
+    /// it runs, and its jobs, share them. A patch it calls gets its own.
+    pub(crate) locals: Option<Arc<Mints>>,
 }
 
 impl Default for Frame {
@@ -132,6 +152,8 @@ impl Default for Frame {
         Self {
             depth: 1,
             intercepts: Vec::new(),
+            export: None,
+            locals: None,
         }
     }
 }
@@ -141,10 +163,36 @@ impl Agents {
     pub fn new(hooks: IndexMap<String, IndexMap<String, Schema>>) -> Self {
         Self {
             hooks,
+            exports: IndexMap::new(),
             patches: OnceLock::new(),
             instances: OnceLock::new(),
+            minting: OnceLock::new(),
+            detached: OnceLock::new(),
             frames: Mutex::default(),
         }
+    }
+
+    /// Names the image's exported world: each profile's patch, by profile.
+    pub fn exporting(mut self, exports: IndexMap<String, String>) -> Self {
+        self.exports = exports;
+        self
+    }
+
+    /// The exported world's profiles, each with its patch's hooks: the
+    /// tools of `iv:./<profile>`.
+    pub fn exports(&self) -> impl Iterator<Item = (&str, &IndexMap<String, Schema>)> {
+        self.exports
+            .iter()
+            .filter_map(|(profile, patch)| Some((profile.as_str(), self.hooks.get(patch)?)))
+    }
+
+    /// Returns the patch of exported profile `profile`.
+    pub(crate) fn exported(&self, profile: &str) -> anyhow::Result<Arc<Patch>> {
+        let patch = self
+            .exports
+            .get(profile)
+            .ok_or_else(|| anyhow::anyhow!("the image exports no profile `{profile}`"))?;
+        self.patch(patch)
     }
 
     /// Fills the table of patches. Later calls are ignored.
@@ -155,6 +203,33 @@ impl Agents {
     /// Fills the table of linked instances. Later calls are ignored.
     pub fn fill_instances(&self, instances: IndexMap<String, LinkedWorld>) {
         let _ = self.instances.set(instances);
+    }
+
+    /// Fills what instances are minted from. Later calls are ignored.
+    pub(crate) fn fill_minting(&self, minting: Arc<Minting>) {
+        let _ = self.detached.set(Mints::new(minting.clone()));
+        let _ = self.minting.set(minting);
+    }
+
+    pub(crate) fn minting(&self) -> anyhow::Result<&Arc<Minting>> {
+        self.minting
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("instances aren't linked"))
+    }
+
+    /// The instances calls outside an export instance use.
+    pub(crate) fn detached(&self) -> anyhow::Result<&Arc<Mints>> {
+        self.detached
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("instances aren't linked"))
+    }
+
+    /// Returns a new set of instances for an entry into a patch, once
+    /// instances are linked.
+    pub(crate) fn locals(&self) -> Option<Arc<Mints>> {
+        self.minting
+            .get()
+            .map(|minting| Mints::new(minting.clone()))
     }
 
     /// Returns the linked instance `name`, once instances are linked.
@@ -186,8 +261,24 @@ impl Agents {
 
     /// Records what `root` inherits until the guard drops.
     pub(crate) fn enter(&self, root: RecordId, frame: Frame) -> FrameGuard<'_> {
-        self.frames().insert(root, frame);
+        self.record(root, frame);
         FrameGuard { agents: self, root }
+    }
+
+    /// Records what `root` inherits; an export instance it's bound to runs
+    /// it until it's forgotten.
+    fn record(&self, root: RecordId, frame: Frame) {
+        if let Some(export) = &frame.export {
+            export.track(root);
+        }
+        self.frames().insert(root, frame);
+    }
+
+    fn forget(&self, root: RecordId) {
+        let frame = self.frames().remove(&root);
+        if let Some(export) = frame.and_then(|frame| frame.export) {
+            export.untrack(root);
+        }
     }
 }
 
@@ -201,7 +292,7 @@ pub(crate) struct HeldFrame {
 impl Agents {
     /// Records what `root` inherits until the returned value drops.
     pub(crate) fn hold(self: &Arc<Self>, root: RecordId, frame: Frame) -> HeldFrame {
-        self.frames().insert(root, frame);
+        self.record(root, frame);
         HeldFrame {
             agents: self.clone(),
             root,
@@ -211,7 +302,7 @@ impl Agents {
 
 impl Drop for HeldFrame {
     fn drop(&mut self) {
-        self.agents.frames().remove(&self.root);
+        self.agents.forget(self.root);
     }
 }
 
@@ -223,7 +314,7 @@ pub(crate) struct FrameGuard<'a> {
 
 impl Drop for FrameGuard<'_> {
     fn drop(&mut self) {
-        self.agents.frames().remove(&self.root);
+        self.agents.forget(self.root);
     }
 }
 
@@ -244,43 +335,64 @@ struct PatchTool {
 #[async_trait]
 impl ToolImpl for PatchTool {
     async fn invoke(&self, ctx: &ActionContext, arguments: Value) -> anyhow::Result<Value> {
-        let (patch, frame) = match &self.target {
-            Target::Patch(patch) => (patch.clone(), None),
-            Target::Named { agents, patch } => {
-                let mut frame = agents.frame(ctx.root);
-                frame.depth += 1;
-                anyhow::ensure!(
-                    frame.depth <= MAX_DEPTH,
-                    "`{patch}` would run {} patches deep; the limit is {MAX_DEPTH}",
-                    frame.depth
-                );
-                (agents.patch(patch)?, Some((agents, frame)))
-            }
-        };
         let hook = self.hook.clone();
-        let options = CallOptions {
-            session: None,
-            caller: Some(format!("tool:{}", ctx.record)),
-        };
-        let call = ctx.harness.call(&patch, hook, arguments, options)?;
-        let _frame = frame.map(|(agents, frame)| agents.enter(call.root, frame));
-        // Root frames are independent of their callers. Propagate
-        // cancellation ourselves, so an abandoned tool call does not leave
-        // its patch running.
-        let guard = CancelOnDrop::new(&ctx.harness, call.root);
-        let outcome = call.outcome().await;
-        guard.disarm();
-        match outcome {
-            CallOutcome::Returned { terminal, data } => {
-                Ok(json!({"terminal": terminal, "output": data}))
+        match &self.target {
+            Target::Patch(patch) => call(ctx, patch, hook, arguments, None).await,
+            Target::Named { agents, patch } => {
+                let patch = agents.patch(patch)?;
+                call(ctx, &patch, hook, arguments, Some(agents)).await
             }
-            CallOutcome::Exhausted => anyhow::bail!(
-                "`{}` ended without reaching a terminal action",
-                patch.name()
-            ),
-            CallOutcome::Cancelled => anyhow::bail!("`{}` was cancelled", patch.name()),
-            CallOutcome::Failed { action, error } => anyhow::bail!("`{action}` failed: {error}"),
         }
+    }
+}
+
+/// Calls `hook` of `patch` from the tool call `ctx`, returning `{terminal,
+/// output}`. With `agents`, the call is a frame deeper than its caller's and
+/// inherits the rest of it.
+pub(crate) async fn call(
+    ctx: &ActionContext,
+    patch: &Arc<Patch>,
+    hook: NodeId,
+    arguments: Value,
+    agents: Option<&Arc<Agents>>,
+) -> anyhow::Result<Value> {
+    let frame = match agents {
+        None => None,
+        Some(agents) => {
+            let mut frame = agents.frame(ctx.root);
+            frame.depth += 1;
+            frame.locals = agents.locals();
+            anyhow::ensure!(
+                frame.depth <= MAX_DEPTH,
+                "`{}` would run {} patches deep; the limit is {MAX_DEPTH}",
+                patch.name(),
+                frame.depth
+            );
+            Some((agents, frame))
+        }
+    };
+    let options = CallOptions {
+        session: None,
+        caller: Some(format!("tool:{}", ctx.record)),
+    };
+    let call = ctx.harness.call(patch, hook, arguments, options)?;
+    let _frame = frame.map(|(agents, frame)| agents.enter(call.root, frame));
+    // Root frames are independent of their callers. Propagate
+    // cancellation ourselves, so an abandoned tool call does not leave
+    // its patch running.
+    let guard = CancelOnDrop::new(&ctx.harness, call.root);
+    let outcome = call.outcome().await;
+    guard.disarm();
+    match outcome {
+        CallOutcome::Returned { terminal, data } => {
+            Ok(json!({"terminal": terminal, "output": data}))
+        }
+        CallOutcome::Exhausted => anyhow::bail!(
+            "`{}` ended without reaching a terminal action",
+            patch.name()
+        ),
+        CallOutcome::Cancelled => anyhow::bail!("`{}` was cancelled", patch.name()),
+        CallOutcome::Failed { action, error } => anyhow::bail!("`{action}` failed: {error}"),
     }
 }
 

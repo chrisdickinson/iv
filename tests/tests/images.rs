@@ -62,6 +62,7 @@ async fn call(capabilities: &[Capability], provider: Arc<ScriptedProvider>) -> C
             services: &services,
             providers: &providers,
             instances: &IndexMap::new(),
+            factories: &IndexMap::new(),
             root: &scratch("images"),
         })
         .unwrap();
@@ -71,7 +72,7 @@ async fn call(capabilities: &[Capability], provider: Arc<ScriptedProvider>) -> C
     });
     ivcore::spawn(None)
         .call(
-            &runtime.patches["looker"],
+            &runtime.exports.profiles()["looker"],
             START,
             input,
             CallOptions::default(),

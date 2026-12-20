@@ -1,0 +1,516 @@
+//! Minting instances of worlds.
+//!
+//! Where an instance is declared says who owns it: a patch's are minted per
+//! entry into the patch, the image's per instance of its exported world,
+//! and an `input` is passed in by whoever instantiates the image. Each is
+//! minted on first use, by its world's factory if the runner gives it one,
+//! and disposed when its owner ends. Without a factory an instance is the
+//! runner's host: its tools are the ones linked with the image.
+//!
+//! Tools resolve their instance when they're called, through the calling
+//! frame (see [`crate::tools::patch::Frame`]): linking wraps each instance
+//! tool in [`Resolve`], which finds the minted instance and calls its
+//! implementation of the tool.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use indexmap::IndexMap;
+use ivcore::schema::Kind;
+use ivcore::{ActionContext, InstanceId, RecordId};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
+
+use crate::Services;
+use crate::attach::{Remote, Scope};
+use crate::image::InstanceOwner;
+use crate::interface::{Linked, ProfileSpec};
+use crate::link::{LinkedWorld, Registry};
+use crate::mcp::{Auth, McpServer, Transport};
+use crate::tools::patch::Agents;
+use crate::world::ToolImpl;
+
+// MARK: Factories
+
+/// Makes instances of a world: the prelude's `factory` interface.
+#[async_trait]
+pub trait InstanceFactory: Send + Sync {
+    /// Says what it is, for messages.
+    fn describe(&self) -> String;
+
+    /// Starts making instance `instance` of `world`, returning a handle the
+    /// harness passes back.
+    async fn request(&self, instance: InstanceId, world: &str) -> anyhow::Result<Value>;
+
+    /// Waits until the instance can be reached, returning how to reach each
+    /// profile, by profile name or `*` for every one: `{url}` or `{command}`
+    /// for an MCP server, or `{config}` to run the profile's built-in
+    /// implementation on the host with that config.
+    async fn ready(&self, instance: InstanceId, handle: &Value) -> anyhow::Result<Value>;
+
+    /// Releases the instance. Disposing twice is harmless.
+    async fn dispose(&self, instance: InstanceId, handle: &Value) -> anyhow::Result<()>;
+}
+
+/// A runner's factory for a world, and how many instances it may hold at
+/// once.
+#[derive(Clone)]
+pub struct FactoryBinding {
+    pub factory: Arc<dyn InstanceFactory>,
+    /// Holds a permit per live instance, for a world with `max`.
+    pub limit: Option<Arc<Semaphore>>,
+}
+
+impl FactoryBinding {
+    pub fn new(factory: Arc<dyn InstanceFactory>, max: Option<usize>) -> Self {
+        Self {
+            factory,
+            limit: max.map(|max| Arc::new(Semaphore::new(max))),
+        }
+    }
+}
+
+impl std::fmt::Debug for FactoryBinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FactoryBinding")
+            .field("factory", &self.factory.describe())
+            .field(
+                "max",
+                &self.limit.as_ref().map(|limit| limit.available_permits()),
+            )
+            .finish()
+    }
+}
+
+/// A factory an MCP server implements.
+pub struct RemoteFactory {
+    pub remote: Arc<dyn Remote>,
+}
+
+impl RemoteFactory {
+    async fn call(&self, tool: &str, arguments: Value) -> anyhow::Result<Value> {
+        let connection = self.remote.connect(&Scope::Runner).await?;
+        connection.call(tool, arguments).await
+    }
+}
+
+#[async_trait]
+impl InstanceFactory for RemoteFactory {
+    fn describe(&self) -> String {
+        self.remote.describe()
+    }
+
+    async fn request(&self, instance: InstanceId, world: &str) -> anyhow::Result<Value> {
+        let result = self
+            .call("request", json!({"instance": instance, "world": world}))
+            .await?;
+        Ok(result.get("handle").cloned().unwrap_or(Value::Null))
+    }
+
+    async fn ready(&self, instance: InstanceId, handle: &Value) -> anyhow::Result<Value> {
+        let result = self
+            .call("ready", json!({"instance": instance, "handle": handle}))
+            .await?;
+        Ok(result.get("servers").cloned().unwrap_or(Value::Null))
+    }
+
+    async fn dispose(&self, instance: InstanceId, handle: &Value) -> anyhow::Result<()> {
+        self.call("dispose", json!({"instance": instance, "handle": handle}))
+            .await?;
+        Ok(())
+    }
+}
+
+/// The built-in factory: each instance is a directory on the host, a copy
+/// of `seed` (or empty), under `dir`, and its profiles run on the host with
+/// `root` there.
+pub struct LocalFactory {
+    pub seed: Option<PathBuf>,
+    /// Where instances' directories go.
+    pub dir: PathBuf,
+}
+
+impl LocalFactory {
+    fn path(&self, instance: InstanceId) -> PathBuf {
+        self.dir.join(instance.to_string())
+    }
+}
+
+#[async_trait]
+impl InstanceFactory for LocalFactory {
+    fn describe(&self) -> String {
+        match &self.seed {
+            Some(seed) => format!("local copies of {}", seed.display()),
+            None => "local directories".to_owned(),
+        }
+    }
+
+    async fn request(&self, instance: InstanceId, _world: &str) -> anyhow::Result<Value> {
+        let path = self.path(instance);
+        let seed = self.seed.clone();
+        let target = path.clone();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            match seed {
+                Some(seed) => copy(&seed, &target),
+                None => Ok(std::fs::create_dir(&target)?),
+            }
+        })
+        .await??;
+        Ok(json!({"dir": path}))
+    }
+
+    async fn ready(&self, _instance: InstanceId, handle: &Value) -> anyhow::Result<Value> {
+        Ok(json!({"*": {"config": {"root": handle["dir"]}}}))
+    }
+
+    async fn dispose(&self, instance: InstanceId, _handle: &Value) -> anyhow::Result<()> {
+        let path = self.path(instance);
+        tokio::task::spawn_blocking(move || match std::fs::remove_dir_all(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        })
+        .await??;
+        Ok(())
+    }
+}
+
+/// Copies directory `from` to `to`: a clone where the filesystem makes one
+/// (APFS), else file by file.
+fn copy(from: &std::path::Path, to: &std::path::Path) -> anyhow::Result<()> {
+    if cfg!(target_os = "macos") {
+        let status = std::process::Command::new("cp")
+            .arg("-Rc")
+            .arg(from)
+            .arg(to)
+            .status()?;
+        anyhow::ensure!(status.success(), "copying {} failed", from.display());
+        return Ok(());
+    }
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
+// MARK: Minting
+
+/// What a runtime mints its instances from: each instance's world, owner,
+/// and profiles as linked, and its world's factory.
+pub(crate) struct Minting {
+    pub(crate) instances: IndexMap<String, MintSpec>,
+    pub(crate) registry: Registry,
+    pub(crate) services: Services,
+    pub(crate) root: PathBuf,
+}
+
+pub(crate) struct MintSpec {
+    pub(crate) world: String,
+    pub(crate) owner: InstanceOwner,
+    pub(crate) factory: Option<FactoryBinding>,
+    /// The instance's profiles, linked on the host and configured by the
+    /// runner, before any resolving or middleware.
+    pub(crate) profiles: LinkedWorld,
+}
+
+/// The instances one owner holds, minted on first use.
+pub struct Mints {
+    minting: Arc<Minting>,
+    cells: Mutex<IndexMap<String, Arc<Mint>>>,
+}
+
+impl Mints {
+    pub(crate) fn new(minting: Arc<Minting>) -> Arc<Self> {
+        Arc::new(Self {
+            minting,
+            cells: Mutex::default(),
+        })
+    }
+
+    /// Returns instance `name`, unminted until first used.
+    pub(crate) fn get(&self, name: &str) -> anyhow::Result<Arc<Mint>> {
+        let mut cells = self.cells.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(mint) = cells.get(name) {
+            return Ok(mint.clone());
+        }
+        let mint = Mint::new(&self.minting, name)?;
+        cells.insert(name.to_owned(), mint.clone());
+        Ok(mint)
+    }
+}
+
+/// An instance, minted when first used.
+pub struct Mint {
+    minting: Arc<Minting>,
+    name: String,
+    cell: OnceCell<Arc<Minted>>,
+}
+
+impl std::fmt::Debug for Mint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Mint")
+            .field("name", &self.name)
+            .field("minted", &self.cell.get().map(|minted| minted.id))
+            .finish()
+    }
+}
+
+impl Mint {
+    pub(crate) fn new(minting: &Arc<Minting>, name: &str) -> anyhow::Result<Arc<Self>> {
+        anyhow::ensure!(
+            minting.instances.contains_key(name),
+            "the image has no instance `{name}`"
+        );
+        Ok(Arc::new(Self {
+            minting: minting.clone(),
+            name: name.to_owned(),
+            cell: OnceCell::new(),
+        }))
+    }
+
+    /// The instance's name in the image.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The world it instantiates.
+    pub fn world(&self) -> &str {
+        &self.spec().world
+    }
+
+    /// Its id, once it's minted.
+    pub fn id(&self) -> Option<InstanceId> {
+        self.cell.get().map(|minted| minted.id)
+    }
+
+    fn spec(&self) -> &MintSpec {
+        &self.minting.instances[&self.name]
+    }
+
+    /// Returns the minted instance, minting it if it isn't yet.
+    pub(crate) async fn minted(&self, agents: &Arc<Agents>) -> anyhow::Result<Arc<Minted>> {
+        self.cell
+            .get_or_try_init(|| async { self.mint(agents).await.map(Arc::new) })
+            .await
+            .cloned()
+    }
+
+    async fn mint(&self, agents: &Arc<Agents>) -> anyhow::Result<Minted> {
+        let spec = self.spec();
+        let id = InstanceId::generate();
+        let Some(binding) = &spec.factory else {
+            tracing::debug!(instance = %self.name, %id, "minted on the host");
+            return Ok(Minted {
+                id,
+                handle: Value::Null,
+                factory: None,
+                profiles: IndexMap::new(),
+                _permit: None,
+            });
+        };
+        let permit = match &binding.limit {
+            Some(limit) => Some(limit.clone().acquire_owned().await?),
+            None => None,
+        };
+        let factory = &binding.factory;
+        let handle = factory.request(id, &spec.world).await.map_err(|error| {
+            anyhow::anyhow!(
+                "{} couldn't make instance `{}`: {error:#}",
+                factory.describe(),
+                self.name
+            )
+        })?;
+        // Disposed if anything below fails.
+        let mut minted = Minted {
+            id,
+            handle,
+            factory: Some(factory.clone()),
+            profiles: IndexMap::new(),
+            _permit: permit,
+        };
+        let servers = factory.ready(id, &minted.handle).await?;
+        for (name, linked) in &spec.profiles.profiles {
+            let server = servers.get(name.as_str()).or_else(|| servers.get("*"));
+            let Some(server) = server else {
+                anyhow::bail!(
+                    "{} made instance `{}` without saying how to reach profile `{name}`",
+                    factory.describe(),
+                    self.name
+                );
+            };
+            let relinked = self
+                .relink(linked.spec(), server, agents)
+                .map_err(|error| {
+                    anyhow::anyhow!("instance `{}` profile `{name}`: {error:#}", self.name)
+                })?;
+            minted.profiles.insert(name.clone(), relinked);
+        }
+        tracing::debug!(instance = %self.name, %id, "minted by {}", factory.describe());
+        Ok(minted)
+    }
+
+    /// Links `spec` to what `server` says reaches it.
+    fn relink(
+        &self,
+        spec: &ProfileSpec,
+        server: &Value,
+        agents: &Arc<Agents>,
+    ) -> anyhow::Result<Linked> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "snake_case", deny_unknown_fields)]
+        enum Server {
+            Url(String),
+            Command(Vec<String>),
+            Config(serde_json::Map<String, Value>),
+        }
+        let server: Server = serde_json::from_value(server.clone()).map_err(|error| {
+            anyhow::anyhow!("a server is `{{url}}`, `{{command}}` or `{{config}}` ({error})")
+        })?;
+        let minting = &self.minting;
+        let transport = match server {
+            Server::Config(config) => {
+                let mut spec = spec.clone();
+                let mut merged = spec.config.as_object().cloned().unwrap_or_default();
+                // `*` reaches every profile, so its keys apply where the
+                // interface takes them.
+                let takes = |key: &str| match spec.interface.config.as_ref().map(|c| &c.kind) {
+                    Some(Kind::Object(object)) => object.properties.contains_key(key),
+                    _ => false,
+                };
+                for (key, value) in config {
+                    if takes(&key) {
+                        merged.insert(key, value);
+                    }
+                }
+                spec.config = Value::Object(merged);
+                return Ok(minting.registry.link_world_profile(
+                    &spec,
+                    &minting.root,
+                    agents,
+                    &minting.services,
+                )?);
+            }
+            Server::Url(url) => Transport::Http {
+                url,
+                auth: Auth::None,
+            },
+            Server::Command(mut command) => {
+                anyhow::ensure!(!command.is_empty(), "`command` is empty");
+                Transport::Stdio {
+                    command: command.remove(0),
+                    args: command,
+                    env: IndexMap::new(),
+                    dir: minting.root.clone(),
+                }
+            }
+        };
+        Ok(Linked::remote(Arc::new(McpServer::new(transport)), spec)?)
+    }
+}
+
+/// A minted instance: its profiles, when a factory made it; without one,
+/// the host's are its own.
+pub(crate) struct Minted {
+    pub(crate) id: InstanceId,
+    handle: Value,
+    factory: Option<Arc<dyn InstanceFactory>>,
+    profiles: IndexMap<String, Linked>,
+    _permit: Option<OwnedSemaphorePermit>,
+}
+
+impl Drop for Minted {
+    fn drop(&mut self) {
+        let Some(factory) = self.factory.take() else {
+            return;
+        };
+        let (id, handle) = (self.id, std::mem::take(&mut self.handle));
+        // Its permit is held until it's disposed.
+        let permit = self._permit.take();
+        let dispose = async move {
+            if let Err(error) = factory.dispose(id, &handle).await {
+                tracing::warn!(%id, "disposing an instance failed: {error:#}");
+            } else {
+                tracing::debug!(%id, "disposed");
+            }
+            drop(permit);
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(dispose);
+            }
+            Err(_) => tracing::warn!(%id, "no runtime to dispose an instance on"),
+        }
+    }
+}
+
+// MARK: Resolving
+
+/// A tool of an instance, as linked with the image: calls the tool of the
+/// instance the calling frame holds.
+pub(crate) struct Resolve {
+    pub(crate) instance: String,
+    pub(crate) profile: String,
+    pub(crate) tool: String,
+    /// The host's implementation, for an instance without a factory.
+    pub(crate) host: Arc<dyn ToolImpl>,
+    pub(crate) agents: Arc<Agents>,
+}
+
+#[async_trait]
+impl ToolImpl for Resolve {
+    async fn invoke(&self, ctx: &ActionContext, arguments: Value) -> anyhow::Result<Value> {
+        let mint = self.agents.mint(ctx.root, &self.instance)?;
+        let minted = mint.minted(&self.agents).await?;
+        let Some(linked) = minted.profiles.get(&self.profile) else {
+            return self.host.invoke(ctx, arguments).await;
+        };
+        if let Some(attachment) = linked.attachment() {
+            attachment.attach(&Scope::Runner).await?;
+        }
+        let (_, implementation) = linked.tool(&self.tool).ok_or_else(|| {
+            anyhow::anyhow!(
+                "instance `{}` profile `{}` has no tool `{}`",
+                self.instance,
+                self.profile,
+                self.tool
+            )
+        })?;
+        implementation.invoke(ctx, arguments).await
+    }
+}
+
+impl Agents {
+    /// Returns instance `instance` as the frame of `root` holds it: its
+    /// patch entry's, its export instance's, or the one passed in to that;
+    /// outside an export instance, the runtime's own.
+    pub(crate) fn mint(&self, root: RecordId, instance: &str) -> anyhow::Result<Arc<Mint>> {
+        let minting = self.minting()?;
+        let spec = minting
+            .instances
+            .get(instance)
+            .ok_or_else(|| anyhow::anyhow!("the image has no instance `{instance}`"))?;
+        let frame = self.frame(root);
+        let held = match &spec.owner {
+            InstanceOwner::Patch { .. } => frame.locals.map(|locals| locals.get(instance)),
+            InstanceOwner::Export => frame
+                .export
+                .map(|export| export.mints().and_then(|mints| mints.get(instance))),
+            InstanceOwner::Input => frame.export.map(|export| export.input(instance)),
+        };
+        match held {
+            Some(mint) => mint,
+            None => self.detached()?.get(instance),
+        }
+    }
+}

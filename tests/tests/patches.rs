@@ -101,6 +101,7 @@ fn link(root: &Path, provider: Arc<ScriptedProvider>) -> Runtime {
             services: &services,
             providers: &providers,
             instances: &IndexMap::new(),
+            factories: &IndexMap::new(),
             root,
         })
         .unwrap()
@@ -109,7 +110,7 @@ fn link(root: &Path, provider: Arc<ScriptedProvider>) -> Runtime {
 async fn run(runtime: &Runtime, input: Value) -> CallOutcome {
     ivcore::spawn(None)
         .call(
-            &runtime.patches["review"],
+            &runtime.exports.profiles()["review"],
             "start",
             input,
             CallOptions::default(),
@@ -186,6 +187,7 @@ fn test_patch_edges_are_type_checked_when_linked() {
             services: &services,
             providers: &providers,
             instances: &IndexMap::new(),
+            factories: &IndexMap::new(),
             root: Path::new("."),
         })
         .unwrap_err();

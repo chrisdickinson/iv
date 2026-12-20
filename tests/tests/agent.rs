@@ -399,13 +399,14 @@ patch r {
             services: &services,
             providers: &providers,
             instances: &IndexMap::new(),
+            factories: &IndexMap::new(),
             root: Path::new("."),
         })
         .unwrap();
     let harness = ivcore::spawn(None);
     let outcome = harness
         .call(
-            &runtime.patches["r"],
+            &runtime.exports.profiles()["r"],
             START,
             json!({"message": "go"}),
             CallOptions::default(),

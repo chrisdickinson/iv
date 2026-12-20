@@ -287,12 +287,12 @@ interface history {
 // Makes and disposes of world instances, on whatever backs them: a VM, a
 // container, a cloud machine, or a clone of a directory. The harness calls
 // it; models don't see it. It declares no `config`, so each implementation
-// takes its own (an image, a region, limits). Nothing calls it yet: a
-// runner's `instance` names no factory, and every instance is the host.
+// takes its own (an image, a region, limits). A runner's `world` names the
+// factory for a world's instances; a world without one is the host.
 //
-// The harness mints `instance` and records it before `request`, so a crash
-// between the two leaves something `dispose` can find: an implementation
-// should label what it makes with it. `dispose` must accept an instance it
+// The harness mints `instance` before `request` (and will record it, so a
+// crash between the two leaves something `dispose` can find): an
+// implementation should label what it makes with it. `dispose` must accept an instance it
 // doesn't know, and one already gone.
 interface factory {
     binding
@@ -309,7 +309,7 @@ interface factory {
         param instance "string"
         param handle "any"
         returns "object" {
-            param servers "any" description="By profile, or `*`: `{url}` for streamable HTTP, or `{command}` (an array of strings) for stdio."
+            param servers "any" description="By profile, or `*`: `{url}` for streamable HTTP, `{command}` (an array of strings) for stdio, or `{config}` to run the profile's built-in implementation on the host with that configuration."
         }
     }
     tool dispose {

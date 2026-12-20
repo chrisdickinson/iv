@@ -377,8 +377,15 @@ The interface declares no **Configuration**: each implementation takes its
 own. Optional abilities, such as forking an instance from another, would be
 a second interface a factory may also implement.
 
-Not yet wired: a **Runner** names no factory, and every instance is the
-host.
+A **Runner** gives a world a factory (`world <name> { factory …; max N }`):
+the built-in `local` one, which copies a seed directory per instance and
+runs the world's profiles on the host rooted there, or an MCP server. A
+world without one is minted on the host. `ready` may also answer
+`{config}` for a profile, which runs its built-in implementation on the
+host with that configuration.
+
+Not yet: persisting minted instances, so a crash's leftovers are swept
+with `dispose`; and `caller="factory"` for **Middleware**.
 
 ---
 
@@ -454,18 +461,20 @@ writes, another reads; two instances of one world don't share. The
 **Runner** configures each instance's profiles apart, and may implement one
 with an MCP server.
 
-Its scope says who shares it, and so how long it lives: the frame or
-session that owns it is both.
+Where it's declared says who owns it, and so when it's minted and how
+long it lives:
 
-- `call`: a new instance on every entry into an agent or patch using it,
-  nested entries included.
-- `tree` (the default): a new instance on the first entry; every frame below
-  it inherits it.
-- `session`: one per **Session**.
-- `runner`: one for the runner's lifetime.
+- In a **Patch**: minted per entry into the patch, on first use, and
+  disposed when the entry ends. Only the patch's own nodes use it; a patch
+  it calls gets its own.
+- At the top level: minted once per instance of the image's exported world,
+  and disposed with it.
+- As an `input`: whoever instantiates the image passes it, and owns it. The
+  TUI and `ivcli` pass the runner's own, shared by every call.
 
-Without a **Factory**, an instance is the host the runner runs on, and its
-profiles are linked once, whatever its scope. See
+A **Factory** mints it; without one, it's the host the runner runs on, and
+its tools are the ones linked with the image. Tools resolve their instance
+when they're called, through the calling frame. See
 [`instance` in iv.kdl](docs/iv-kdl.md#instance) and
 [in runner.kdl](docs/runner-kdl.md#instance).
 

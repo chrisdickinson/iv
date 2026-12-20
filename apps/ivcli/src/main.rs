@@ -204,6 +204,7 @@ async fn main() -> anyhow::Result<()> {
     };
     let providers = runner.providers()?;
     let instances = runner.instance_config(&image)?;
+    let factories = runner.factories();
     let mut builtin = Registry::builtin();
     ivscript::register(&mut builtin);
     let registry = runner.registry(&builtin);
@@ -212,6 +213,7 @@ async fn main() -> anyhow::Result<()> {
         services: &services,
         providers: &providers,
         instances: &instances,
+        factories: &factories,
         root: &runner.root,
     })?;
     tracing::info!(image = %runtime.image, "linked");
@@ -223,20 +225,22 @@ async fn main() -> anyhow::Result<()> {
         Command::Tui { profile: patch } => {
             let triggers = runner.triggers(&runtime)?;
             anyhow::ensure!(
-                runtime.patches.contains_key(&patch),
+                runtime.exports.profiles().contains_key(&patch),
                 "the image exports no profile `{patch}` for the TUI to talk to; add one, \
                  e.g. `export {{ profile {patch} \"patch:assistant\" }}`"
             );
+            // One instance of the exported world for the TUI's run.
+            let export = runtime.instantiate(&harness);
             let result = ivtui::run(ivtui::Options {
                 harness: harness.clone(),
                 store,
                 events: events.subscribe(),
-                patches: runtime.patches,
+                export: export.clone(),
                 patch,
-                capabilities: runtime.capabilities,
                 triggers,
             })
             .await;
+            export.dispose();
             harness.flush().await;
             result
         }
@@ -248,7 +252,8 @@ async fn main() -> anyhow::Result<()> {
             new_session,
         } => {
             let patch = runtime
-                .patches
+                .exports
+                .profiles()
                 .get(&name)
                 .with_context(|| format!("the image exports no profile `{name}`"))?;
             let hook: ivcore::NodeId = match hook {
@@ -282,14 +287,17 @@ async fn main() -> anyhow::Result<()> {
                 session,
                 caller: None,
             };
-            let outcome = harness.call(patch, hook, input, options)?.outcome().await;
+            // A fresh instance of the exported world for each call.
+            let export = runtime.instantiate(&harness);
+            let outcome = export.call(&name, hook, input, options)?.outcome().await;
+            export.dispose();
             harness.flush().await;
             println!("{}", serde_json::to_string_pretty(&outcome)?);
             Ok(())
         }
         Command::Patches => {
             println!("image {}", runtime.image);
-            for (name, patch) in &runtime.patches {
+            for (name, patch) in runtime.exports.profiles() {
                 println!("{name}");
                 for (hook, schema) in patch.hooks() {
                     println!("  in  {hook}: {schema}");

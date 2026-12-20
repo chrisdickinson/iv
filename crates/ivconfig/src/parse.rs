@@ -11,7 +11,7 @@ use ivagent::mcp::oauth::{Browser, OAuth, SystemBrowser};
 use ivagent::mcp::{Auth, McpServer, Transport};
 use ivagent::{
     Address, AgentSpec, CallArgs, Caller, Capability, Depth, ERROR, ExitSpec, ExportAddress, Image,
-    ImageInstance, InstanceConfig, InstanceScope, Interface, Layer, LayerKind, ObjectArgs,
+    ImageInstance, InstanceConfig, InstanceOwner, Interface, Layer, LayerKind, ObjectArgs,
     PATCH_INTERFACE, Parameters, Pattern, ProfileSpec, ProviderPath, Reason, Remote, Rename,
     Requirement, SUCCESS, ScriptArgs, Selection, Selector, Slot, Template, Text, ToolSpec,
 };
@@ -152,9 +152,13 @@ pub(crate) fn config(text: &str, path: &Path) -> Result<Config, ConfigError> {
                 let world = source.world(node, &name, &interfaces)?;
                 source.insert(&mut worlds, node, "world", name, world)?;
             }
-            "instance" => {
+            "instance" | "input" => {
                 let name = source.name(node)?;
-                let instance = source.instance(node, &name)?;
+                let owner = match node.name().value() {
+                    "input" => InstanceOwner::Input,
+                    _ => InstanceOwner::Export,
+                };
+                let instance = source.instance(node, &name, owner)?;
                 source.insert(&mut instances, node, "instance", name, instance)?;
             }
             "agent" => {
@@ -169,6 +173,20 @@ pub(crate) fn config(text: &str, path: &Path) -> Result<Config, ConfigError> {
             }
             other => {
                 return Err(source.error(node, format!("unknown top-level node `{other}`")));
+            }
+        }
+    }
+    // A patch's own instances, named apart from every other instance.
+    for node in &patch_nodes {
+        let patch = source.name(node)?;
+        for child in node.iter_children() {
+            if child.name().value() == "instance" {
+                let name = source.name(child)?;
+                let owner = InstanceOwner::Patch {
+                    patch: patch.clone(),
+                };
+                let instance = source.instance(child, &name, owner)?;
+                source.insert(&mut instances, child, "instance", name, instance)?;
             }
         }
     }
@@ -203,6 +221,7 @@ pub(crate) fn runner(text: &str, path: &Path) -> Result<RunnerConfig, ConfigErro
     let mut providers = IndexMap::new();
     let mut implementations = IndexMap::new();
     let mut instances = IndexMap::new();
+    let mut worlds = IndexMap::new();
     let mut triggers = IndexMap::new();
     let mut middleware = None;
     for node in doc.nodes() {
@@ -236,13 +255,8 @@ pub(crate) fn runner(text: &str, path: &Path) -> Result<RunnerConfig, ConfigErro
             }
             "world" => {
                 let name = source.name(node)?;
-                return Err(source.error(
-                    node,
-                    format!(
-                        "the runner configures instances, not worlds: `instance \"{name}\" {{ … }}` \
-                         configures the image's instance `{name}`"
-                    ),
-                ));
+                let world = source.runner_world(node, &name)?;
+                source.insert(&mut worlds, node, "world", name, world)?;
             }
             "root" => root = Some(PathBuf::from(source.string(node)?)),
             "provider" => {
@@ -285,6 +299,7 @@ pub(crate) fn runner(text: &str, path: &Path) -> Result<RunnerConfig, ConfigErro
             text: text.into(),
             instances,
         },
+        worlds,
     })
 }
 
@@ -295,6 +310,25 @@ pub(crate) struct RunnerInstances {
     path: PathBuf,
     text: Arc<str>,
     instances: IndexMap<String, RunnerInstance>,
+}
+
+/// A runner's `world` node: how it makes instances of the world.
+#[derive(Clone, Debug)]
+pub(crate) struct RunnerWorld {
+    pub(crate) factory: FactorySpec,
+    /// The most instances of the world alive at once.
+    pub(crate) max: Option<usize>,
+}
+
+/// A world's factory: the built-in `local` one, or an MCP server
+/// implementing the prelude's `factory` interface.
+#[derive(Clone, Debug)]
+pub(crate) enum FactorySpec {
+    /// Directories on the host, copies of `seed` (relative to the root).
+    Local {
+        seed: Option<PathBuf>,
+    },
+    Remote(Transport),
 }
 
 /// A runner's `instance` node: its profiles' config nodes and the MCP
@@ -1497,6 +1531,88 @@ impl Source<'_> {
     /// Parses a runner's `instance` node: `profile <name> { }` configures
     /// one of its profiles, and `implement <profile> { }` implements one
     /// with an MCP server.
+    /// Parses `world <name> { factory …; max N }`: `factory "local" { seed
+    /// "<dir>" }`, or `factory { command … }` / `factory { mcp "<url>" }`
+    /// for an MCP server implementing the `factory` interface.
+    fn runner_world(&self, node: &KdlNode, name: &str) -> Result<RunnerWorld, ConfigError> {
+        let owner = format!("world `{name}`");
+        if node.entries().len() > 1 {
+            return Err(self.error(
+                node,
+                format!("{owner} takes only its name; its `factory` and `max` go in children"),
+            ));
+        }
+        let mut factory = None;
+        let mut max = None;
+        for child in node.iter_children() {
+            match child.name().value() {
+                "factory" => {
+                    let (args, _) = self.entries(child, &[])?;
+                    let spec = match args.as_slice() {
+                        [] => FactorySpec::Remote(self.implement(child, "factory")?),
+                        [kind] if kind.as_string() == Some("local") => {
+                            let mut seed = None;
+                            for grandchild in child.iter_children() {
+                                match grandchild.name().value() {
+                                    "seed" => seed = Some(PathBuf::from(self.string(grandchild)?)),
+                                    other => {
+                                        return Err(self.error(
+                                            grandchild,
+                                            format!(
+                                                "{owner}: the `local` factory takes only `seed`, \
+                                                 not `{other}`"
+                                            ),
+                                        ));
+                                    }
+                                }
+                            }
+                            FactorySpec::Local { seed }
+                        }
+                        _ => {
+                            return Err(self.error(
+                                child,
+                                format!(
+                                    "{owner}: `factory` is `factory \"local\" {{ seed … }}`, or an \
+                                     MCP server: `factory {{ command … }}` or `factory {{ mcp \"<url>\" }}`"
+                                ),
+                            ));
+                        }
+                    };
+                    if factory.replace(spec).is_some() {
+                        return Err(self.error(child, format!("{owner} has two factories")));
+                    }
+                }
+                "max" => {
+                    let count = self
+                        .value(child)?
+                        .as_integer()
+                        .and_then(|max| usize::try_from(max).ok())
+                        .filter(|max| *max > 0)
+                        .ok_or_else(|| {
+                            self.error(child, format!("{owner}: `max` is a positive integer"))
+                        })?;
+                    max = Some(count);
+                }
+                other => {
+                    return Err(self.error(
+                        child,
+                        format!(
+                            "{owner} has unknown child node `{other}` (expected `factory` or `max`); \
+                             the runner configures instances' profiles in `instance` nodes"
+                        ),
+                    ));
+                }
+            }
+        }
+        let factory = factory.ok_or_else(|| {
+            self.error(
+                node,
+                format!("{owner} needs a `factory` to make its instances"),
+            )
+        })?;
+        Ok(RunnerWorld { factory, max })
+    }
+
     fn runner_instance(&self, node: &KdlNode, name: &str) -> Result<RunnerInstance, ConfigError> {
         let owner = format!("instance `{name}`");
         if node.entries().len() > 1 {
@@ -2043,15 +2159,31 @@ impl Source<'_> {
             })
     }
 
-    /// Parses `instance <name> "<world>" scope="…"`: an instance of a
+    /// Parses `instance <name> "<world>"` (or `input`): an instance of a
     /// world, which agents and scripts name with `using`, and calls by
-    /// address.
-    fn instance(&self, node: &KdlNode, name: &str) -> Result<ImageInstance, ConfigError> {
-        let owner = format!("instance `{name}`");
+    /// address. Where it's declared says who owns it.
+    fn instance(
+        &self,
+        node: &KdlNode,
+        name: &str,
+        owner: InstanceOwner,
+    ) -> Result<ImageInstance, ConfigError> {
+        let kind = node.name().value();
+        let what = format!("{kind} `{name}`");
         if node.children().is_some() {
-            return Err(self.error(node, format!("{owner} takes no children")));
+            return Err(self.error(node, format!("{what} takes no children")));
         }
-        let (args, props) = self.entries(node, &["scope"])?;
+        if node.entry("scope").is_some() {
+            return Err(self.error(
+                node,
+                format!(
+                    "{what}: `scope=` is gone; where an instance is declared says when it's \
+                     minted: in a patch, one per entry into it; at the top level, one per \
+                     instance of the image; as an `input`, whatever its instantiator passes"
+                ),
+            ));
+        }
+        let (args, _) = self.entries(node, &[])?;
         let world = match args.as_slice() {
             [_, world] => world.as_string().map(str::to_owned),
             _ => None,
@@ -2059,25 +2191,10 @@ impl Source<'_> {
         .ok_or_else(|| {
             self.error(
                 node,
-                format!(
-                    "{owner} names the world it instantiates: `instance \"{name}\" \"<world>\"`"
-                ),
+                format!("{what} names the world it instantiates: `{kind} \"{name}\" \"<world>\"`"),
             )
         })?;
-        let scope = match props.get("scope").map(|value| value.as_string()) {
-            None => InstanceScope::default(),
-            Some(Some(scope)) => scope.parse().map_err(|_| {
-                self.error(
-                    node,
-                    format!(
-                        "{owner}: `scope=` is \"call\", \"tree\", \"session\" or \"runner\", \
-                         not `{scope}`"
-                    ),
-                )
-            })?,
-            Some(None) => return Err(self.error(node, format!("{owner}: `scope=` is a string"))),
-        };
-        Ok(ImageInstance { world, scope })
+        Ok(ImageInstance { world, owner })
     }
 
     /// Returns an agent's prompt, checking that every variant infers the
@@ -2271,7 +2388,8 @@ impl Source<'_> {
         let mut routes: Vec<(&KdlNode, String, String, &str, Vec<String>)> = Vec::new();
         for child in node.iter_children() {
             let kind = child.name().value();
-            if kind == "description" {
+            // Instances are gathered before patches are parsed.
+            if kind == "description" || kind == "instance" {
                 continue;
             }
             let id = match kind {

@@ -316,6 +316,7 @@ fn link_with(
             services: &services,
             providers: &providers,
             instances: &worlds,
+            factories: &IndexMap::new(),
             root,
         })
         .unwrap()
@@ -330,7 +331,7 @@ async fn read(runtime: &Runtime) -> (String, Value) {
     outcome(
         ivcore::spawn(None)
             .call(
-                &runtime.patches["read"],
+                &runtime.exports.profiles()["read"],
                 START,
                 json!({"path": "note.txt"}),
                 CallOptions::default(),
@@ -374,7 +375,7 @@ async fn read_with_agent(runtime: &Runtime, provider: &ScriptedProvider) -> Stri
     let (terminal, _) = outcome(
         ivcore::spawn(None)
             .call(
-                &runtime.patches["reader"],
+                &runtime.exports.profiles()["reader"],
                 START,
                 json!({"message": "read the note"}),
                 CallOptions::default(),

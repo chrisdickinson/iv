@@ -108,15 +108,16 @@ world research {
 // and scripts import a profile's tools from `iv:code/workspace`, so the
 // tool segment is always the interface's name, never a rename. Whatever
 // names the same instance shares its
-// substrate, so a file one of its profiles writes, another reads. `scope=`
-// says who shares it: "call" (a new one on every entry into an agent or
-// patch using it), "tree" (the default: a new one on the first entry,
-// inherited below it), "session", or "runner". Without a factory in
-// runner.kdl, every instance is the runner's own machine.
+// substrate, so a file one of its profiles writes, another reads. Where an
+// instance is declared says when it's minted: in a patch, one per entry
+// into the patch (see `researcher`); at the top level, one per instance of
+// this file's `export`; as an `input`, whichever one its instantiator
+// passes, which for the TUI and `ivcli` is the runner's own, shared by
+// every call. Without a factory for its world in runner.kdl, every
+// instance is the runner's own machine.
 
-instance code "code" scope="runner"
-instance research "research"
-instance voice "voice" scope="runner"
+input code "code"
+input voice "voice"
 
 // MARK: Agents
 // An agent is a patch node; its outputs are its exits (`reply` without
@@ -164,6 +165,8 @@ patch assistant {
 
 patch researcher {
     description "Answers a question by reading files in the workspace, then reports its findings and sources."
+    // Each call gets its own.
+    instance research "research"
     hook research {
         param question "string"
         out "researcher"

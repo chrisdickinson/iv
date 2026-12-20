@@ -170,6 +170,7 @@ fn link(
             services: &services,
             providers: &providers,
             instances: &worlds,
+            factories: &IndexMap::new(),
             root: &root,
         })
         .unwrap();
@@ -220,7 +221,7 @@ async fn run(
 ) -> String {
     let outcome = ivcore::spawn(None)
         .call(
-            &linked.runtime.patches["coder"],
+            &linked.runtime.exports.profiles()["coder"],
             START,
             json!({"message": message}),
             CallOptions {
