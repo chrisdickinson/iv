@@ -679,8 +679,8 @@ mod tests {
     use std::sync::Arc;
 
     use ivagent::{
-        Caller, Capability, Image, ImageError, LayerKind, LinkProblem, MemoryStore, Pattern,
-        ProviderPath, Registry, SCRIPT, ScriptArgs, Selector, Services, World, tools,
+        Caller, Capability, ExportAddress, Image, ImageError, LayerKind, LinkProblem, MemoryStore,
+        Pattern, ProviderPath, Registry, SCRIPT, ScriptArgs, Selector, Services, World, tools,
     };
     use serde_json::{Value, json};
 
@@ -2696,7 +2696,7 @@ patch pair {
             runner.triggers(&runtime)
         };
         let triggers = link(
-            "trigger ask {\n    profile \"ask\"\n    command \"/ask\"\n    keys \"alt-a\"\n    \
+            "trigger ask {\n    call \"ask\"\n    command \"/ask\"\n    keys \"alt-a\"\n    \
              into \"send\"\n}\n",
         )
         .unwrap();
@@ -2709,11 +2709,11 @@ patch pair {
         assert!(ask.finish.is_none());
         // `finish` is another target, through its own hook.
         let triggers =
-            link("trigger a {\n    profile \"ask\"\n    keys \"alt-a\"\n    finish \"ask\"\n}\n")
+            link("trigger a {\n    call \"ask\"\n    keys \"alt-a\"\n    finish \"ask\"\n}\n")
                 .unwrap();
         assert!(triggers[0].finish.is_some());
         let error =
-            link("trigger a {\n    profile \"ask\"\n    keys \"alt-a\"\n    finish \"nope\"\n}\n")
+            link("trigger a {\n    call \"ask\"\n    keys \"alt-a\"\n    finish \"nope\"\n}\n")
                 .unwrap_err();
         assert!(
             error
@@ -2722,21 +2722,20 @@ patch pair {
             "{error}"
         );
 
-        let error =
-            link("trigger p {\n    profile \"pair\"\n    command \"pair\"\n}\n").unwrap_err();
+        let error = link("trigger p {\n    call \"pair\"\n    command \"pair\"\n}\n").unwrap_err();
         assert!(
             error.to_string().contains("a trigger passes text"),
             "{error}"
         );
         let error = link(
-            "trigger a {\n    profile \"ask\"\n    keys \"alt-a\"\n}\n\
-             trigger b {\n    profile \"ask\"\n    keys \"alt-a\"\n}\n",
+            "trigger a {\n    call \"ask\"\n    keys \"alt-a\"\n}\n\
+             trigger b {\n    call \"ask\"\n    keys \"alt-a\"\n}\n",
         )
         .unwrap_err();
         assert!(error.to_string().contains("both bind Alt+A"), "{error}");
-        assert!(runner("trigger a {\n    profile \"ask\"\n    keys \"v\"\n}\n").is_err());
-        assert!(runner("trigger a {\n    profile \"ask\"\n    into \"stdout\"\n}\n").is_err());
-        let error = link("trigger a {\n    profile \"ask\"\n}\n").unwrap_err();
+        assert!(runner("trigger a {\n    call \"ask\"\n    keys \"v\"\n}\n").is_err());
+        assert!(runner("trigger a {\n    call \"ask\"\n    into \"stdout\"\n}\n").is_err());
+        let error = link("trigger a {\n    call \"ask\"\n}\n").unwrap_err();
         assert!(error.to_string().contains("nothing can fire it"), "{error}");
     }
 
@@ -3784,15 +3783,14 @@ patch inner {
     #[test]
     fn test_consumers_reach_only_exports() {
         let runner = intercepted_runner(
-            "trigger t {\n    profile \"inner\"\n    command \"t\"\n}\n\
+            "trigger t {\n    call \"inner\"\n    command \"t\"\n}\n\
              middleware {\n    intercept invoke=\"inner\"\n}\n",
         );
         assert_eq!(
             link_problems(MODULE, &runner),
             ["intercept `inner`: the image doesn't export it"]
         );
-        let runner =
-            intercepted_runner("trigger t {\n    profile \"inner\"\n    command \"t\"\n}\n");
+        let runner = intercepted_runner("trigger t {\n    call \"inner\"\n    command \"t\"\n}\n");
         let config = Config::parse(MODULE, Path::new("iv.kdl")).unwrap();
         let services = Services {
             store: Arc::new(MemoryStore::default()),
@@ -3862,10 +3860,29 @@ patch inner {
             RunnerConfig::parse("trigger t {\n    patch \"a\"\n}\n", Path::new("runner.kdl"))
                 .unwrap_err()
                 .to_string();
+        assert!(runner.contains("line 2: trigger `t`"), "{runner}");
         assert!(
-            runner.contains("a trigger calls a profile of the image's `export`"),
+            runner.contains("`call \"<profile>[/<tool>]\"`, in place of `patch`"),
             "{runner}"
         );
+        let call = |address: &str| {
+            RunnerConfig::parse(
+                &format!("trigger t {{\n    call \"{address}\"\n    command \"t\"\n}}\n"),
+                Path::new("runner.kdl"),
+            )
+            .map(|runner| runner.triggers["t"].call.clone())
+            .map_err(|error| error.to_string())
+        };
+        assert_eq!(
+            call("voice/start").unwrap(),
+            ExportAddress {
+                profile: "voice".into(),
+                tool: Some("start".into())
+            }
+        );
+        assert_eq!(call("voice").unwrap().tool, None);
+        assert!(call("a/b/c").unwrap_err().contains("`<profile>[/<tool>]`"));
+        assert!(call("a/").unwrap_err().contains("empty segment"));
     }
 
     #[test]

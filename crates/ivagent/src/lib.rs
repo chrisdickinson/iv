@@ -54,7 +54,7 @@ pub use script::{SCRIPT, ScriptArgs};
 pub use store::{AgentEvent, ConversationStore, Entry, MemoryStore, NewConversation, Session};
 pub use template::{Template, TemplateError};
 pub use text::{Parameters, ProviderPath, Text};
-pub use trigger::{Delivery, Key, Keys, Trigger, TriggerError, TriggerSpec};
+pub use trigger::{Delivery, ExportAddress, Key, Keys, Trigger, TriggerError, TriggerSpec};
 pub use world::{Tool, ToolImpl, ToolProfile, World};
 
 /// What facilitators need from their surroundings.
