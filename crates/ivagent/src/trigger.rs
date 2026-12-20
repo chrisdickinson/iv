@@ -20,7 +20,7 @@ use crate::image::Runtime;
 /// A trigger as the runner configures it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TriggerSpec {
-    /// A patch.
+    /// A profile of the image's exports.
     pub target: String,
     /// The hook to enter through; the patch's only hook by default.
     pub hook: Option<String>,
@@ -28,7 +28,7 @@ pub struct TriggerSpec {
     pub command: Option<String>,
     pub keys: Option<Keys>,
     pub delivery: Delivery,
-    /// A patch to call, through its only hook, when
+    /// A profile to call, through its patch's only hook, when
     /// the trigger fires again while its call is running: to tell it to
     /// finish, e.g. to stop listening and transcribe.
     pub finish: Option<String>,
@@ -206,7 +206,7 @@ impl Trigger {
 
 #[derive(Debug, thiserror::Error)]
 pub enum TriggerError {
-    #[error("trigger `{trigger}` calls patch `{target}`, which the image doesn't export")]
+    #[error("trigger `{trigger}` calls profile `{target}`, which the image doesn't export")]
     UnknownTarget { trigger: String, target: String },
     #[error("trigger `{trigger}`: `{target}` has no hook `{hook}`")]
     UnknownHook {

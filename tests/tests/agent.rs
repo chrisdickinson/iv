@@ -339,7 +339,7 @@ world r {
 }
 instance r "r"
 export {
-    patch "r"
+    profile r "patch:r"
 }
 
 patch r {

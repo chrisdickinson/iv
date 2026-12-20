@@ -106,7 +106,7 @@ const TRUNCATE_EXPORTS: &[&str] = &["truncate", "redirect"];
 fn harness(exports: &[&str]) -> String {
     let exports: String = exports
         .iter()
-        .map(|name| format!("    patch \"{name}\"\n"))
+        .map(|name| format!("    profile {name} \"patch:{name}\"\n"))
         .collect();
     format!(
         r##"
@@ -126,12 +126,12 @@ world approver {{
 instance approver "approver"
 
 export {{
-    patch "reader"
-    patch "read"
-    patch "pass"
-    patch "deny"
-    patch "replace"
-    patch "approve"
+    profile reader "patch:reader"
+    profile read "patch:read"
+    profile pass "patch:pass"
+    profile deny "patch:deny"
+    profile replace "patch:replace"
+    profile approve "patch:approve"
 {exports}}}
 
 patch reader {{

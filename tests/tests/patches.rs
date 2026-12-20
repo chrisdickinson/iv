@@ -23,8 +23,8 @@ world code {
 }
 instance code "code"
 export {
-    patch "reviewer"
-    patch "review"
+    profile reviewer "patch:reviewer"
+    profile review "patch:review"
 }
 
 patch reviewer {

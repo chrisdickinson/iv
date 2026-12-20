@@ -178,10 +178,10 @@ impl fmt::Display for Requirement {
 /// A harness as data.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Image {
-    /// The patches the image exports, in order: its world, a profile
-    /// `patch:<name>` for each. Consumers (the TUI, `ivcli`, the runner's
-    /// triggers and middleware) reach only these; the TUI opens the first.
-    pub exports: Vec<String>,
+    /// The image's own world, unnamed, which its consumers (the TUI,
+    /// `ivcli`, the runner's triggers and middleware) instantiate: each
+    /// profile's patch, by profile name. Consumers reach only these.
+    pub exports: IndexMap<String, String>,
     pub slots: IndexMap<String, Slot>,
     /// The interfaces the profiles use, `patch:<name>` ones included.
     pub interfaces: IndexMap<String, Interface>,
@@ -367,11 +367,12 @@ impl fmt::Debug for InstanceConfig {
 #[derive(Debug)]
 pub struct Runtime {
     pub image: ImageHash,
-    /// The exported patches, in export order; the first is the one the TUI
-    /// opens. The rest link too, but only patches reach them.
+    /// The image's world: each exported profile's patch, by profile name,
+    /// in export order. Unexported patches link too, but only patches reach
+    /// them.
     pub patches: IndexMap<String, Arc<Patch>>,
     /// What every provider an exported patch's agents run on declares, by
-    /// patch; empty for a patch without agents.
+    /// profile; empty for a patch without agents.
     pub capabilities: IndexMap<String, IndexSet<Capability>>,
 }
 
@@ -495,7 +496,20 @@ impl Image {
                 .collect(),
         ));
         problems.extend(self.check_middleware(&deployment.services.middleware));
-        let stack = Stack::new(&deployment.services.middleware, &agents);
+        // Intercepts name exported profiles; the stack calls their patches.
+        let layers: Vec<Layer> = deployment
+            .services
+            .middleware
+            .iter()
+            .map(|layer| match &layer.kind {
+                LayerKind::Patch(profile) => Layer {
+                    only: layer.only.clone(),
+                    kind: LayerKind::Patch(self.exports.get(profile).unwrap_or(profile).clone()),
+                },
+                _ => layer.clone(),
+            })
+            .collect();
+        let stack = Stack::new(&layers, &agents);
         let mut instances = IndexMap::new();
         let mut failed_instances = HashSet::new();
         for (instance, image_instance) in &self.instances {
@@ -581,7 +595,7 @@ impl Image {
         let capabilities = self
             .exports
             .iter()
-            .map(|name| (name, &self.patches[name]))
+            .map(|(profile, patch)| (profile, &self.patches[patch]))
             .map(|(name, spec)| {
                 let mut slots = embedded(spec).into_iter().map(|agent| {
                     deployment.providers[agent.slot.as_str()]
@@ -598,7 +612,7 @@ impl Image {
         let patches = self
             .exports
             .iter()
-            .map(|name| (name.clone(), patches[name].clone()))
+            .map(|(profile, patch)| (profile.clone(), patches[patch].clone()))
             .collect();
         Ok(Runtime {
             image,
@@ -607,8 +621,8 @@ impl Image {
         })
     }
 
-    /// Returns a problem for each intercept whose patch the image doesn't
-    /// export,
+    /// Returns a problem for each intercept naming a profile the image
+    /// doesn't export,
     /// whose `start` hook can't take an intercepted call, or that doesn't
     /// have exactly the terminals `success` and `error`.
     fn check_middleware(&self, layers: &[Layer]) -> Vec<LinkProblem> {
@@ -665,13 +679,9 @@ impl Image {
         problems
     }
 
-    /// Returns exported patch `name`.
-    fn exported(&self, name: &str) -> Option<&PatchSpec> {
-        self.exports
-            .iter()
-            .any(|export| export == name)
-            .then(|| self.patches.get(name))
-            .flatten()
+    /// Returns the patch of exported profile `profile`.
+    fn exported(&self, profile: &str) -> Option<&PatchSpec> {
+        self.patches.get(self.exports.get(profile)?)
     }
 
     /// Returns a problem for each instance the runner configures that the

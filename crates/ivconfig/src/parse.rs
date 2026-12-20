@@ -113,14 +113,14 @@ pub(crate) fn config(text: &str, path: &Path) -> Result<Config, ConfigError> {
                 if exports.is_some() {
                     return Err(source.error(node, "list every export in one `export`"));
                 }
-                exports = Some(source.exports(node)?);
+                exports = Some(source.exports(node, &interfaces)?);
             }
             name @ ("default_patch" | "default_agent") => {
                 return Err(source.error(
                     node,
                     format!(
-                        "`{name}` is gone: the TUI opens the first export, \
-                         `export {{ patch \"<name>\" }}`"
+                        "`{name}` is gone: the TUI opens the `chat` profile of the \
+                         image's world, `export {{ profile chat \"{PATCH_INTERFACE}<patch>\" }}`"
                     ),
                 ));
             }
@@ -612,29 +612,57 @@ impl Source<'_> {
             .map_err(|error| self.error(child, format!("{owner}: `{key}`: {error}")))
     }
 
-    /// Returns the patches `export` names, `patch "<name>"` each, in order.
-    fn exports(&self, node: &KdlNode) -> Result<Vec<String>, ConfigError> {
+    /// Parses `export`: a world, unnamed, whose profiles are patches'
+    /// interfaces, `profile <name> "patch:<patch>"`.
+    fn exports(
+        &self,
+        node: &KdlNode,
+        interfaces: &IndexMap<String, Arc<Interface>>,
+    ) -> Result<World, ConfigError> {
         if !node.entries().is_empty() {
             return Err(self.error(node, "`export` takes only children"));
         }
-        let mut exports: Vec<String> = Vec::new();
         for child in node.iter_children() {
-            if child.name().value() != "patch" {
+            match child.name().value() {
+                "profile" if child.children().is_some() => {
+                    return Err(self.error(
+                        child,
+                        "`export`: a profile takes only its name and interface",
+                    ));
+                }
+                "profile" => {}
+                "patch" => {
+                    let patch = self.name(child)?;
+                    return Err(self.error(
+                        child,
+                        format!(
+                            "`export` is a world: export a patch as a profile, \
+                             `profile {patch} \"{PATCH_INTERFACE}{patch}\"`"
+                        ),
+                    ));
+                }
+                other => {
+                    return Err(self.error(
+                        child,
+                        format!("`export` has unknown child node `{other}` (expected `profile`)"),
+                    ));
+                }
+            }
+        }
+        let world = self.world(node, "export", interfaces)?;
+        for (child, (profile, spec)) in node.iter_children().zip(&world) {
+            if !spec.interface.name.starts_with(PATCH_INTERFACE) {
                 return Err(self.error(
                     child,
                     format!(
-                        "`export` takes `patch \"<name>\"` children, not `{}`",
-                        child.name().value()
+                        "`export`: profile `{profile}` is `{}`, but only patches are \
+                         exported for now, `\"{PATCH_INTERFACE}<patch>\"`",
+                        spec.interface.name
                     ),
                 ));
             }
-            let name = self.string(child)?;
-            if exports.contains(&name) {
-                return Err(self.error(child, format!("patch `{name}` is exported twice")));
-            }
-            exports.push(name);
         }
-        Ok(exports)
+        Ok(world)
     }
 
     /// Returns every argument of `node`, each a string.
@@ -1002,11 +1030,18 @@ impl Source<'_> {
 // MARK: Triggers
 
 impl Source<'_> {
-    /// Parses a runner's `trigger`: a command or keys that call a patch.
+    /// Parses a runner's `trigger`: a command or keys that call an exported
+    /// profile.
     fn trigger(&self, node: &KdlNode, name: &str) -> Result<TriggerSpec, ConfigError> {
         for child in node.iter_children() {
             let key = child.name().value();
-            if !["patch", "hook", "command", "keys", "into", "finish"].contains(&key) {
+            if key == "patch" {
+                return Err(self.error(
+                    child,
+                    "a trigger calls a profile of the image's `export`: `profile \"<name>\"`",
+                ));
+            }
+            if !["profile", "hook", "command", "keys", "into", "finish"].contains(&key) {
                 return Err(self.error(
                     child,
                     format!("trigger `{name}` has unknown child node `{key}`"),
@@ -1043,7 +1078,7 @@ impl Source<'_> {
                 .map_err(|error| self.error(child, format!("trigger `{name}`: {error}")))?,
         };
         Ok(TriggerSpec {
-            target: self.required_string(node, "patch")?,
+            target: self.required_string(node, "profile")?,
             hook: self.child_string(node, "hook")?,
             command,
             keys,

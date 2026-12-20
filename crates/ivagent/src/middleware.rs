@@ -117,7 +117,8 @@ pub struct Layer {
 
 #[derive(Clone)]
 pub enum LayerKind {
-    /// Calls the named patch of the image.
+    /// Calls a profile of the image's exports, by name, which
+    /// [`Image::link`](crate::Image::link) resolves to its patch.
     Patch(String),
     Custom(Arc<dyn Middleware>),
     /// Lets an agent's Facilitator stop waiting on a covered invocation

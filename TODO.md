@@ -154,8 +154,9 @@ the answer follows the arrow.
 
 ## Modules (#30)
 
-- [x] `export { patch … }`: what consumers reach; replaces `default_patch`
-- [ ] The exports as a world (`patch:<name>` per export) that another image imports and instantiates, with names `<instance>/<export>/<hook>`
+- [x] `export { profile <name> "patch:<patch>" }`: the module's unnamed world, which consumers instantiate; replaces `default_patch`. The TUI talks to `chat`
+- [ ] Another image imports a module's world and instantiates it, `<instance>/<profile>/<hook>`
+- [ ] Export profiles of other interfaces than patches'
 - [ ] Inputs: an image-level `binding` the importer passes (#32), or slots the instantiator fills
 - [ ] Serve an image's exported world over MCP, so another harness consumes it
 

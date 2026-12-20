@@ -59,14 +59,14 @@ enum Command {
     },
     /// Opens the TUI (the default).
     Tui {
-        /// The exported patch new sessions talk to; the first by default.
-        #[arg(long)]
-        patch: Option<String>,
+        /// The exported profile new sessions talk to.
+        #[arg(long, default_value = "chat")]
+        profile: String,
     },
-    /// Calls an exported patch once and prints the outcome as JSON.
-    /// Messages are echoed to stderr as they arrive.
+    /// Calls an exported profile's patch once and prints the outcome as
+    /// JSON. Messages are echoed to stderr as they arrive.
     Call {
-        patch: String,
+        profile: String,
         /// The hook input, as JSON.
         input: String,
         /// The hook to enter through; the patch's only hook by default.
@@ -80,7 +80,8 @@ enum Command {
         #[arg(long)]
         new_session: bool,
     },
-    /// Lists exported patches with their input and output interfaces.
+    /// Lists the image's exported profiles with their patches' input and
+    /// output interfaces.
     Patches,
     /// Connects to the runner's MCP servers now, authorizing any that use
     /// OAuth, rather than when an agent first uses them.
@@ -123,7 +124,9 @@ async fn main() -> anyhow::Result<()> {
         .with_ansi(false)
         .init();
 
-    let command = cli.command.unwrap_or(Command::Tui { patch: None });
+    let command = cli.command.unwrap_or(Command::Tui {
+        profile: "chat".to_owned(),
+    });
     if matches!(command, Command::Tui { .. }) && !cli.no_nvim {
         nvim::exec();
     }
@@ -217,20 +220,12 @@ async fn main() -> anyhow::Result<()> {
         Command::Build { .. } | Command::Login { .. } | Command::Import { .. } => {
             unreachable!("handled before connecting")
         }
-        Command::Tui { patch } => {
+        Command::Tui { profile: patch } => {
             let triggers = runner.triggers(&runtime)?;
-            let patch = match patch {
-                Some(patch) => patch,
-                None => runtime
-                    .patches
-                    .keys()
-                    .next()
-                    .context("the image exports nothing")?
-                    .clone(),
-            };
             anyhow::ensure!(
                 runtime.patches.contains_key(&patch),
-                "the image doesn't export patch `{patch}`"
+                "the image exports no profile `{patch}` for the TUI to talk to; add one, \
+                 e.g. `export {{ profile {patch} \"patch:assistant\" }}`"
             );
             let result = ivtui::run(ivtui::Options {
                 harness: harness.clone(),
@@ -246,7 +241,7 @@ async fn main() -> anyhow::Result<()> {
             result
         }
         Command::Call {
-            patch: name,
+            profile: name,
             input,
             hook,
             session,
@@ -255,7 +250,7 @@ async fn main() -> anyhow::Result<()> {
             let patch = runtime
                 .patches
                 .get(&name)
-                .with_context(|| format!("the image doesn't export patch `{name}`"))?;
+                .with_context(|| format!("the image exports no profile `{name}`"))?;
             let hook: ivcore::NodeId = match hook {
                 Some(hook) => hook.as_str().into(),
                 None => {
@@ -263,7 +258,7 @@ async fn main() -> anyhow::Result<()> {
                     match hooks.as_slice() {
                         [hook] => hook.clone(),
                         _ => anyhow::bail!(
-                            "patch `{name}` has {} hooks; choose one with `--hook`",
+                            "profile `{name}`'s patch has {} hooks; choose one with `--hook`",
                             hooks.len()
                         ),
                     }
