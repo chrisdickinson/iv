@@ -155,6 +155,7 @@ the answer follows the arrow.
 ## Modules (#30)
 
 - [x] `export { profile <name> "patch:<patch>" }`: the module's unnamed world, which consumers instantiate; replaces `default_patch`. The TUI talks to `chat`
+- [ ] Consumers instantiate the exported world, which mints the file's instances beneath it (#37)
 - [ ] Another image imports a module's world and instantiates it, `<instance>/<profile>/<hook>`
 - [ ] Export profiles of other interfaces than patches'
 - [ ] Inputs: an image-level `binding` the importer passes (#32), or slots the instantiator fills
