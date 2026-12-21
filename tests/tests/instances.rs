@@ -11,11 +11,11 @@ use async_trait::async_trait;
 use indexmap::IndexMap;
 use iv_tests::scratch;
 use ivagent::{
-    Deployment, ExportInstance, FactoryBinding, InstanceFactory, Layer, LayerKind, LocalFactory,
-    MemoryStore, Registry, Runtime, Selector, Services,
+    Caller, Deployment, ExportInstance, FactoryBinding, InstanceFactory, Layer, LayerKind,
+    LocalFactory, MemoryStore, Middleware, Registry, Runtime, Selector, Services, Site, ToolImpl,
 };
 use ivconfig::{Config, build};
-use ivcore::{CallOptions, CallOutcome, HarnessHandle, InstanceId};
+use ivcore::{ActionContext, CallOptions, CallOutcome, HarnessHandle, InstanceId};
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
@@ -404,4 +404,108 @@ fn test_an_intercept_names_a_hook_of_a_patch_with_several() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("its patch has several hooks"), "{error}");
+}
+
+#[tokio::test]
+async fn test_a_factory_intercept_can_refuse_minting() {
+    let factory = Arc::new(Counting {
+        dir: scratch("instances-factory-refuse"),
+        ..Counting::default()
+    });
+    let deny = Layer {
+        only: Selector {
+            tools: "*/factory/request".parse().unwrap(),
+            caller: Some(Caller::Factory),
+            ..Selector::default()
+        },
+        kind: LayerKind::Patch {
+            profile: "deny".to_owned(),
+            hook: Some("check".to_owned()),
+        },
+    };
+    let runtime = link_with(factory.clone(), None, Arc::new([deny]));
+    let export = runtime.instantiate(&ivcore::spawn(None));
+    let error = refused(&export, "mine").await;
+    assert!(
+        error.contains("couldn't make instance `own`: own "),
+        "{error}"
+    );
+    assert_eq!(factory.made.load(Ordering::SeqCst), 0);
+}
+
+/// Records the calls it sees, continuing each but `dispose`, which it
+/// refuses.
+#[derive(Default)]
+struct Watching {
+    seen: Mutex<Vec<(String, Value)>>,
+}
+
+#[async_trait]
+impl Middleware for Watching {
+    async fn invoke(
+        &self,
+        ctx: &ActionContext,
+        site: &Site,
+        arguments: Value,
+        next: &Arc<dyn ToolImpl>,
+    ) -> anyhow::Result<Value> {
+        let seen = (site.address().to_string(), arguments.clone());
+        self.seen.lock().unwrap().push(seen);
+        anyhow::ensure!(site.tool != "dispose", "not disposing");
+        next.invoke(ctx, arguments).await
+    }
+}
+
+impl Watching {
+    fn tools(&self) -> Vec<String> {
+        let seen = self.seen.lock().unwrap();
+        seen.iter().map(|(tool, _)| tool.clone()).collect()
+    }
+}
+
+fn watched(name: &str, caller: Option<Caller>) -> (Arc<Counting>, Arc<Watching>, Runtime) {
+    let factory = Arc::new(Counting {
+        dir: scratch(name),
+        ..Counting::default()
+    });
+    let watching = Arc::new(Watching::default());
+    let layer = Layer {
+        only: Selector {
+            caller,
+            ..Selector::default()
+        },
+        ..Layer::custom(watching.clone())
+    };
+    let runtime = link_with(factory.clone(), None, Arc::new([layer]));
+    (factory, watching, runtime)
+}
+
+#[tokio::test]
+async fn test_a_factory_intercept_watches_disposal_without_stopping_it() {
+    let (factory, watching, runtime) = watched("instances-factory-watch", Some(Caller::Factory));
+    let export = runtime.instantiate(&ivcore::spawn(None));
+    let id = read(&export, "mine", "who.txt").await;
+    factory.until_disposed(1).await;
+    assert_eq!(factory.disposed(), std::slice::from_ref(&id));
+    assert_eq!(
+        watching.tools(),
+        [
+            "own/factory/request",
+            "own/factory/ready",
+            "own/factory/dispose"
+        ]
+    );
+    let seen = watching.seen.lock().unwrap();
+    assert_eq!(seen[0].1, json!({"instance": id, "world": "box"}));
+    assert_eq!(seen[2].1["instance"], json!(id));
+    assert!(seen[2].1["handle"]["dir"].is_string(), "{:?}", seen[2].1);
+}
+
+#[tokio::test]
+async fn test_only_a_factory_intercept_sees_a_factorys_calls() {
+    let (factory, watching, runtime) = watched("instances-factory-unseen", None);
+    let export = runtime.instantiate(&ivcore::spawn(None));
+    read(&export, "mine", "who.txt").await;
+    factory.until_disposed(1).await;
+    assert_eq!(watching.tools(), ["own/files/read_file"]);
 }

@@ -660,7 +660,7 @@ impl Linked {
         let index = selected.iter().position(|spec| spec.name == tool)?;
         Some(match caller {
             Caller::Agent => &self.for_agents[index],
-            Caller::Patch => &self.implementations[index],
+            Caller::Patch | Caller::Factory => &self.implementations[index],
         })
     }
 

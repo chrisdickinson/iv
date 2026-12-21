@@ -384,8 +384,13 @@ world without one is minted on the host. `ready` may also answer
 `{config}` for a profile, which runs its built-in implementation on the
 host with that configuration.
 
+**Middleware** selecting `caller="factory"` sees its calls as tools of
+profile `factory` of the instance, in the frame that minted it: it may
+refuse `request` or `ready`, but a `dispose` it doesn't continue is made
+anyway.
+
 Not yet: persisting minted instances, so a crash's leftovers are swept
-with `dispose`; and `caller="factory"` for **Middleware**.
+with `dispose`.
 
 ---
 

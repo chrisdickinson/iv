@@ -100,7 +100,7 @@ the answer follows the arrow.
   - [ ] Propagate `traceparent` to MCP servers in `_meta`
   - [ ] Provider spans (gen_ai conventions) around `complete`
 - [x] `invoke="./<profile>[/<hook>]"`, like triggers' `call`; the hook gets the fields of the call it declares, `instance` and `instance_id` (the minted instance) among them
-- [ ] `caller="factory"`: middleware over a factory's `request`/`ready`/`dispose` (#40)
+- [x] `caller="factory"`: middleware over a factory's `request`/`ready`/`dispose` (#40); `dispose` is watched, not refusable
 - [ ] Let an image require an intercept, as it requires a provider slot, so an unattended image won't link without review
 - [ ] Record a fingerprint of the runner's middleware on Root Frames, beside the image hash
 - [ ] Cache approvals (tool + arguments); record them in the log so resumed leaves don't re-ask
@@ -143,7 +143,7 @@ the answer follows the arrow.
   - [ ] Interface text rendered from config (e.g. a root) still shows the host's
 - [ ] Pass an instance to a patch it calls, explicitly (#32's binding values): a patch's instances are its own today
 - [ ] Persist instances (Postgres): minted id, world, handle, owner, state; sweep with `dispose` at startup, as abandoned records are
-- [ ] `caller="factory"` for middleware, so an approval can gate `request` and never `dispose`
+- [x] `caller="factory"` for middleware, so an approval can gate `request` and never `dispose`
 - [ ] An instance's end (out of memory, a wall-clock limit) posts to its conversation's **Inbox**
 - [ ] Capability requests: an image says what an instance must guarantee (`isolated`, no network), the runner what its factory provides; link checks
 - [ ] Forking an instance from another (`factory_fork`), for N copies of one state
