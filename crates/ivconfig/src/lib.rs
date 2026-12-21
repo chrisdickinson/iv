@@ -4159,7 +4159,7 @@ middleware {
             .middleware
             .iter()
             .map(|layer| match &layer.kind {
-                LayerKind::Patch(patch) => patch.as_str(),
+                LayerKind::Patch { profile, .. } => profile.as_str(),
                 LayerKind::Custom(_) => "custom",
                 LayerKind::Background { .. } => "background",
             })
@@ -4233,13 +4233,20 @@ middleware {
         );
         assert!(
             error("middleware {\n    intercept world=\"w\"\n}\n")
-                .contains("needs `invoke=\"./<profile>\"`"),
+                .contains("needs `invoke=\"./<profile>[/<hook>]\"`"),
             "no invoke"
         );
         let e = error("middleware {\n    intercept invoke=\"approve\"\n}\n");
         assert!(e.contains("isn't an address in the incoming world"), "{e}");
-        let e = error("middleware {\n    intercept invoke=\"./approve/start\"\n}\n");
-        assert!(e.contains("names a profile, `./<profile>`"), "{e}");
+        let runner = RunnerConfig::parse(
+            "middleware {\n    intercept invoke=\"./approve/check\"\n}\n",
+            Path::new("runner.kdl"),
+        )
+        .unwrap();
+        assert!(matches!(
+            &runner.middleware[0].kind,
+            LayerKind::Patch { profile, hook: Some(hook) } if profile == "approve" && hook == "check"
+        ));
         assert!(
             error("middleware {\n    intercept caller=\"robot\" invoke=\"./p\"\n}\n")
                 .contains("not `robot`"),
@@ -4262,7 +4269,7 @@ middleware {
             link_problems(INTERCEPTED, &runner),
             [
                 "intercept `narrow`: hook `start` can't take an intercepted call `{tool, \
-                 world, interface, arguments}` (at `$`: missing required property `path`)",
+                 world, instance, instance_id, profile, interface, arguments}` (at `$`: missing required property `path`)",
                 "intercept `narrow`: its terminals must be `success` and `error`; it has `success`",
                 "intercept `nobody`: the image doesn't export it",
             ]

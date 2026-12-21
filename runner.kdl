@@ -168,8 +168,8 @@ trigger voice {
 // `<instance>/<profile>/<tool>` with `*` for any segment and later segments
 // optional (`"code"` is every tool of `code`), and by `world=` (every
 // instance of a world), `interface=` and `caller=` ("agent" or "patch"),
-// unset matching anything, and `invoke=`s a profile of the image's `export`,
-// `./<profile>`, in place of the tool (see iv.kdl's
+// unset matching anything, and `invoke=`s a hook of a profile of the image's
+// `export`, `./<profile>[/<hook>]`, in place of the tool (see iv.kdl's
 // `approve`). They wrap in the order listed, outermost first. Whatever the
 // patch's `success` gets must satisfy the tool's declared `returns`.
 //

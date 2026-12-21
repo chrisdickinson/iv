@@ -99,6 +99,8 @@ the answer follows the arrow.
 - [ ] Tracing: spans from the **Activation Log** (intercepts are root frames) and an OTLP exporter in ivcli, not a patch
   - [ ] Propagate `traceparent` to MCP servers in `_meta`
   - [ ] Provider spans (gen_ai conventions) around `complete`
+- [x] `invoke="./<profile>[/<hook>]"`, like triggers' `call`; the hook gets the fields of the call it declares, `instance` and `instance_id` (the minted instance) among them
+- [ ] `caller="factory"`: middleware over a factory's `request`/`ready`/`dispose` (#40)
 - [ ] Let an image require an intercept, as it requires a provider slot, so an unattended image won't link without review
 - [ ] Record a fingerprint of the runner's middleware on Root Frames, beside the image hash
 - [ ] Cache approvals (tool + arguments); record them in the log so resumed leaves don't re-ask

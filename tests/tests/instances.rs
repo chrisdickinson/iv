@@ -11,8 +11,8 @@ use async_trait::async_trait;
 use indexmap::IndexMap;
 use iv_tests::scratch;
 use ivagent::{
-    Deployment, ExportInstance, FactoryBinding, InstanceFactory, LocalFactory, MemoryStore,
-    Registry, Runtime, Services,
+    Deployment, ExportInstance, FactoryBinding, InstanceFactory, Layer, LayerKind, LocalFactory,
+    MemoryStore, Registry, Runtime, Selector, Services,
 };
 use ivconfig::{Config, build};
 use ivcore::{CallOptions, CallOutcome, HarnessHandle, InstanceId};
@@ -29,6 +29,30 @@ export {
     profile mine "patch:mine"
     profile shared "patch:shared"
     profile given "patch:given"
+    profile deny "patch:deny"
+}
+
+// An intercept that refuses every call, naming the instance it was going
+// to; one of two hooks, so `invoke=` names it.
+patch deny {
+    hook check {
+        param instance "string"
+        param instance_id "string"
+        out "why"
+    }
+    hook other {
+        out "success"
+    }
+    render why {
+        field error "{{instance}} {{instance_id}}"
+        out "error"
+    }
+    terminal success {
+        returns "any"
+    }
+    terminal error {
+        param error "string"
+    }
 }
 
 patch mine {
@@ -137,11 +161,19 @@ impl Counting {
 }
 
 fn link(factory: Arc<dyn InstanceFactory>, max: Option<usize>) -> Runtime {
+    link_with(factory, max, Arc::new([]))
+}
+
+fn link_with(
+    factory: Arc<dyn InstanceFactory>,
+    max: Option<usize>,
+    middleware: Arc<[Layer]>,
+) -> Runtime {
     let config = Config::parse(HARNESS, Path::new("iv.kdl")).unwrap();
     let services = Services {
         store: Arc::new(MemoryStore::default()),
         events: broadcast::channel(64).0,
-        middleware: Arc::new([]),
+        middleware,
     };
     let factories = IndexMap::from([("box".to_owned(), FactoryBinding::new(factory, max))]);
     build(&config)
@@ -228,7 +260,7 @@ async fn test_inputs_are_the_instantiators() {
     let b = runtime.exports.instantiate_with(&harness, inputs).unwrap();
     let id = read(&a, "given", "who.txt").await;
     assert_eq!(read(&b, "given", "who.txt").await, id);
-    assert_eq!(given.id().map(|id| id.to_string()), Some(id.clone()));
+    assert_eq!(given.id().to_string(), id);
     // Disposing what it was passed to leaves it alone; its holder owns it.
     a.dispose();
     b.dispose();
@@ -298,4 +330,78 @@ async fn test_the_local_factory_copies_its_seed() {
     // With `max 1`, the next entry waits for that one's disposal, then runs.
     assert_eq!(read(&export, "mine", "who.txt").await, "seed");
     assert!(seed.join("who.txt").exists());
+}
+
+/// Calls `profile` in `export`, returning the error its patch fails with.
+async fn refused(export: &Arc<ExportInstance>, profile: &str) -> String {
+    let call = export
+        .call(
+            profile,
+            "start",
+            json!({"path": "who.txt"}),
+            CallOptions::default(),
+        )
+        .unwrap();
+    match call.outcome().await {
+        CallOutcome::Returned { terminal, data } if terminal.as_str() == "failed" => {
+            data["error"].as_str().unwrap().to_owned()
+        }
+        other => panic!("`{profile}` wasn't refused: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn test_intercepts_see_the_instance_before_its_minted() {
+    let factory = Arc::new(Counting {
+        dir: scratch("instances-intercept"),
+        ..Counting::default()
+    });
+    let deny = Layer {
+        only: Selector {
+            tools: "*/files/read_file".parse().unwrap(),
+            ..Selector::default()
+        },
+        kind: LayerKind::Patch {
+            profile: "deny".to_owned(),
+            hook: Some("check".to_owned()),
+        },
+    };
+    let runtime = link_with(factory.clone(), None, Arc::new([deny]));
+    let export = runtime.instantiate(&ivcore::spawn(None));
+    // A patch's instance is new per entry, and named before it's minted.
+    let first = refused(&export, "mine").await;
+    let second = refused(&export, "mine").await;
+    assert!(first.starts_with("own "), "{first}");
+    assert_ne!(first, second);
+    // The image's is the export instance's, the same every call.
+    let shared = refused(&export, "shared").await;
+    assert!(shared.starts_with("shared "), "{shared}");
+    assert_eq!(refused(&export, "shared").await, shared);
+    // Refused, nothing was minted.
+    assert_eq!(factory.made.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn test_an_intercept_names_a_hook_of_a_patch_with_several() {
+    let factory: Arc<dyn InstanceFactory> = Arc::new(Counting::default());
+    let config = Config::parse(HARNESS, Path::new("iv.kdl")).unwrap();
+    let services = Services {
+        store: Arc::new(MemoryStore::default()),
+        events: broadcast::channel(64).0,
+        middleware: Arc::new([Layer::patch("deny")]),
+    };
+    let factories = IndexMap::from([("box".to_owned(), FactoryBinding::new(factory, None))]);
+    let error = build(&config)
+        .unwrap()
+        .link(Deployment {
+            registry: &Registry::builtin(),
+            services: &services,
+            providers: &IndexMap::new(),
+            instances: &IndexMap::new(),
+            factories: &factories,
+            root: Path::new("."),
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("its patch has several hooks"), "{error}");
 }

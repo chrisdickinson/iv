@@ -93,11 +93,12 @@ impl ExportWorld {
     /// passing it `inputs`, which the image's build checked.
     pub(crate) fn instantiate_passing(
         self: &Arc<Self>,
+        id: InstanceId,
         harness: &HarnessHandle,
         inputs: IndexMap<String, Arc<Mint>>,
     ) -> Arc<ExportInstance> {
         Arc::new(ExportInstance {
-            id: InstanceId::generate(),
+            id,
             world: self.clone(),
             harness: harness.clone(),
             mints: Mutex::new(self.agents.locals()),
