@@ -274,6 +274,9 @@ impl Mints {
 pub struct Mint {
     minting: Arc<Minting>,
     name: String,
+    /// Assigned when it's declared, so middleware can name it before it's
+    /// minted.
+    id: InstanceId,
     cell: OnceCell<Arc<Minted>>,
 }
 
@@ -281,7 +284,8 @@ impl std::fmt::Debug for Mint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Mint")
             .field("name", &self.name)
-            .field("minted", &self.cell.get().map(|minted| minted.id))
+            .field("id", &self.id)
+            .field("minted", &self.cell.initialized())
             .finish()
     }
 }
@@ -295,6 +299,7 @@ impl Mint {
         Ok(Arc::new(Self {
             minting: minting.clone(),
             name: name.to_owned(),
+            id: InstanceId::generate(),
             cell: OnceCell::new(),
         }))
     }
@@ -309,9 +314,14 @@ impl Mint {
         &self.spec().world
     }
 
-    /// Its id, once it's minted.
-    pub fn id(&self) -> Option<InstanceId> {
-        self.cell.get().map(|minted| minted.id)
+    /// Its id, which the factory is asked to make it as.
+    pub fn id(&self) -> InstanceId {
+        self.id
+    }
+
+    /// Whether it's minted yet.
+    pub fn is_minted(&self) -> bool {
+        self.cell.initialized()
     }
 
     fn spec(&self) -> &MintSpec {
@@ -330,14 +340,14 @@ impl Mint {
     async fn mint(&self, ctx: &ActionContext) -> anyhow::Result<Minted> {
         let spec = self.spec();
         let agents = &self.minting.agents()?;
-        let id = InstanceId::generate();
+        let id = self.id;
         if let Some(module) = &spec.module {
             // Its inputs are the instances the calling frame holds.
             let mut inputs = IndexMap::new();
             for (input, instance) in &module.inputs {
                 inputs.insert(input.clone(), agents.mint(ctx.root, instance)?);
             }
-            let export = module.world.instantiate_passing(&ctx.harness, inputs);
+            let export = module.world.instantiate_passing(id, &ctx.harness, inputs);
             tracing::debug!(instance = %self.name, id = %export.id(), "instantiated a module");
             return Ok(Minted {
                 id: export.id(),

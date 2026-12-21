@@ -1869,23 +1869,17 @@ impl Source<'_> {
                     let invoke = get("invoke")?.ok_or_else(|| {
                         self.error(
                             child,
-                            "`intercept` needs `invoke=\"./<profile>\"`, the exported profile \
-                             whose patch it calls",
+                            "`intercept` needs `invoke=\"./<profile>[/<hook>]\"`, the \
+                             exported profile whose patch's hook takes the call",
                         )
                     })?;
                     let address = invoke
                         .parse::<ExportAddress>()
                         .map_err(|error| self.error(child, format!("`invoke=`: {error}")))?;
-                    if address.tool.is_some() {
-                        return Err(self.error(
-                            child,
-                            format!(
-                                "`invoke=\"{invoke}\"` names a profile, `./<profile>`: its \
-                                 patch's `start` hook takes the call"
-                            ),
-                        ));
+                    LayerKind::Patch {
+                        profile: address.profile,
+                        hook: address.tool,
                     }
-                    LayerKind::Patch(address.profile)
                 };
                 Ok(Layer {
                     only: Selector {

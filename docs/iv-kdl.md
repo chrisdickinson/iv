@@ -430,9 +430,9 @@ description "Answers a question by reading files in the workspace."
 ## patch hook
 
 A [**Hook**](../taxonomy.md#hook): an entry point, with [`param`](#param)s
-for its input. Output: `out`. An intercept's patch has a hook `start` taking
-`{tool, world, interface, arguments}`, `tool` being the tool's
-[address](#addresses).
+for its input. Output: `out`. An intercept's hook takes those of
+`{tool, world, instance, instance_id, profile, interface, arguments}` it
+declares, `tool` being the tool's [address](#addresses).
 
 ```kdl
 hook start {

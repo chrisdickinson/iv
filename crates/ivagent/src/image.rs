@@ -14,19 +14,19 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
-use ivcore::{HarnessHandle, ImageHash, LinkError, NodeSpec, PatchSpec, Schema};
+use ivcore::{HarnessHandle, ImageHash, InstanceId, LinkError, NodeSpec, PatchSpec, Schema};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::Services;
-use crate::agent::{START, embedded};
+use crate::agent::embedded;
 use crate::attach::Remote;
 use crate::call::{ERROR, SUCCESS};
 use crate::export::{ExportInstance, ExportWorld};
 use crate::interface::{Interface, Linked, ProfileError, ProfileSpec, Rename, Selection};
 use crate::link::{LinkContext, LinkedWorld, ProviderBinding, Registry};
-use crate::middleware::{Layer, LayerKind, Site, Stack, intercept_input};
+use crate::middleware::{Layer, LayerKind, Site, Stack, fit, intercept_input};
 use crate::mint::{FactoryBinding, MintSpec, Minting, ModuleSpec, Resolve};
 use crate::text::ProviderPath;
 use crate::tools::patch::Agents;
@@ -526,9 +526,12 @@ impl Image {
             .middleware
             .iter()
             .map(|layer| match &layer.kind {
-                LayerKind::Patch(profile) => Layer {
+                LayerKind::Patch { profile, hook } => Layer {
                     only: layer.only.clone(),
-                    kind: LayerKind::Patch(self.exports.get(profile).unwrap_or(profile).clone()),
+                    kind: LayerKind::Patch {
+                        profile: self.exports.get(profile).unwrap_or(profile).clone(),
+                        hook: hook.clone().or_else(|| self.only_hook(profile)),
+                    },
                 },
                 _ => layer.clone(),
             })
@@ -773,7 +776,11 @@ impl Image {
     fn check_middleware(&self, layers: &[Layer]) -> Vec<LinkProblem> {
         let mut problems = Vec::new();
         for layer in layers {
-            let LayerKind::Patch(name) = &layer.kind else {
+            let LayerKind::Patch {
+                profile: name,
+                hook,
+            } = &layer.kind
+            else {
                 continue;
             };
             let mut problem = |message: String| {
@@ -793,16 +800,29 @@ impl Image {
                 interface: String::new(),
                 tool: String::new(),
             };
-            match patch.nodes.get(START) {
+            let hook = match (hook, self.only_hook(name)) {
+                (Some(hook), _) => hook.clone(),
+                (None, Some(hook)) => hook,
+                (None, None) => {
+                    problem(
+                        "its patch has several hooks: name the one that takes the call, \
+                         `./<profile>/<hook>`"
+                            .to_owned(),
+                    );
+                    continue;
+                }
+            };
+            match patch.nodes.get(hook.as_str()) {
                 Some(NodeSpec::Hook { schema }) => {
-                    if let Err(error) = schema.validate(&intercept_input(&sample, json!({}))) {
+                    let input = intercept_input(&sample, Some(InstanceId::generate()), json!({}));
+                    if let Err(error) = schema.validate(&fit(schema, input)) {
                         problem(format!(
-                            "hook `{START}` can't take an intercepted call `{{tool, world, \
-                             interface, arguments}}` ({error})"
+                            "hook `{hook}` can't take an intercepted call `{{tool, world, \
+                             instance, instance_id, profile, interface, arguments}}` ({error})"
                         ));
                     }
                 }
-                _ => problem(format!("it has no hook `{START}`")),
+                _ => problem(format!("it has no hook `{hook}`")),
             }
             let terminals: Vec<&str> = patch
                 .nodes
@@ -829,9 +849,15 @@ impl Image {
         self.patches.get(self.exports.get(profile)?)
     }
 
-    /// Returns a problem for each instance the runner configures that the
-    /// image doesn't have, and each profile it configures in an instance
-    /// whose world doesn't have it.
+    /// Returns exported profile `profile`'s patch's hook, if it has one.
+    fn only_hook(&self, profile: &str) -> Option<String> {
+        let hooks = hooks(self.exported(profile)?);
+        match hooks.len() {
+            1 => hooks.into_keys().next(),
+            _ => None,
+        }
+    }
+
     /// The module whose names `name` is qualified with: `<world>/…`.
     fn module_of(&self, name: &str) -> Option<&str> {
         let (world, _) = name.split_once('/')?;
@@ -840,6 +866,9 @@ impl Image {
             .map(|(world, _)| world.as_str())
     }
 
+    /// Returns a problem for each instance the runner configures that the
+    /// image doesn't have, and each profile it configures in an instance
+    /// whose world doesn't have it.
     fn unknown_config(&self, config: &IndexMap<String, InstanceConfig>) -> Vec<LinkProblem> {
         let mut problems = Vec::new();
         for (instance, instance_config) in config {

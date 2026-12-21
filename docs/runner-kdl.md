@@ -149,12 +149,16 @@ background interface="shell" yield_secs=10
 
 ## middleware intercept
 
-Calls a profile of the image's `export` (`invoke="./<profile>"`) in place
-of each tool it selects.
-`caller=` narrows it to `"agent"` (a model's calls) or `"patch"` (Call
-Actions and scripts). The patch's `start` hook gets `{world, instance,
-profile, interface, tool, arguments}`; its terminals are `success` (the
-tool's result) and `error`, and a `next` node continues the call.
+Calls a hook of a profile of the image's `export`,
+`invoke="./<profile>[/<hook>]"` (the patch's only hook by default), in place
+of each tool it selects. `caller=` narrows it to `"agent"` (a model's calls)
+or `"patch"` (Call Actions and scripts). The hook gets those of
+`{tool, world, instance, instance_id, profile, interface, arguments}` it
+declares: `tool` is the tool's address, `instance` the instance as declared,
+and `instance_id` the one the call goes to, as minted for the caller (named
+before it's minted, so a refused call mints nothing). The patch's terminals
+are `success` (the tool's result) and `error`, and a `next` node continues
+the call.
 
 ```kdl
 intercept world="sandbox" caller="agent" invoke="./approve"
