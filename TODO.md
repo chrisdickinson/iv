@@ -167,7 +167,8 @@ the answer follows the arrow.
   - [ ] `list_modules` lists `iv:./<profile>`
 - [x] Another file imports a module's world and instantiates it, `<instance>/<profile>/<hook>`: `import <world> "<path>"`; an instance of it is an `ExportInstance` of the module, minted where it's declared, passed its `input`s
   - [ ] Map a module's provider slots (today they're filled by name)
-  - [ ] Middleware inside a module: the importer's intercepts see calls into it, not its calls to instances it was passed
+  - [x] The importer's intercepts cover a module's calls to instances it was passed: those calls go through the importer's stack, pinned to the passed instance
+  - [ ] Middleware over a module's own instances: today they're opaque to the importer
   - [ ] Import by URL or from a built image, pinned by hash
   - [ ] Agents' tool names for a module's profiles (`<profile>` or `<profile>_<hook>`): settle against `rename`
 - [ ] Export profiles of other interfaces than patches'

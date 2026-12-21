@@ -30,6 +30,7 @@ use crate::image::InstanceOwner;
 use crate::interface::{Factory, Linked, ProfileSpec, Provided, Request};
 use crate::link::{LinkedWorld, Registry};
 use crate::mcp::{Auth, McpServer, Transport};
+use crate::middleware::{Caller, Layer, Stack};
 use crate::tools::patch::Agents;
 use crate::world::ToolImpl;
 
@@ -216,6 +217,8 @@ pub(crate) struct Minting {
     pub(crate) root: PathBuf,
     /// The runtime's agents, which hold this.
     pub(crate) agents: Weak<Agents>,
+    /// The runner's middleware, for a call pinned to one of its instances.
+    pub(crate) layers: Vec<Layer>,
 }
 
 impl Minting {
@@ -278,6 +281,9 @@ pub struct Mint {
     /// minted.
     id: InstanceId,
     cell: OnceCell<Arc<Minted>>,
+    /// Its tools inside its runtime's middleware, for a module it's passed
+    /// to: [`Mint::pinned`].
+    pinned: std::sync::OnceLock<LinkedWorld>,
 }
 
 impl std::fmt::Debug for Mint {
@@ -301,6 +307,7 @@ impl Mint {
             name: name.to_owned(),
             id: InstanceId::generate(),
             cell: OnceCell::new(),
+            pinned: std::sync::OnceLock::new(),
         }))
     }
 
@@ -322,6 +329,35 @@ impl Mint {
     /// Whether it's minted yet.
     pub fn is_minted(&self) -> bool {
         self.cell.initialized()
+    }
+
+    /// Its tools, each inside the middleware of the runtime it belongs to
+    /// and calling this instance, whichever frame calls it: how a module
+    /// calls an instance it was passed, so the importer's middleware covers
+    /// what the module does with it.
+    pub(crate) fn pinned(self: &Arc<Self>) -> anyhow::Result<&LinkedWorld> {
+        if let Some(pinned) = self.pinned.get() {
+            return Ok(pinned);
+        }
+        let agents = self.minting.agents()?;
+        let stack = Stack::new(&self.minting.layers, &agents);
+        let spec = self.spec();
+        let mut profiles = IndexMap::new();
+        for (name, linked) in &spec.profiles.profiles {
+            let mut linked = linked.clone();
+            let mint = Arc::downgrade(self);
+            linked.resolve_with(|tool, _, host| {
+                Arc::new(Pinned {
+                    mint: mint.clone(),
+                    profile: name.clone(),
+                    tool: tool.to_owned(),
+                    host,
+                })
+            });
+            linked.wrap_pinned(&stack, &spec.world, &self.name, Some(self.id));
+            profiles.insert(name.clone(), linked);
+        }
+        Ok(self.pinned.get_or_init(|| LinkedWorld { profiles }))
     }
 
     fn spec(&self) -> &MintSpec {
@@ -518,6 +554,9 @@ pub(crate) struct Resolve {
     pub(crate) instance: String,
     pub(crate) profile: String,
     pub(crate) tool: String,
+    /// Who it's linked for: an instance passed in from another runtime is
+    /// called through that runtime's middleware for the same caller.
+    pub(crate) caller: Caller,
     /// The host's implementation, for an instance without a factory.
     pub(crate) host: Arc<dyn ToolImpl>,
     pub(crate) agents: Arc<Agents>,
@@ -527,23 +566,85 @@ pub(crate) struct Resolve {
 impl ToolImpl for Resolve {
     async fn invoke(&self, ctx: &ActionContext, arguments: Value) -> anyhow::Result<Value> {
         let mint = self.agents.mint(ctx.root, &self.instance)?;
-        let minted = mint.minted(ctx).await?;
-        let Some(linked) = minted.profiles.get(&self.profile) else {
-            return self.host.invoke(ctx, arguments).await;
-        };
-        if let Some(attachment) = linked.attachment() {
-            attachment.attach(&Scope::Runner).await?;
+        if !Arc::ptr_eq(&mint.minting, self.agents.minting()?) {
+            // Passed in by an importer: its middleware covers the call.
+            let pinned = mint.pinned()?;
+            let implementation = pinned
+                .profiles
+                .get(&self.profile)
+                .and_then(|linked| linked.tool_for(&self.tool, self.caller))
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "instance `{}` profile `{}` has no tool `{}`",
+                        self.instance,
+                        self.profile,
+                        self.tool
+                    )
+                })?
+                .clone();
+            return implementation.invoke(ctx, arguments).await;
         }
-        let (_, implementation) = linked.tool(&self.tool).ok_or_else(|| {
-            anyhow::anyhow!(
-                "instance `{}` profile `{}` has no tool `{}`",
-                self.instance,
-                self.profile,
-                self.tool
-            )
-        })?;
-        implementation.invoke(ctx, arguments).await
+        let minted = mint.minted(ctx).await?;
+        call_minted(
+            &minted,
+            &self.profile,
+            &self.tool,
+            &self.host,
+            ctx,
+            arguments,
+        )
+        .await
     }
+}
+
+/// A tool of one instance, called from another runtime.
+struct Pinned {
+    mint: Weak<Mint>,
+    profile: String,
+    tool: String,
+    host: Arc<dyn ToolImpl>,
+}
+
+#[async_trait]
+impl ToolImpl for Pinned {
+    async fn invoke(&self, ctx: &ActionContext, arguments: Value) -> anyhow::Result<Value> {
+        let mint = self
+            .mint
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("the instance is disposed"))?;
+        let minted = mint.minted(ctx).await?;
+        call_minted(
+            &minted,
+            &self.profile,
+            &self.tool,
+            &self.host,
+            ctx,
+            arguments,
+        )
+        .await
+    }
+}
+
+/// Calls `tool` of `profile` of a minted instance: the factory's, or
+/// without one, the host's.
+async fn call_minted(
+    minted: &Minted,
+    profile: &str,
+    tool: &str,
+    host: &Arc<dyn ToolImpl>,
+    ctx: &ActionContext,
+    arguments: Value,
+) -> anyhow::Result<Value> {
+    let Some(linked) = minted.profiles.get(profile) else {
+        return host.invoke(ctx, arguments).await;
+    };
+    if let Some(attachment) = linked.attachment() {
+        attachment.attach(&Scope::Runner).await?;
+    }
+    let (_, implementation) = linked
+        .tool(tool)
+        .ok_or_else(|| anyhow::anyhow!("instance profile `{profile}` has no tool `{tool}`"))?;
+    implementation.invoke(ctx, arguments).await
 }
 
 impl Agents {

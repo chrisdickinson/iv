@@ -74,8 +74,9 @@ patch has one hook (`tinker`), and `<profile>_<hook>` otherwise; addresses
 name the hook, `helper/tinker/start`. The module's provider slots are filled
 by name, as this file's are. The runner configures its instances and gives
 its worlds factories by qualified name: `instance "tinkerer/box"`,
-`world "tinkerer/sandbox"`. Middleware sees calls into the module, not the
-module's own calls.
+`world "tinkerer/sandbox"`. Middleware sees calls into the module, and the
+module's calls to instances it was passed (an intercept on `box` covers what
+`tinkerer` does with `box`), but not its calls to its own instances.
 
 ```kdl
 import tinkerer "./tinkerer.kdl"

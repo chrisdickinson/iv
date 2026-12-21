@@ -11,7 +11,7 @@ use std::sync::Arc;
 use anyhow::Context;
 use indexmap::IndexMap;
 use ivcore::schema::Kind;
-use ivcore::{Schema, SchemaError};
+use ivcore::{InstanceId, Schema, SchemaError};
 use ivllm::ToolDefinition;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -641,17 +641,27 @@ impl Linked {
     /// before middleware wraps it.
     pub(crate) fn resolve_with(
         &mut self,
-        resolve: impl Fn(&str, Arc<dyn ToolImpl>) -> Arc<dyn ToolImpl>,
+        resolve: impl Fn(&str, Caller, Arc<dyn ToolImpl>) -> Arc<dyn ToolImpl>,
     ) {
         let Ok(selected) = self.profile.check() else {
             return;
         };
         let names: Vec<String> = selected.iter().map(|spec| spec.name.clone()).collect();
         for (index, name) in names.iter().enumerate() {
-            let resolved = resolve(name, self.implementations[index].clone());
-            self.implementations[index] = resolved.clone();
-            self.for_agents[index] = resolved;
+            let implementation = self.implementations[index].clone();
+            self.implementations[index] = resolve(name, Caller::Patch, implementation.clone());
+            self.for_agents[index] = resolve(name, Caller::Agent, implementation);
         }
+    }
+
+    /// Returns tool `tool`'s implementation for `caller`.
+    pub(crate) fn tool_for(&self, tool: &str, caller: Caller) -> Option<&Arc<dyn ToolImpl>> {
+        let selected = self.profile.check().ok()?;
+        let index = selected.iter().position(|spec| spec.name == tool)?;
+        Some(match caller {
+            Caller::Agent => &self.for_agents[index],
+            Caller::Patch => &self.implementations[index],
+        })
     }
 
     /// Returns the names of the tools the profile selects, before renaming.
@@ -665,6 +675,18 @@ impl Linked {
     /// Wraps each of the profile's tools, a profile of `world` linked into
     /// `instance`, in the layers of `stack` covering it.
     pub fn wrap(&mut self, stack: &Stack, world: &str, instance: &str) {
+        self.wrap_pinned(stack, world, instance, None);
+    }
+
+    /// Wraps the profile's tools as [`Linked::wrap`] does, telling the
+    /// layers the instance the call goes to, when it's pinned to one.
+    pub(crate) fn wrap_pinned(
+        &mut self,
+        stack: &Stack,
+        world: &str,
+        instance: &str,
+        minted: Option<InstanceId>,
+    ) {
         let Ok(selected) = self.profile.check() else {
             return;
         };
@@ -675,6 +697,7 @@ impl Linked {
                 profile: self.profile.name.clone(),
                 interface: self.profile.interface.name.clone(),
                 tool: spec.name.clone(),
+                minted,
             };
             let implementation = self.implementations[index].clone();
             self.for_agents[index] =

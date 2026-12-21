@@ -11,8 +11,8 @@ use async_trait::async_trait;
 use indexmap::IndexMap;
 use iv_tests::scratch;
 use ivagent::{
-    Deployment, ExportInstance, FactoryBinding, InstanceFactory, MemoryStore, Registry, Runtime,
-    Services,
+    Deployment, ExportInstance, FactoryBinding, InstanceFactory, Layer, MemoryStore, Registry,
+    Runtime, Selector, Services,
 };
 use ivconfig::{Config, build};
 use ivcore::{CallOptions, CallOutcome, InstanceId};
@@ -79,6 +79,25 @@ instance shared "lib" {
 export {
     profile shared "patch:shared"
     profile fresh "patch:fresh"
+    profile deny "patch:deny"
+}
+patch deny {
+    hook start {
+        param instance "string"
+        param instance_id "string"
+        param tool "string"
+        out "why"
+    }
+    render why {
+        field error "{{tool}} {{instance_id}}"
+        out "error"
+    }
+    terminal success {
+        returns "any"
+    }
+    terminal error {
+        param error "string"
+    }
 }
 patch shared {
     hook theirs_in {
@@ -196,6 +215,10 @@ fn files(name: &str, harness: &str, module: &str) -> PathBuf {
 /// Links the harness, `box` made by `outer` and the module's `files` by
 /// `inner`.
 fn link(name: &str) -> (Arc<Counting>, Arc<Counting>, Runtime) {
+    link_with(name, Arc::new([]))
+}
+
+fn link_with(name: &str, middleware: Arc<[Layer]>) -> (Arc<Counting>, Arc<Counting>, Runtime) {
     let path = files(name, HARNESS, MODULE);
     let dir = path.parent().unwrap();
     let outer = Counting::new("outer", dir.join("outer"));
@@ -213,7 +236,7 @@ fn link(name: &str) -> (Arc<Counting>, Arc<Counting>, Runtime) {
     let services = Services {
         store: Arc::new(MemoryStore::default()),
         events: broadcast::channel(64).0,
-        middleware: Arc::new([]),
+        middleware,
     };
     let runtime = build(&Config::load(&path).unwrap())
         .unwrap()
@@ -314,4 +337,41 @@ fn test_an_import_cant_import_itself() {
     );
     let error = Config::load(&path).unwrap_err().to_string();
     assert!(error.contains("imports itself"), "{error}");
+}
+
+#[tokio::test]
+async fn test_the_importers_middleware_covers_what_it_passes() {
+    let deny = Layer {
+        only: Selector {
+            tools: "box/files/read_file".parse().unwrap(),
+            ..Selector::default()
+        },
+        ..Layer::patch("deny")
+    };
+    let (outer, _, runtime) = link_with("modules-middleware", Arc::new([deny]));
+    let export = runtime.instantiate(&ivcore::spawn(None));
+    // The module reads `box`, passed in as its `code`: the importer's
+    // intercept on `box` refuses it, naming the instance it was passed.
+    let call = export
+        .call(
+            "shared",
+            "theirs_in",
+            json!({"path": "who.txt"}),
+            CallOptions::default(),
+        )
+        .unwrap();
+    let refused = match call.outcome().await {
+        CallOutcome::Returned { data, .. } => data,
+        other => panic!("{other:?}"),
+    };
+    let error = refused["output"]["error"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(error.starts_with("box/files/read_file "), "{refused}");
+    // Its own instance, not the importer's, isn't covered.
+    let mine = who(&export, "shared", "mine_in").await;
+    assert!(mine.starts_with("inner:"), "{mine}");
+    // Refused, `box` was never minted.
+    assert_eq!(outer.made(), 0);
 }

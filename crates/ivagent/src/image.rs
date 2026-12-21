@@ -669,11 +669,12 @@ impl Image {
                         host.insert(profile.clone(), linked.clone());
                         // Each tool calls the instance its caller's frame
                         // holds, inside the middleware around it.
-                        linked.resolve_with(|tool, implementation| {
+                        linked.resolve_with(|tool, caller, implementation| {
                             Arc::new(Resolve {
                                 instance: instance.clone(),
                                 profile: profile.clone(),
                                 tool: tool.to_owned(),
+                                caller,
                                 host: implementation,
                                 agents: agents.clone(),
                             })
@@ -740,6 +741,7 @@ impl Image {
             services: deployment.services.clone(),
             root: deployment.root.to_owned(),
             agents: Arc::downgrade(&agents),
+            layers: layers.clone(),
         }));
         let capabilities = self
             .exports
@@ -799,6 +801,7 @@ impl Image {
                 profile: String::new(),
                 interface: String::new(),
                 tool: String::new(),
+                minted: None,
             };
             let hook = match (hook, self.only_hook(name)) {
                 (Some(hook), _) => hook.clone(),

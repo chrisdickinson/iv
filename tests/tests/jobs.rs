@@ -195,6 +195,7 @@ fn test_background_applies_to_agents_only() {
         profile: "p".to_owned(),
         interface: interface.to_owned(),
         tool: "run".to_owned(),
+        minted: None,
     };
     let tool = plain();
     let wrap = |site: &Site, caller| stack.wrap(site, caller, tool.clone(), &Schema::any());

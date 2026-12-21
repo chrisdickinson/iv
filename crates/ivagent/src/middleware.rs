@@ -55,6 +55,9 @@ pub struct Site {
     pub interface: String,
     /// The tool's name in its interface, before any renaming.
     pub tool: String,
+    /// The instance the call goes to, when the site is pinned to one: an
+    /// importer's instance, called from inside a module it was passed to.
+    pub minted: Option<InstanceId>,
 }
 
 impl Site {
@@ -413,11 +416,12 @@ impl Middleware for PatchIntercept {
             caller: Some(format!("intercept:{}", ctx.record)),
         };
         // The instance the call resolves to, as minted for this frame.
-        let instance = self
-            .agents
-            .mint(ctx.root, &site.instance)
-            .ok()
-            .map(|mint| mint.id());
+        let instance = site.minted.or_else(|| {
+            self.agents
+                .mint(ctx.root, &site.instance)
+                .ok()
+                .map(|mint| mint.id())
+        });
 
         let hook = ivcore::NodeId::from(self.hook.as_str());
         let mut input = intercept_input(site, instance, arguments.clone());
@@ -604,6 +608,7 @@ mod tests {
             profile: "shell".into(),
             interface: "shell".into(),
             tool: "bash".into(),
+            minted: None,
         };
         let world = Selector {
             world: Some("sandbox".into()),
