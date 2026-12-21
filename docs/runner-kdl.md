@@ -152,7 +152,8 @@ background interface="shell" yield_secs=10
 Calls a hook of a profile of the image's `export`,
 `invoke="./<profile>[/<hook>]"` (the patch's only hook by default), in place
 of each tool it selects. `caller=` narrows it to `"agent"` (a model's calls)
-or `"patch"` (Call Actions and scripts). The hook gets those of
+or `"patch"` (Call Actions and scripts), or selects a
+[factory](#world)'s calls with `"factory"`. The hook gets those of
 `{tool, world, instance, instance_id, profile, interface, arguments}` it
 declares: `tool` is the tool's address, `instance` the instance as declared,
 and `instance_id` the one the call goes to, as minted for the caller (named
@@ -162,6 +163,20 @@ the call.
 
 ```kdl
 intercept world="sandbox" caller="agent" invoke="./approve"
+```
+
+Only `caller="factory"` sees a factory's calls, which reach it as tools of
+profile and interface `factory`, `<instance>/factory/<tool>`: `request`
+(`arguments` `{instance, world}`, result `{handle}`), `ready`
+(`{instance, handle}`, result `{servers}`) and `dispose`
+(`{instance, handle}`). They run in the frame whose call minted the
+instance, so an approval or a budget can refuse `request` or `ready`, and
+nothing is minted. A `dispose` the intercept doesn't continue is made
+anyway: it can watch a disposal, not stop it. A factory is called with its
+own arguments, whatever the intercept continues it with.
+
+```kdl
+intercept "*/factory/request" world="sandbox" caller="factory" invoke="./approve_vm"
 ```
 
 ---

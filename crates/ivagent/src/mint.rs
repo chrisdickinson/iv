@@ -7,18 +7,26 @@
 //! and disposed when its owner ends. Without a factory an instance is the
 //! runner's host: its tools are the ones linked with the image.
 //!
+//! A factory's calls go through the runner's middleware that selects
+//! `caller="factory"`, as tools of profile `factory` of the instance
+//! (`<instance>/factory/<tool>`), in the frame whose call minted it: an
+//! intercept can refuse `request` or `ready`, so nothing is minted, but not
+//! `dispose`, which the factory is asked for even if the intercept doesn't
+//! continue it.
+//!
 //! Tools resolve their instance when they're called, through the calling
 //! frame (see [`crate::tools::patch::Frame`]): linking wraps each instance
 //! tool in [`Resolve`], which finds the minted instance and calls its
 //! implementation of the tool.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use async_trait::async_trait;
 use indexmap::IndexMap;
 use ivcore::schema::Kind;
-use ivcore::{ActionContext, InstanceId, NodeId, RecordId};
+use ivcore::{ActionContext, InstanceId, NodeId, RecordId, Schema};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
@@ -30,7 +38,7 @@ use crate::image::InstanceOwner;
 use crate::interface::{Factory, Linked, ProfileSpec, Provided, Request};
 use crate::link::{LinkedWorld, Registry};
 use crate::mcp::{Auth, McpServer, Transport};
-use crate::middleware::{Caller, Layer, Stack};
+use crate::middleware::{Caller, Layer, Site, Stack};
 use crate::tools::patch::Agents;
 use crate::world::ToolImpl;
 
@@ -227,6 +235,118 @@ impl Minting {
             .upgrade()
             .ok_or_else(|| anyhow::anyhow!("the runtime is gone"))
     }
+
+    /// Makes `call` to instance `instance`'s factory, for `ctx`, inside the
+    /// middleware selecting it.
+    async fn call_factory(
+        &self,
+        ctx: &ActionContext,
+        instance: &str,
+        call: &Arc<FactoryCall>,
+    ) -> anyhow::Result<Value> {
+        let implementation: Arc<dyn ToolImpl> = call.clone();
+        let implementation = match self.agents() {
+            Ok(agents) => {
+                let site = Site {
+                    world: self.instances[instance].world.clone(),
+                    instance: instance.to_owned(),
+                    profile: FACTORY.to_owned(),
+                    interface: FACTORY.to_owned(),
+                    tool: call.tool.name().to_owned(),
+                    minted: Some(call.id),
+                };
+                Stack::new(&self.layers, &agents).wrap(
+                    &site,
+                    Caller::Factory,
+                    implementation,
+                    &Schema::any(),
+                )
+            }
+            Err(_) => implementation,
+        };
+        implementation.invoke(ctx, call.arguments()).await
+    }
+}
+
+/// The profile and interface a factory's calls have, to middleware.
+const FACTORY: &str = "factory";
+
+#[derive(Clone, Copy)]
+enum FactoryTool {
+    Request,
+    Ready,
+    Dispose,
+}
+
+impl FactoryTool {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Request => "request",
+            Self::Ready => "ready",
+            Self::Dispose => "dispose",
+        }
+    }
+}
+
+/// A call to a factory, as a tool middleware wraps: `request {instance,
+/// world}` → `{handle}`, `ready {instance, handle}` → `{servers}`, `dispose
+/// {instance, handle}` → `{}`. It's made with its own arguments, whatever
+/// an intercept continues it with.
+struct FactoryCall {
+    factory: Arc<dyn InstanceFactory>,
+    tool: FactoryTool,
+    id: InstanceId,
+    world: String,
+    handle: Value,
+    /// Whether the factory was called: a `dispose` an intercept didn't
+    /// continue is made anyway.
+    reached: AtomicBool,
+}
+
+impl FactoryCall {
+    fn new(
+        factory: &Arc<dyn InstanceFactory>,
+        tool: FactoryTool,
+        id: InstanceId,
+        world: &str,
+        handle: Value,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            factory: factory.clone(),
+            tool,
+            id,
+            world: world.to_owned(),
+            handle,
+            reached: AtomicBool::new(false),
+        })
+    }
+
+    fn arguments(&self) -> Value {
+        match self.tool {
+            FactoryTool::Request => json!({"instance": self.id, "world": self.world}),
+            _ => json!({"instance": self.id, "handle": self.handle}),
+        }
+    }
+
+    async fn call(&self) -> anyhow::Result<Value> {
+        self.reached.store(true, Ordering::SeqCst);
+        let (factory, id) = (&self.factory, self.id);
+        Ok(match self.tool {
+            FactoryTool::Request => json!({"handle": factory.request(id, &self.world).await?}),
+            FactoryTool::Ready => json!({"servers": factory.ready(id, &self.handle).await?}),
+            FactoryTool::Dispose => {
+                factory.dispose(id, &self.handle).await?;
+                json!({})
+            }
+        })
+    }
+}
+
+#[async_trait]
+impl ToolImpl for FactoryCall {
+    async fn invoke(&self, _ctx: &ActionContext, _arguments: Value) -> anyhow::Result<Value> {
+        self.call().await
+    }
 }
 
 pub(crate) struct MintSpec {
@@ -410,23 +530,49 @@ impl Mint {
             None => None,
         };
         let factory = &binding.factory;
-        let handle = factory.request(id, &spec.world).await.map_err(|error| {
-            anyhow::anyhow!(
-                "{} couldn't make instance `{}`: {error:#}",
-                factory.describe(),
-                self.name
-            )
-        })?;
+        let request = FactoryCall::new(factory, FactoryTool::Request, id, &spec.world, Value::Null);
+        let handle = self
+            .minting
+            .call_factory(ctx, &self.name, &request)
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "{} couldn't make instance `{}`: {error:#}",
+                    factory.describe(),
+                    self.name
+                )
+            })?
+            .get("handle")
+            .cloned()
+            .unwrap_or(Value::Null);
         // Disposed if anything below fails.
         let mut minted = Minted {
             id,
             handle,
-            factory: Some(factory.clone()),
+            factory: Some(Made {
+                factory: factory.clone(),
+                minting: self.minting.clone(),
+                name: self.name.clone(),
+                ctx: ctx.clone(),
+            }),
             profiles: IndexMap::new(),
             export: None,
             _permit: permit,
         };
-        let servers = factory.ready(id, &minted.handle).await?;
+        let ready = FactoryCall::new(
+            factory,
+            FactoryTool::Ready,
+            id,
+            &spec.world,
+            minted.handle.clone(),
+        );
+        let servers = self
+            .minting
+            .call_factory(ctx, &self.name, &ready)
+            .await?
+            .get("servers")
+            .cloned()
+            .unwrap_or(Value::Null);
         for (name, linked) in &spec.profiles.profiles {
             let server = servers.get(name.as_str()).or_else(|| servers.get("*"));
             let Some(server) = server else {
@@ -511,11 +657,20 @@ impl Mint {
 pub(crate) struct Minted {
     pub(crate) id: InstanceId,
     handle: Value,
-    factory: Option<Arc<dyn InstanceFactory>>,
+    factory: Option<Made>,
     profiles: IndexMap<String, Linked>,
     /// An instance of an imported module.
     export: Option<Arc<ExportInstance>>,
     _permit: Option<OwnedSemaphorePermit>,
+}
+
+/// What made an instance: its factory, and the call that minted it, which
+/// middleware sees its disposal as.
+struct Made {
+    factory: Arc<dyn InstanceFactory>,
+    minting: Arc<Minting>,
+    name: String,
+    ctx: ActionContext,
 }
 
 impl Drop for Minted {
@@ -523,17 +678,29 @@ impl Drop for Minted {
         if let Some(export) = self.export.take() {
             export.dispose();
         }
-        let Some(factory) = self.factory.take() else {
+        let Some(made) = self.factory.take() else {
             return;
         };
         let (id, handle) = (self.id, std::mem::take(&mut self.handle));
         // Its permit is held until it's disposed.
         let permit = self._permit.take();
         let dispose = async move {
-            if let Err(error) = factory.dispose(id, &handle).await {
-                tracing::warn!(%id, "disposing an instance failed: {error:#}");
-            } else {
-                tracing::debug!(%id, "disposed");
+            let world = &made.minting.instances[&made.name].world;
+            let call = FactoryCall::new(&made.factory, FactoryTool::Dispose, id, world, handle);
+            let mut result = made
+                .minting
+                .call_factory(&made.ctx, &made.name, &call)
+                .await;
+            if !call.reached.load(Ordering::SeqCst) {
+                // An intercept may watch a disposal, not stop it.
+                if let Err(error) = &result {
+                    tracing::warn!(%id, "middleware refused disposing an instance: {error:#}");
+                }
+                result = call.call().await;
+            }
+            match result {
+                Ok(_) => tracing::debug!(%id, "disposed"),
+                Err(error) => tracing::warn!(%id, "disposing an instance failed: {error:#}"),
             }
             drop(permit);
         };

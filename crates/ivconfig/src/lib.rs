@@ -4152,6 +4152,7 @@ middleware {
     intercept "code/*/read_file" world="code" interface="fs" invoke="./approve"
     intercept caller="agent" invoke="./truncate"
     intercept invoke="./pass"
+    intercept "*/factory/request" caller="factory" invoke="./approve"
 }
 "#,
         );
@@ -4164,7 +4165,7 @@ middleware {
                 LayerKind::Background { .. } => "background",
             })
             .collect();
-        assert_eq!(patches, ["approve", "truncate", "pass"]);
+        assert_eq!(patches, ["approve", "truncate", "pass", "approve"]);
         assert_eq!(
             runner.middleware[0].only,
             Selector {
@@ -4180,6 +4181,7 @@ middleware {
         );
         assert_eq!(runner.middleware[1].only.caller, Some(Caller::Agent));
         assert_eq!(runner.middleware[2].only, Selector::default());
+        assert_eq!(runner.middleware[3].only.caller, Some(Caller::Factory));
     }
 
     #[test]

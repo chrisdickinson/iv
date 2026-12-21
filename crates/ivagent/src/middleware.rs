@@ -67,11 +67,14 @@ impl Site {
     }
 }
 
-/// Who invokes a tool: an agent's model, or a patch's Call Action or script.
+/// Who invokes a tool: an agent's model, a patch's Call Action or script,
+/// or the harness minting or disposing of an instance with its world's
+/// factory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Caller {
     Agent,
     Patch,
+    Factory,
 }
 
 /// A layer between declared tools and their implementations, in Rust. The
@@ -91,7 +94,8 @@ pub trait Middleware: Send + Sync {
 
 // MARK: Configuration
 
-/// Which invocations a layer covers. Unset fields match anything.
+/// Which invocations a layer covers. Unset fields match anything, except
+/// that only a layer naming [`Caller::Factory`] covers a factory's calls.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Selector {
     /// The tools' addresses.
@@ -109,7 +113,10 @@ impl Selector {
             .matches(&site.instance, &site.profile, &site.tool)
             && is(&self.world, &site.world)
             && is(&self.interface, &site.interface)
-            && self.caller.is_none_or(|want| want == caller)
+            && match self.caller {
+                Some(want) => want == caller,
+                None => caller != Caller::Factory,
+            }
     }
 }
 
@@ -622,5 +629,24 @@ mod tests {
         assert!(world.matches(&site("scratch"), Caller::Agent));
         assert!(one.matches(&site("box"), Caller::Agent));
         assert!(!one.matches(&site("scratch"), Caller::Agent));
+    }
+
+    #[test]
+    fn test_only_a_factory_selector_covers_a_factorys_calls() {
+        let site = Site {
+            world: "sandbox".into(),
+            instance: "box".into(),
+            profile: "factory".into(),
+            interface: "factory".into(),
+            tool: "request".into(),
+            minted: None,
+        };
+        let factory = Selector {
+            caller: Some(Caller::Factory),
+            ..Selector::default()
+        };
+        assert!(!Selector::default().matches(&site, Caller::Factory));
+        assert!(factory.matches(&site, Caller::Factory));
+        assert!(!factory.matches(&site, Caller::Agent));
     }
 }

@@ -1840,10 +1840,14 @@ impl Source<'_> {
                     None => None,
                     Some("agent") => Some(Caller::Agent),
                     Some("patch") => Some(Caller::Patch),
+                    Some("factory") => Some(Caller::Factory),
                     Some(other) => {
                         return Err(self.error(
                             child,
-                            format!("`intercept caller=` is \"agent\" or \"patch\", not `{other}`"),
+                            format!(
+                                "`intercept caller=` is \"agent\", \"patch\" or \"factory\", \
+                                 not `{other}`"
+                            ),
                         ));
                     }
                 };
