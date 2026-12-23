@@ -81,7 +81,7 @@ patch redirect {
             import { invocation, next } from "iv:middleware";
             export default () => {
                 const { world, interface: iface, tool, arguments: args } = invocation();
-                if (world !== "w" || iface !== "fs" || tool !== "w/files/read_file") {
+                if (world !== "w" || iface !== "Filesystem" || tool !== "w/files/read_file") {
                     throw new Error(`intercepted ${world}/${iface}/${tool}`);
                 }
                 return next({ ...args, path: "other.txt" });
@@ -113,28 +113,29 @@ fn harness(exports: &[&str]) -> String {
 provider main
 provider small
 world w {{
-    profile files "fs" {{
+    profile files "Filesystem" {{
         except "write_file" "edit_file" "delete_file"
     }}
 }}
 instance w "w"
 world approver {{
-    profile files "fs" {{
+    profile files "Filesystem" {{
         except "write_file" "edit_file" "delete_file"
     }}
 }}
 instance approver "approver"
 
 export {{
-    profile reader "patch:reader"
-    profile read "patch:read"
+    profile reader "patch:reader" {{ passing w "w" }}
+    profile read "patch:read" {{ passing w "w" }}
     profile pass "patch:pass"
     profile deny "patch:deny"
     profile replace "patch:replace"
-    profile approve "patch:approve"
+    profile approve "patch:approve" {{ passing approver "approver" }}
 {exports}}}
 
 patch reader {{
+    input w "w"
     hook start {{
         param message "string"
         out "reader"
@@ -150,6 +151,7 @@ patch reader {{
     }}
 }}
 patch read {{
+    input w "w"
     hook start {{
         param path "string"
         out "call"
@@ -211,6 +213,7 @@ patch replace {{
     }}
 }}
 patch approve {{
+    input approver "approver"
     {START_HOOK}
         out "ask"
     }}
@@ -329,9 +332,10 @@ fn idle() -> Arc<ScriptedProvider> {
 /// Runs the `read` patch on `note.txt`.
 async fn read(runtime: &Runtime) -> (String, Value) {
     outcome(
-        ivcore::spawn(None)
+        runtime
+            .instantiate(&ivcore::spawn(None))
             .call(
-                &runtime.exports.profiles()["read"],
+                "read",
                 START,
                 json!({"path": "note.txt"}),
                 CallOptions::default(),
@@ -373,9 +377,10 @@ fn reading() -> Arc<ScriptedProvider> {
 /// Runs `reader`, returning the tool result its provider saw.
 async fn read_with_agent(runtime: &Runtime, provider: &ScriptedProvider) -> String {
     let (terminal, _) = outcome(
-        ivcore::spawn(None)
+        runtime
+            .instantiate(&ivcore::spawn(None))
             .call(
-                &runtime.exports.profiles()["reader"],
+                "reader",
                 START,
                 json!({"message": "read the note"}),
                 CallOptions::default(),
@@ -583,7 +588,7 @@ async fn test_a_script_truncates_what_agents_see() {
     let for_agents = Layer {
         only: Selector {
             caller: Some(Caller::Agent),
-            interface: Some("fs".into()),
+            interface: Some("Filesystem".into()),
             ..Selector::default()
         },
         ..Layer::patch("truncate")

@@ -5,7 +5,7 @@ database_url "postgres://iv:iv@localhost:54329/iv"
 
 // Configures the profiles of iv.kdl's world instances by name, with keys
 // from their interface's `config` (its `binding` is the image's).
-// Unconfigured profiles get their defaults: `fs` and `command` profiles
+// Unconfigured profiles get their defaults: `Filesystem` and `Command` profiles
 // default `root` to the runner's root. Each instance is configured apart, so
 // two instances of one world can have different roots. An instance's
 // `implement <profile>` implements one of its profiles with an MCP server
@@ -132,7 +132,7 @@ provider main {
 // or later). It's spawned when first used: the first time, macOS asks to let
 // your terminal use the microphone. Alt+V again stops listening and
 // transcribes; Esc stops and discards.
-implement voice {
+implement Voice {
     command "target/iv-voice"
 }
 
@@ -141,7 +141,7 @@ trigger voice {
     command "/voice"
     keys "alt-v"
     into "input"
-    finish "./voice_stop"
+    finish "./voice-stop"
 }
 
 // An MCP server can implement an interface in place of the built-in one, in
@@ -158,7 +158,7 @@ trigger voice {
 // writes an interface for the server's tools into iv.kdl, or updates the one
 // there in place.
 //
-// implement "issues" {
+// implement "Issues" {
 //     mcp "https://mcp.example.com/issues"
 //     auth "oauth"
 // }
@@ -181,6 +181,6 @@ trigger voice {
 //
 // middleware {
 //     intercept "code/cargo" invoke="./approve"
-//     intercept caller="agent" interface="fs" invoke="./truncate"
-//     background interface="shell" yield_secs=10
+//     intercept caller="agent" interface="Filesystem" invoke="./truncate"
+//     background interface="Shell" yield_secs=10
 // }

@@ -154,6 +154,21 @@ impl HarnessHandle {
         input: Value,
         options: CallOptions,
     ) -> Result<Call, CallError> {
+        let (call, ()) = self.call_with(patch, hook, input, options, |_| ())?;
+        Ok(call)
+    }
+
+    /// Calls as [`HarnessHandle::call`] does, running `prepare` with the Root
+    /// Frame's id before any of its actions can, to set up what they look up
+    /// by it.
+    pub fn call_with<T>(
+        &self,
+        patch: &Arc<Patch>,
+        hook: impl Into<NodeId>,
+        input: Value,
+        options: CallOptions,
+        prepare: impl FnOnce(RecordId) -> T,
+    ) -> Result<(Call, T), CallError> {
         let hook = hook.into();
         let schema = patch.hook(&hook).ok_or_else(|| CallError::UnknownHook {
             patch: patch.name().to_string(),
@@ -166,6 +181,7 @@ impl HarnessHandle {
                 error,
             })?;
         let root = RecordId::generate();
+        let prepared = prepare(root);
         let (reply, outcome) = oneshot::channel();
         self.commands
             .send(Command::Call {
@@ -177,7 +193,7 @@ impl HarnessHandle {
                 reply,
             })
             .map_err(|_| CallError::Stopped)?;
-        Ok(Call { root, outcome })
+        Ok((Call { root, outcome }, prepared))
     }
 
     /// Cancels `record` and its descendants. Cancelling a Root Frame ends its

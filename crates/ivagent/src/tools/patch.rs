@@ -13,10 +13,11 @@ use ivllm::ToolDefinition;
 use serde_json::{Value, json};
 
 use crate::export::ExportInstance;
+use crate::image::PatchBinding;
 use crate::interface::{Factory, Provided, Request};
 use crate::link::LinkedWorld;
 use crate::middleware::Pending;
-use crate::mint::{Minting, Mints};
+use crate::mint::{Live, Minting, Mints, Slots};
 use crate::world::{Tool, ToolImpl, ToolProfile};
 
 /// How deep patches may call patches through their tools, counting the
@@ -112,8 +113,9 @@ fn single(
 pub struct Agents {
     /// The schema of each patch's hooks, by patch and hook.
     hooks: IndexMap<String, IndexMap<String, Schema>>,
-    /// The image's exported world: each profile's patch, by profile.
-    exports: IndexMap<String, String>,
+    /// The image's exported world: each profile's patch, and the instances
+    /// it's passed, by profile.
+    exports: IndexMap<String, PatchBinding>,
     patches: OnceLock<IndexMap<String, Arc<Patch>>>,
     /// The linked world instances, for tools that run code against one.
     instances: OnceLock<IndexMap<String, LinkedWorld>>,
@@ -121,9 +123,39 @@ pub struct Agents {
     minting: OnceLock<Arc<Minting>>,
     /// The instances calls outside an export instance use, minted once.
     detached: OnceLock<Arc<Mints>>,
+    /// What the runtime shares with the modules it imports.
+    shared: Arc<Shared>,
+}
+
+/// What a runtime shares with the modules it imports, whose patches call
+/// each other's instances.
+#[derive(Default)]
+pub(crate) struct Shared {
     /// What each running root frame inherited from the call that started
     /// it, by its root frame.
     frames: Mutex<HashMap<RecordId, Frame>>,
+    /// The instances each running `call` passes, by its record.
+    passed: Mutex<HashMap<RecordId, Slots>>,
+    /// How many instances have something to dispose.
+    pub(crate) live: Live,
+}
+
+/// Stops passing instances when dropped.
+pub(crate) struct Passing<'a> {
+    shared: &'a Shared,
+    record: RecordId,
+}
+
+impl Drop for Passing<'_> {
+    fn drop(&mut self) {
+        lock(&self.shared.passed).remove(&self.record);
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl std::fmt::Debug for Agents {
@@ -145,6 +177,11 @@ pub(crate) struct Frame {
     /// The instances its patch entry owns, minted on first use; everything
     /// it runs, and its jobs, share them. A patch it calls gets its own.
     pub(crate) locals: Option<Arc<Mints>>,
+    /// The instances its patch was passed, by slot.
+    pub(crate) slots: Slots,
+    /// Whether it runs a lifecycle's `dispose`, which outlives whatever
+    /// owned the instance.
+    pub(crate) teardown: bool,
 }
 
 impl Default for Frame {
@@ -154,7 +191,49 @@ impl Default for Frame {
             intercepts: Vec::new(),
             export: None,
             locals: None,
+            slots: Slots::new(),
+            teardown: false,
         }
+    }
+}
+
+impl Frame {
+    /// Returns the frame of a patch entry made from this one, in `home`,
+    /// passed `slots`: it keeps the depth and the intercepts, and has its
+    /// own instances.
+    pub(crate) fn entering(
+        self,
+        agents: &Agents,
+        home: Option<Arc<ExportInstance>>,
+        slots: Slots,
+    ) -> Self {
+        Self {
+            locals: agents.locals(home.as_ref(), slots.clone()),
+            export: home,
+            slots,
+            ..self
+        }
+    }
+
+    /// Returns the frame one patch call deeper.
+    pub(crate) fn deeper(self) -> Self {
+        Self {
+            depth: self.depth + 1,
+            ..self
+        }
+    }
+
+    /// The export instance of `agents`' own image it runs in: its own, or
+    /// the one that imported it.
+    pub(crate) fn home(&self, agents: &Agents) -> Option<Arc<ExportInstance>> {
+        let mut export = self.export.clone();
+        while let Some(instance) = export {
+            if instance.world().is_of(agents) {
+                return Some(instance);
+            }
+            export = instance.importer();
+        }
+        None
     }
 }
 
@@ -168,31 +247,60 @@ impl Agents {
             instances: OnceLock::new(),
             minting: OnceLock::new(),
             detached: OnceLock::new(),
-            frames: Mutex::default(),
+            shared: Arc::default(),
         }
     }
 
-    /// Names the image's exported world: each profile's patch, by profile.
-    pub fn exporting(mut self, exports: IndexMap<String, String>) -> Self {
+    /// Names the image's exported world: each profile's patch, and the
+    /// instances it's passed, by profile.
+    pub fn exporting(mut self, exports: IndexMap<String, PatchBinding>) -> Self {
         self.exports = exports;
         self
+    }
+
+    /// Shares the frames of the runtime importing this one.
+    pub(crate) fn sharing(mut self, shared: Arc<Shared>) -> Self {
+        self.shared = shared;
+        self
+    }
+
+    pub(crate) fn shared(&self) -> &Arc<Shared> {
+        &self.shared
     }
 
     /// The exported world's profiles, each with its patch's hooks: the
     /// tools of `iv:./<profile>`.
     pub fn exports(&self) -> impl Iterator<Item = (&str, &IndexMap<String, Schema>)> {
-        self.exports
-            .iter()
-            .filter_map(|(profile, patch)| Some((profile.as_str(), self.hooks.get(patch)?)))
+        self.exports.iter().filter_map(|(profile, export)| {
+            Some((profile.as_str(), self.hooks.get(&export.patch)?))
+        })
     }
 
     /// Returns the patch of exported profile `profile`.
     pub(crate) fn exported(&self, profile: &str) -> anyhow::Result<Arc<Patch>> {
-        let patch = self
-            .exports
+        self.patch(&self.export(profile)?.patch)
+    }
+
+    /// Returns exported profile `profile`'s patch's name, and what it's
+    /// passed.
+    pub(crate) fn export(&self, profile: &str) -> anyhow::Result<&PatchBinding> {
+        self.exports
             .get(profile)
-            .ok_or_else(|| anyhow::anyhow!("the image exports no profile `{profile}`"))?;
-        self.patch(patch)
+            .ok_or_else(|| anyhow::anyhow!("the image exports no profile `{profile}`"))
+    }
+
+    /// Returns the instances exported profile `profile` passes its patch, as
+    /// `home` holds them, or the runtime's own.
+    pub(crate) fn slots(
+        &self,
+        home: Option<&Arc<ExportInstance>>,
+        profile: &str,
+    ) -> anyhow::Result<Slots> {
+        let inputs = &self.export(profile)?.inputs;
+        inputs
+            .iter()
+            .map(|(slot, name)| Ok((slot.clone(), self.instance_of(home, name)?)))
+            .collect()
     }
 
     /// Fills the table of patches. Later calls are ignored.
@@ -207,7 +315,12 @@ impl Agents {
 
     /// Fills what instances are minted from. Later calls are ignored.
     pub(crate) fn fill_minting(&self, minting: Arc<Minting>) {
-        let _ = self.detached.set(Mints::new(minting.clone()));
+        let _ = self.detached.set(Mints::new(
+            minting.clone(),
+            None,
+            Slots::new(),
+            Live::default(),
+        ));
         let _ = self.minting.set(minting);
     }
 
@@ -224,12 +337,43 @@ impl Agents {
             .ok_or_else(|| anyhow::anyhow!("instances aren't linked"))
     }
 
-    /// Returns a new set of instances for an entry into a patch, once
-    /// instances are linked.
-    pub(crate) fn locals(&self) -> Option<Arc<Mints>> {
-        self.minting
-            .get()
-            .map(|minting| Mints::new(minting.clone()))
+    /// Returns a new set of instances for an entry into a patch in `home`,
+    /// passed `slots`, once instances are linked.
+    pub(crate) fn locals(
+        &self,
+        home: Option<&Arc<ExportInstance>>,
+        slots: Slots,
+    ) -> Option<Arc<Mints>> {
+        let minting = self.minting.get()?.clone();
+        let live = home.map(|home| home.live().clone()).unwrap_or_default();
+        Some(Mints::new(minting, home.map(Arc::downgrade), slots, live))
+    }
+
+    /// Lets go of the instances calls outside an export instance use, and
+    /// waits until every instance let go of is disposed.
+    pub(crate) async fn close(&self) {
+        if let Some(detached) = self.detached.get() {
+            detached.clear();
+        }
+        self.shared.live.ended().await;
+    }
+
+    /// Passes `slots` to the patch the action `record` calls, until the
+    /// returned value drops.
+    pub(crate) fn pass(&self, record: RecordId, slots: Slots) -> Passing<'_> {
+        lock(&self.shared.passed).insert(record, slots);
+        Passing {
+            shared: &self.shared,
+            record,
+        }
+    }
+
+    /// Returns the instances the action `record` passes.
+    pub(crate) fn passed(&self, record: RecordId) -> Slots {
+        lock(&self.shared.passed)
+            .get(&record)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Returns the linked instance `name`, once instances are linked.
@@ -249,9 +393,7 @@ impl Agents {
     }
 
     fn frames(&self) -> std::sync::MutexGuard<'_, HashMap<RecordId, Frame>> {
-        self.frames
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        lock(&self.shared.frames)
     }
 
     /// Returns what the root frame `root` inherited.
@@ -268,7 +410,11 @@ impl Agents {
     /// Records what `root` inherits; an export instance it's bound to runs
     /// it until it's forgotten.
     fn record(&self, root: RecordId, frame: Frame) {
-        if let Some(export) = &frame.export {
+        // Disposing the export instance cancels what runs in it, but not
+        // the disposals that follow.
+        if let Some(export) = &frame.export
+            && !frame.teardown
+        {
             export.track(root);
         }
         self.frames().insert(root, frame);
@@ -348,7 +494,7 @@ impl ToolImpl for PatchTool {
 
 /// Calls `hook` of `patch` from the tool call `ctx`, returning `{terminal,
 /// output}`. With `agents`, the call is a frame deeper than its caller's and
-/// inherits the rest of it.
+/// inherits the rest of it but its instances.
 pub(crate) async fn call(
     ctx: &ActionContext,
     patch: &Arc<Patch>,
@@ -357,10 +503,9 @@ pub(crate) async fn call(
     agents: Option<&Arc<Agents>>,
 ) -> anyhow::Result<Value> {
     let frame = agents.map(|agents| {
-        let mut frame = agents.frame(ctx.root);
-        frame.depth += 1;
-        frame.locals = agents.locals();
-        (agents, frame)
+        let frame = agents.frame(ctx.root).deeper();
+        let home = frame.home(agents);
+        (agents, frame.entering(agents, home, Slots::new()))
     });
     call_framed(ctx, patch, hook, arguments, frame).await
 }
@@ -386,8 +531,10 @@ pub(crate) async fn call_framed(
         session: None,
         caller: Some(format!("tool:{}", ctx.record)),
     };
-    let call = ctx.harness.call(patch, hook, arguments, options)?;
-    let _frame = frame.map(|(agents, frame)| agents.enter(call.root, frame));
+    let enter = |root| frame.map(|(agents, frame)| agents.enter(root, frame));
+    let (call, _frame) = ctx
+        .harness
+        .call_with(patch, hook, arguments, options, enter)?;
     // Root frames are independent of their callers. Propagate
     // cancellation ourselves, so an abandoned tool call does not leave
     // its patch running.

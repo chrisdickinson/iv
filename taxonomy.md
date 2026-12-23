@@ -273,7 +273,7 @@ The link-time half of a **Tool Profile**'s parameters: values a **Runner**
 supplies in `runner.kdl` (`instance <name> { profile <name> { } }`), per
 **Instance**, checked against the
 **Interface**'s config schema when it **Link**s the **Image**. They describe
-where the harness runs, such as the directory an `fs` profile is confined to.
+where the harness runs, such as the directory a `Filesystem` profile is confined to.
 Text can't substitute them. An interface declares each key as either
 **Binding** or configuration, never both, and its implementation receives
 the two as one object.
@@ -360,7 +360,7 @@ Intercepts reach it as **Middleware** linked into its world binding.
 
 What makes and disposes of an **Instance**'s **Substrate**: a VM, a
 container, a cloud machine, or a clone of a directory. A factory is a
-**Tool Profile** of the prelude's `factory` interface, so it may be
+**Tool Profile** of the prelude's `Factory` interface, so it may be
 built in, an **MCP Server**, or an agent, and **Middleware** sees its calls.
 Its tools:
 
@@ -460,7 +460,9 @@ something arrives.
 A named instance of a **World**: `instance <name> "<world>"`. Agents and
 scripts (`using`), Call Actions and middleware name instances by
 **Address**, never worlds; scripts import an instance's tools from
-`iv:<instance>/<profile>`. Whatever names
+`iv:<instance>/<profile>`. A patch sees only the instances it owns and those
+it's passed: the **Tool Profile** that names the patch says which, so a
+top-level instance is a name to pass, not something in scope. Whatever names
 the same instance shares its **Substrate**, so a file one of its profiles
 writes, another reads; two instances of one world don't share. The
 **Runner** configures each instance's profiles apart, and may implement one
@@ -470,12 +472,14 @@ Where it's declared says who owns it, and so when it's minted and how
 long it lives:
 
 - In a **Patch**: minted per entry into the patch, on first use, and
-  disposed when the entry ends. Only the patch's own nodes use it; a patch
-  it calls gets its own.
+  disposed when the entry ends. Only the patch's own nodes use it, and
+  patches it passes it to.
 - At the top level: minted once per instance of the image's exported world,
   and disposed with it.
 - As an `input`: whoever instantiates the image passes it, and owns it. The
   TUI and `ivcli` pass the runner's own, shared by every call.
+- Attached to a world, `instance { with <world> <input> }`: one for each instance of
+  that world, minted and disposed with it.
 
 A **Factory** mints it; without one, it's the host the runner runs on, and
 its tools are the ones linked with the image. Tools resolve their instance
@@ -541,6 +545,18 @@ concludes.
 
 ---
 
+## Lifecycle
+
+A role a patch fills: preparing each **Instance** of a world, and cleaning
+up after it. It's an interface of the prelude, `Lifecycle`, whose tools the
+patch has as hooks, `ready` and `dispose`. A world attaches one with
+`with "<world>/<profile>" <input>`. It runs in the instance, after its
+**Factory** makes it and before its owner gets it, and again before the
+factory disposes of it. The factory is the runner's, and says where an
+instance runs; the lifecycle is the image's, and says what's in it.
+
+---
+
 ## Link
 
 Resolving an **Image**'s imports when a **Runner** starts: binding each slot
@@ -598,7 +614,7 @@ is the tool's result, and reaching `error` (`{error}`) fails the invocation,
 as does exhaustion or a failed action. Inside, a `next` node continues the
 intercepted call, to the next intercept and finally the tool, with its
 input's `arguments`, or the original ones; an agent in the patch does the
-same with the `middleware` interface's `call` tool, and a `script` with
+same with the `Middleware` interface's `call` tool, and a `script` with
 `next(args)` (or `next()`) from `iv:middleware`, whose `invocation()` returns
 what the hook received. So the patch may pass
 the call through, change its arguments, decline it, or change or replace
@@ -645,7 +661,9 @@ definition of new patches.
 
 A patch's interface is its named **Hooks** (inputs) and named **Terminal
 Actions** (outputs). Callers depend only on these names and schemas, so the
-patch's internals may change without breaking them.
+patch's internals may change without breaking them. It also takes the
+**Instances** it uses, each an `input <name> "<world>"`: whoever names it passes
+any that fits, so one patch may run in several.
 
 A patch spec is a patch as data: nodes, with intrinsics named rather than
 held, and edges. Linking a spec builds the patch; a patch whose intrinsics
@@ -923,8 +941,11 @@ patch.
 
 A union of several tool profiles, including their instructions for use,
 which forms a contract held by an Agent. A world is a type: agents and
-patches use its **Instances**, never the world itself, and a world no
-instance names fails the build. Agents that name the same instance share
+patches use its **Instances**, never the world itself. It types what a patch
+is passed, too, by shape: any instance with the world's profiles fits,
+whatever its own world. One world may be attached to another
+(`instance { with <world> <input> }`), adding patches that act on each of its
+instances, or a **Lifecycle**. Agents that name the same instance share
 it: its profiles are linked once, so they share implementations and
 attachments. The **Runner** configures each instance's profiles, and may
 implement one with an MCP server, so two instances of a world can have

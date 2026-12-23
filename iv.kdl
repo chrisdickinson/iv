@@ -7,9 +7,9 @@
 // are patches. The TUI talks to `chat`; patches not exported (`researcher`)
 // are reached only through worlds.
 export {
-    profile chat "patch:assistant"
-    profile voice "patch:voice"
-    profile voice_stop "patch:voice_stop"
+    profile chat "patch:assistant" { passing code "code" }
+    profile voice "patch:voice" { passing voice "voice" }
+    profile voice-stop "patch:voice-stop" { passing voice "voice" }
 }
 
 // A provider requirement slot, filled by runner.kdl. The build adds what its
@@ -20,31 +20,31 @@ export {
 provider main
 
 // MARK: Worlds
-// A world is a type: profiles, each `profile <name> "<interface>"`. `fs`,
-// `command`, `time` and `nvim` come from the prelude
+// A world is a type, named in PascalCase; instances, profiles and patches
+// are named in kebab-case. It's made of profiles, each `profile <name>
+// "<interface>"`. `Filesystem`, `Command`, `Time` and `Neovim` come from the prelude
 // (crates/ivconfig/src/std.kdl); each patch also gets one, `patch:<name>`,
-// with a tool per hook, named after it. A profile's `binding` is
-// baked into the image, and model-facing text may use it; its config (e.g.
-// `root`, which defaults to the runner's root) is the runner's, per
-// instance.
+// with a tool per hook, named after it. A profile's `binding` is baked into
+// the image, and model-facing text may use it; its config (e.g. `root`,
+// which defaults to the runner's root) is the runner's, per instance.
 //
 // Agents and patches never name a world, only an instance of one: see
 // MARK: Instances.
 
-world code {
-    // A profile's interface defaults to its name.
+world Code {
+    // A profile's interface defaults to its name, in PascalCase.
     profile time
 
-    profile workspace "fs"
+    profile workspace "Filesystem"
 
     // Dependency sources, read-only, so agents can check a crate's actual
     // API. Where they live is the runner's say.
-    profile deps "fs" {
+    profile deps "Filesystem" {
         only "list_dir" "read_file" "search"
         as "deps_*"
     }
 
-    profile cargo "command" {
+    profile cargo "Command" {
         binding {
             allow "cargo check"
             allow "cargo build"
@@ -58,7 +58,7 @@ world code {
 
     // The Neovim around the harness, when it runs in a `:terminal`; its tools
     // fail with an explanation elsewhere.
-    profile nvim "nvim" {
+    profile nvim "Neovim" {
         as "nvim_*"
     }
 
@@ -70,8 +70,8 @@ world code {
 // Dictation: iv-voice (utils/iv-voice, built with `just voice`) listens on
 // the microphone until you pause (or `stop`), and transcribes on the Mac.
 // runner.kdl implements it, and binds the `voice` patches below to Alt+V.
-// The tools of mcp `target/iv-voice`, from `ivcli import voice`; run it again to update them.
-interface voice {
+// The tools of mcp `target/iv-voice`, from `ivcli import Voice`; run it again to update them.
+interface Voice {
     tool transcribe {
         description "Listens on the microphone until the speaker pauses, then returns what they said, transcribed on this Mac."
         param max_seconds "number" optional=#true description="The most to record; 30 by default."
@@ -89,14 +89,14 @@ interface voice {
     }
 }
 
-world voice {
-    profile mic "voice"
+world Voice {
+    profile mic "Voice"
 }
 
 // The workspace, read-only, for the researcher. The fs implementation isn't
 // asked for the excluded tools, so it never builds them.
-world research {
-    profile reader "fs" {
+world Research {
+    profile reader "Filesystem" {
         except "write_file" "edit_file" "delete_file"
     }
 }
@@ -116,8 +116,8 @@ world research {
 // every call. Without a factory for its world in runner.kdl, every
 // instance is the runner's own machine.
 
-input code "code"
-input voice "voice"
+input code "Code"
+input voice "Voice"
 
 // MARK: Agents
 // An agent is a patch node; its outputs are its exits (`reply` without
@@ -125,6 +125,7 @@ input voice "voice"
 // cycles, themselves included. A conversation belongs to `<patch>/<node>`.
 
 patch assistant {
+    input code "Code"
     hook start {
         param message "string"
         // Images the TUI attaches, which the prompt carries to the model.
@@ -166,7 +167,7 @@ patch assistant {
 patch researcher {
     description "Answers a question by reading files in the workspace, then reports its findings and sources."
     // Each call gets its own.
-    instance research "research"
+    instance research "Research"
     hook research {
         param question "string"
         out "researcher"
@@ -321,7 +322,7 @@ patch researcher {
 //
 // A script can continue the call too, with `next` from `iv:middleware`:
 // `next(args)` calls the intercepted tool with `args`, `next()` with the
-// original arguments, and `invocation()` returns the call as `start` got it. This one shortens long results; runner.kdl's `intercept caller="agent" interface="fs"
+// original arguments, and `invocation()` returns the call as `start` got it. This one shortens long results; runner.kdl's `intercept caller="agent" interface="Filesystem"
 // invoke="./truncate"` would apply it to what models read, while patches still
 // get whole files.
 //
@@ -361,6 +362,7 @@ patch researcher {
 // Dictates into the TUI's prompt: runner.kdl's `trigger voice` calls it,
 // with the prompt's text, which listening doesn't need.
 patch voice {
+    input voice "Voice"
     hook start {
         param text "string"
         out "options"
@@ -382,7 +384,8 @@ patch voice {
 
 // Ends `voice`'s recording, which then transcribes what it heard: the
 // trigger's `finish`, called when Alt+V is pressed again while it listens.
-patch voice_stop {
+patch voice-stop {
+    input voice "Voice"
     hook start {
         param text "string"
         out "options"

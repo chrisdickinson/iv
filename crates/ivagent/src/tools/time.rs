@@ -1,4 +1,4 @@
-//! The `time` interface's implementation: telling the time.
+//! The `Time` interface's implementation: telling the time.
 
 use std::sync::Arc;
 

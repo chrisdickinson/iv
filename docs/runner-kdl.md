@@ -47,10 +47,10 @@ interface for the server's tools into iv.kdl; `ivcli login` authorizes ahead
 of a run.
 
 ```kdl
-implement voice {
+implement Voice {
     command "target/iv-voice"
 }
-implement issues {
+implement Issues {
     mcp "https://mcp.example.com/issues"
     auth "oauth"
 }
@@ -126,8 +126,8 @@ of a world) and `interface=`, unset matching anything.
 ```kdl
 middleware {
     intercept "code/cargo" invoke="./approve"
-    intercept caller="agent" interface="fs" invoke="./truncate"
-    background interface="shell" yield_secs=10
+    intercept caller="agent" interface="Filesystem" invoke="./truncate"
+    background interface="Shell" yield_secs=10
 }
 ```
 
@@ -142,7 +142,7 @@ hears through its [**Inbox**](../taxonomy.md#inbox) when it ends, and gets
 the first `background` covering a tool wins.
 
 ```kdl
-background interface="shell" yield_secs=10
+background interface="Shell" yield_secs=10
 ```
 
 ---
@@ -162,21 +162,24 @@ are `success` (the tool's result) and `error`, and a `next` node continues
 the call.
 
 ```kdl
-intercept world="sandbox" caller="agent" invoke="./approve"
+intercept world="Sandbox" caller="agent" invoke="./approve"
 ```
 
 Only `caller="factory"` sees a factory's calls, which reach it as tools of
-profile and interface `factory`, `<instance>/factory/<tool>`: `request`
+profile `factory` and interface `Factory`, `<instance>/factory/<tool>`: `request`
 (`arguments` `{instance, world}`, result `{handle}`), `ready`
 (`{instance, handle}`, result `{servers}`) and `dispose`
 (`{instance, handle}`). They run in the frame whose call minted the
 instance, so an approval or a budget can refuse `request` or `ready`, and
 nothing is minted. A `dispose` the intercept doesn't continue is made
 anyway: it can watch a disposal, not stop it. A factory is called with its
-own arguments, whatever the intercept continues it with.
+own arguments, whatever the intercept continues it with. It sees a
+[lifecycle](iv-kdl.md#world-attachment)'s calls too, as
+`<instance>/<profile>/ready` and `/dispose`, of interface `Lifecycle`:
+refusing `ready` fails the use of the instance.
 
 ```kdl
-intercept "*/factory/request" world="sandbox" caller="factory" invoke="./approve_vm"
+intercept "*/factory/request" world="Sandbox" caller="factory" invoke="./approve-vm"
 ```
 
 ---
@@ -261,25 +264,26 @@ trigger tidy {
 Gives one of the image's worlds a [**Factory**](../taxonomy.md#factory),
 which mints its [**Instances**](../taxonomy.md#instance) when they're first
 used and disposes of them when their owner ends. A world without one is
-minted on the runner's host. An imported module's worlds are named
+minted on the runner's host. A world that's only
+[attached](iv-kdl.md#world-attachment) makes nothing, and takes none. An imported module's worlds are named
 `<import>/<world>`. `max` caps how many of its instances are alive
 at once; past it, a use waits for one to be disposed.
 
 `factory "local"` copies `seed` (relative to the root; an empty directory
 without one) under `$IV_STATE_DIR/instances` per instance, cloning on APFS,
 and runs the world's profiles on the host with `root` there. Otherwise the
-factory is an MCP server implementing the prelude's `factory` interface,
+factory is an MCP server implementing the prelude's `Factory` interface,
 written as an [`implement`](#implement)'s children.
 
 ```kdl
-world sandbox {
+world Sandbox {
     factory "local" {
         seed "./sandbox-seed"
     }
     max 4
 }
 
-world vm {
+world Vm {
     factory {
         command "my-vm-factory"
     }

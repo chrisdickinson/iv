@@ -1,6 +1,7 @@
 //! Parsing: `iv.kdl`, with the prelude's interfaces, into a [`Config`], and
 //! `runner.kdl` into a [`RunnerConfig`].
 
+use std::collections::HashSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -11,9 +12,10 @@ use ivagent::mcp::oauth::{Browser, OAuth, SystemBrowser};
 use ivagent::mcp::{Auth, McpServer, Transport};
 use ivagent::{
     Address, AgentSpec, CallArgs, Caller, Capability, Depth, ERROR, ExitSpec, ExportAddress, Image,
-    ImageInstance, InstanceConfig, InstanceOwner, Interface, Layer, LayerKind, ObjectArgs,
-    PATCH_INTERFACE, Parameters, Pattern, ProfileSpec, ProviderPath, Reason, Remote, Rename,
-    Requirement, SUCCESS, ScriptArgs, Selection, Selector, Slot, Template, Text, ToolSpec,
+    ImageAttachment, ImageInstance, InstanceConfig, InstanceOwner, Interface, LIFECYCLE, Layer,
+    LayerKind, ObjectArgs, PATCH_INTERFACE, Parameters, Pattern, ProfileSpec, ProviderPath, Reason,
+    Remote, Rename, Requirement, SUCCESS, ScriptArgs, Selection, Selector, Slot, Template, Text,
+    ToolSpec,
 };
 use ivagent::{Delivery, TriggerSpec};
 use ivcore::schema::{Kind, Object};
@@ -22,12 +24,28 @@ use ivllm::{AnthropicConfig, AppleConfig, MistralConfig, SendReasoning};
 use kdl::{KdlDocument, KdlNode, KdlValue};
 use serde_json::{Map, Number, Value};
 
+use crate::bind::{Names, fills, fits, imports};
 use crate::{
-    Config, ConfigError, PatchConfig, PatchNode, ProviderConfig, ProviderKind, RunnerConfig, World,
+    Attachment, Config, ConfigError, PatchConfig, PatchNode, ProviderConfig, ProviderKind,
+    RunnerConfig, World,
 };
 
 /// The interfaces of the built-in tools.
 const PRELUDE: &str = include_str!("std.kdl");
+
+/// What the prelude's interfaces used to be called.
+const RENAMED: [(&str, &str); 10] = [
+    ("time", "Time"),
+    ("fs", "Filesystem"),
+    ("command", "Command"),
+    ("shell", "Shell"),
+    ("js", "JavaScript"),
+    ("nvim", "Neovim"),
+    ("middleware", "Middleware"),
+    ("history", "History"),
+    ("factory", "Factory"),
+    ("lifecycle", "Lifecycle"),
+];
 
 const DEFAULT_PROMPT: &str = "{{message}}";
 
@@ -145,25 +163,18 @@ fn config_importing(
         let module = config_importing(&text, &file, importing);
         importing.pop();
         let module = module?;
-        let mut world = IndexMap::new();
-        for (profile, spec) in &module.exports {
+        let mut world = World::default();
+        for (profile, spec) in &module.exports.profiles {
             let mut interface = Interface::clone(&spec.interface);
             interface.name = format!("{name}.{}", interface.name);
-            // Models see a one-hook profile's tool by the profile's name,
-            // and another's hooks as `<profile>_<hook>`, so every patch's
-            // `start` stays apart; addresses name the hook.
-            let rename = spec.rename.clone().or_else(|| {
-                Some(match interface.tools.len() {
-                    1 => Rename::Exact(profile.clone()),
-                    _ => Rename::Pattern {
-                        prefix: format!("{profile}_"),
-                        suffix: String::new(),
-                    },
-                })
-            });
+            // Only for models: addresses name the hook.
+            let rename = spec
+                .rename
+                .clone()
+                .or_else(|| Some(qualified(profile, &interface)));
             let interface = Arc::new(interface);
             interfaces.insert(interface.name.clone(), interface.clone());
-            world.insert(
+            world.profiles.insert(
                 profile.clone(),
                 ProfileSpec {
                     interface,
@@ -218,7 +229,7 @@ fn config_importing(
             }
             "world" => {
                 let name = source.name(node)?;
-                if node.entries().len() > 1 {
+                if source.entries(node, &[])?.0.len() > 1 {
                     return Err(source.error(
                         node,
                         format!(
@@ -267,14 +278,50 @@ fn config_importing(
             }
         }
     }
+    let mut patch_slots = IndexMap::new();
+    for node in &patch_nodes {
+        let name = source.name(node)?;
+        let slots = source.slots(node, &name, &worlds, &instances)?;
+        patch_slots.insert(name, slots);
+    }
+    let exports = exports.unwrap_or_default();
+    // Every world joined by what it attaches, before anything uses one.
+    let world_nodes: IndexMap<&str, &KdlNode> = doc
+        .nodes()
+        .iter()
+        .filter(|node| node.name().value() == "world")
+        .filter_map(|node| Some((node.entries().first()?.value().as_string()?, node)))
+        .collect();
+    let mut joined = IndexMap::with_capacity(worlds.len());
+    for name in worlds.keys() {
+        let names = Names {
+            worlds: &worlds,
+            modules: &modules,
+            instances: &instances,
+            slots: &patch_slots,
+        };
+        source.join(name, &names, &world_nodes, &interfaces, &mut joined, &[])?;
+    }
+    // In the order they're defined, not the order they're attached.
+    let worlds: IndexMap<String, World> = worlds
+        .keys()
+        .filter_map(|name| joined.shift_remove_entry(name))
+        .collect();
+    let names = Names {
+        worlds: &worlds,
+        modules: &modules,
+        instances: &instances,
+        slots: &patch_slots,
+    };
     let mut patches = IndexMap::new();
     for node in patch_nodes {
         let name = source.name(node)?;
-        let patch = source.patch(node, &name, &worlds, &instances)?;
+        let patch = source.patch(node, &name, &names)?;
         source.insert(&mut patches, node, "patch", name, patch)?;
     }
+    source.check_worlds(&doc, &names, &exports, &patches)?;
     Ok(Config {
-        exports: exports.unwrap_or_default(),
+        exports,
         slots,
         interfaces,
         worlds,
@@ -282,6 +329,19 @@ fn config_importing(
         patches,
         modules,
     })
+}
+
+/// Returns how models see the hooks of a patch another world offers as
+/// `profile`: a single hook by the profile's name, and several as
+/// `<profile>_<hook>`, so every patch's `start` stays apart.
+fn qualified(profile: &str, interface: &Interface) -> Rename {
+    match interface.tools.len() {
+        1 => Rename::Exact(profile.to_owned()),
+        _ => Rename::Pattern {
+            prefix: format!("{profile}_"),
+            suffix: String::new(),
+        },
+    }
 }
 
 /// Parses `text`, read from `path`, into a runner configuration whose `root`
@@ -344,6 +404,7 @@ pub(crate) fn runner(text: &str, path: &Path) -> Result<RunnerConfig, ConfigErro
             }
             "implement" => {
                 let interface = source.name(node)?;
+                source.refuse_renamed(node, &interface)?;
                 let transport = source.implement(node, &interface)?;
                 source.insert(
                     &mut implementations,
@@ -399,7 +460,7 @@ pub(crate) struct RunnerWorld {
 }
 
 /// A world's factory: the built-in `local` one, or an MCP server
-/// implementing the prelude's `factory` interface.
+/// implementing the prelude's `Factory` interface.
 #[derive(Clone, Debug)]
 pub(crate) enum FactorySpec {
     /// Directories on the host, copies of `seed` (relative to the root).
@@ -446,7 +507,7 @@ impl RunnerInstances {
                     .instances
                     .get(instance_name)
                     .and_then(|instance| image.worlds.get(&instance.world))
-                    .and_then(|profiles| profiles.get(name))
+                    .and_then(|world| world.profiles.get(name))
                     .and_then(|profile| image.interfaces.get(&profile.interface));
                 let (schema, binding) = interface.map_or((None, None), |interface| {
                     (interface.config.as_ref(), interface.binding.as_ref())
@@ -743,18 +804,29 @@ impl Source<'_> {
         node: &KdlNode,
         interfaces: &IndexMap<String, Arc<Interface>>,
     ) -> Result<World, ConfigError> {
-        if !node.entries().is_empty() {
+        if !self.entries(node, &[])?.0.is_empty() {
             return Err(self.error(node, "`export` takes only children"));
         }
         for child in node.iter_children() {
             match child.name().value() {
-                "profile" if child.children().is_some() => {
+                "profile"
+                    if child
+                        .iter_children()
+                        .any(|child| child.name().value() != "passing") =>
+                {
                     return Err(self.error(
                         child,
-                        "`export`: a profile takes only its name and interface",
+                        "`export`: a profile takes only its name, its interface, and the \
+                         instances its patch is passed, `passing <input> \"<instance>\"`",
                     ));
                 }
                 "profile" => {}
+                "input" => {
+                    return Err(self.error(
+                        child,
+                        "`export`: an image takes its `input`s at the top level of the file",
+                    ));
+                }
                 "patch" => {
                     let patch = self.name(child)?;
                     return Err(self.error(
@@ -774,7 +846,7 @@ impl Source<'_> {
             }
         }
         let world = self.world(node, "export", interfaces)?;
-        for (child, (profile, spec)) in node.iter_children().zip(&world) {
+        for (child, (profile, spec)) in node.iter_children().zip(&world.profiles) {
             if !spec.interface.name.starts_with(PATCH_INTERFACE) {
                 return Err(self.error(
                     child,
@@ -1623,7 +1695,7 @@ impl Source<'_> {
     /// with an MCP server.
     /// Parses `world <name> { factory …; max N }`: `factory "local" { seed
     /// "<dir>" }`, or `factory { command … }` / `factory { mcp "<url>" }`
-    /// for an MCP server implementing the `factory` interface.
+    /// for an MCP server implementing the `Factory` interface.
     fn runner_world(&self, node: &KdlNode, name: &str) -> Result<RunnerWorld, ConfigError> {
         let owner = format!("world `{name}`");
         if node.entries().len() > 1 {
@@ -1885,11 +1957,15 @@ impl Source<'_> {
                         hook: address.tool,
                     }
                 };
+                let interface = get("interface")?;
+                if let Some(interface) = &interface {
+                    self.refuse_renamed(child, interface)?;
+                }
                 Ok(Layer {
                     only: Selector {
                         tools,
                         world: get("world")?,
-                        interface: get("interface")?,
+                        interface,
                         caller,
                     },
                     kind,
@@ -1900,6 +1976,37 @@ impl Source<'_> {
 }
 
 // MARK: Profiles
+
+/// Returns what the prelude's interface that was called `name` is now.
+fn renamed(name: &str) -> Option<&'static str> {
+    RENAMED
+        .iter()
+        .find(|(was, _)| *was == name)
+        .map(|(_, now)| *now)
+}
+
+/// Returns the interface a profile called `name` has by default: `shell` is
+/// a `Shell`.
+fn pascal_case(name: &str) -> String {
+    name.split(['-', '_'])
+        .flat_map(|word| {
+            let mut chars = word.chars();
+            let first = chars.next().into_iter().flat_map(char::to_uppercase);
+            first.chain(chars)
+        })
+        .collect()
+}
+
+impl Source<'_> {
+    /// Refuses `interface` in runner.kdl if it's what an interface of the
+    /// prelude used to be called: an intercept on it would cover nothing.
+    fn refuse_renamed(&self, node: &KdlNode, interface: &str) -> Result<(), ConfigError> {
+        match renamed(interface) {
+            Some(now) => Err(self.error(node, format!("interface `{interface}` is `{now}` now"))),
+            None => Ok(()),
+        }
+    }
+}
 
 impl Source<'_> {
     /// Parses profile `name` of world `world`.
@@ -1936,6 +2043,14 @@ impl Source<'_> {
         for child in node.iter_children() {
             let retired = match child.name().value() {
                 "only" | "except" | "binding" | "as" => continue,
+                "passing" if interface_name.starts_with(PATCH_INTERFACE) => continue,
+                "input" => "`input` declares what a patch takes; a profile passes it with \
+                            `passing <input> \"<instance>\"`"
+                    .to_owned(),
+                "passing" => format!(
+                    "only a patch is passed instances, and `{interface_name}` isn't a patch's \
+                     interface"
+                ),
                 "interface" => format!(
                     "the interface is the profile's argument: `profile {name} \"{}\"`",
                     self.string(child)?
@@ -1956,7 +2071,7 @@ impl Source<'_> {
                         )
                     }
                 ),
-                "kind" => "`kind` is now `interface`, e.g. `interface \"fs\"`".to_owned(),
+                "kind" => "`kind` is now `interface`, e.g. `interface \"Filesystem\"`".to_owned(),
                 "write" => "`write` is retired; select tools with `only` or `except`".to_owned(),
                 "prefix" => {
                     "`prefix` is retired; rename tools with `as`, e.g. `as \"deps_*\"`".to_owned()
@@ -1977,9 +2092,13 @@ impl Source<'_> {
             return Err(self.error(child, format!("{owner}: {retired}")));
         }
         let interface = interfaces.get(interface_name).ok_or_else(|| {
+            let renamed = match renamed(interface_name).or_else(|| renamed(name)) {
+                Some(now) => format!("; it's `{now}` now"),
+                None => String::new(),
+            };
             self.error(
                 node,
-                format!("{owner} uses unknown interface `{interface_name}`"),
+                format!("{owner} uses unknown interface `{interface_name}`{renamed}"),
             )
         })?;
         let selection = match (self.child(node, "only")?, self.child(node, "except")?) {
@@ -2020,8 +2139,48 @@ impl Source<'_> {
             config: Value::Object(Map::new()),
             rename,
         };
-        profile.check().map_err(|error| self.error(node, error))?;
+        // Without its binding, it's checked once its world is known to be
+        // more than a type.
+        if self.child(node, "binding")?.is_some() {
+            profile.check().map_err(|error| self.error(node, error))?;
+        } else {
+            profile.select().map_err(|error| self.error(node, error))?;
+        }
         Ok(profile)
+    }
+
+    /// Parses what `node` passes, by input: `passing <input>
+    /// "<instance>"` for each.
+    fn passing(
+        &self,
+        node: &KdlNode,
+        owner: &str,
+    ) -> Result<IndexMap<String, String>, ConfigError> {
+        let mut passing = IndexMap::new();
+        for child in node.iter_children() {
+            if child.name().value() == "passing" {
+                let (input, passed) = self.pair(child, owner)?;
+                self.insert(&mut passing, child, "input", input, passed)?;
+            }
+        }
+        Ok(passing)
+    }
+
+    /// Parses `input <name> "<world>"` or `passing <input> "<instance>"`.
+    fn pair(&self, node: &KdlNode, owner: &str) -> Result<(String, String), ConfigError> {
+        let name = self.name(node)?;
+        match self.entries(node, &[])?.0.as_slice() {
+            [_, value] => value.as_string().map(str::to_owned),
+            _ => None,
+        }
+        .map(|value| (name.clone(), value))
+        .ok_or_else(|| {
+            let form = match node.name().value() {
+                "passing" => format!("passing {name} \"<instance>\""),
+                _ => format!("input {name} \"<world>\""),
+            };
+            self.error(node, format!("{owner}: write `{form}`"))
+        })
     }
 
     /// Rejects a child of `node` that `other`, the schema of the other kind
@@ -2258,32 +2417,19 @@ impl Source<'_> {
     ) -> Result<ImageInstance, ConfigError> {
         let kind = node.name().value();
         let what = format!("{kind} `{name}`");
-        // What an instance of a module's world passes as its inputs.
-        let mut inputs = IndexMap::new();
-        for child in node.iter_children() {
-            if kind != "instance" || child.name().value() != "input" {
-                return Err(self.error(
-                    child,
-                    format!(
-                        "{what} takes no children but an instance of a module's world's \
-                         `input <name> \"<instance>\"`"
-                    ),
-                ));
-            }
-            let input = self.name(child)?;
-            let (args, _) = self.entries(child, &[])?;
-            let passed = match args.as_slice() {
-                [_, passed] => passed.as_string().map(str::to_owned),
-                _ => None,
-            }
-            .ok_or_else(|| {
-                self.error(
-                    child,
-                    format!("{what}: `input {input} \"<instance>\"` names what it passes"),
-                )
-            })?;
-            self.insert(&mut inputs, child, "input", input, passed)?;
+        if let Some(child) = node
+            .iter_children()
+            .find(|child| kind != "instance" || child.name().value() != "passing")
+        {
+            return Err(self.error(
+                child,
+                format!(
+                    "{what} takes no children but what an instance of a module's world passes \
+                     it, `passing <input> \"<instance>\"`"
+                ),
+            ));
         }
+        let inputs = self.passing(node, &what)?;
         if node.entry("scope").is_some() {
             return Err(self.error(
                 node,
@@ -2380,14 +2526,32 @@ impl Source<'_> {
         interfaces: &IndexMap<String, Arc<Interface>>,
     ) -> Result<World, ConfigError> {
         let owner = format!("world `{name}`");
-        let mut profiles = IndexMap::new();
+        let mut world = World::default();
+        for child in node
+            .iter_children()
+            .filter(|child| child.name().value() == "input")
+        {
+            let (name, input) = self.pair(child, &owner)?;
+            self.insert(&mut world.inputs, child, "input", name, input)?;
+        }
         for child in node.iter_children() {
             let (profile, spec) = match child.name().value() {
+                "input" => continue,
+                "instance" => {
+                    if !world.attachments.is_empty() {
+                        return Err(self.error(
+                            child,
+                            format!("{owner}: list every `with` in one `instance`"),
+                        ));
+                    }
+                    world.attachments = self.attachments(child, &owner)?;
+                    continue;
+                }
                 "profile" => {
                     let profile = self.name(child)?;
                     let (args, _) = self.entries(child, &[])?;
                     let interface = match args[..] {
-                        [_] => profile.clone(),
+                        [_] => pascal_case(&profile),
                         [_, interface] => {
                             interface.as_string().map(str::to_owned).ok_or_else(|| {
                                 self.error(child, format!("{owner}: an interface is a string"))
@@ -2404,6 +2568,22 @@ impl Source<'_> {
                         }
                     };
                     let spec = self.profile(child, &profile, &interface, name, interfaces)?;
+                    if !world.inputs.is_empty() && !spec.interface.name.starts_with(PATCH_INTERFACE)
+                    {
+                        return Err(self.error(
+                            child,
+                            format!(
+                                "{owner} profile `{profile}`: a world with an `input` is \
+                                 attached to an instance it doesn't make, so its profiles are patches, not \
+                                 `{}`",
+                                spec.interface.name
+                            ),
+                        ));
+                    }
+                    let bindings = self.passing(child, &format!("{owner} profile `{profile}`"))?;
+                    if !bindings.is_empty() {
+                        world.bindings.insert(profile.clone(), bindings);
+                    }
                     (profile, spec)
                 }
                 "agent" => {
@@ -2429,19 +2609,696 @@ impl Source<'_> {
                 other => {
                     return Err(self.error(
                         child,
-                        format!("{owner} has unknown child node `{other}` (expected `profile`)"),
+                        format!(
+                            "{owner} has unknown child node `{other}` (expected `input`, `profile` or \
+                             `instance`)"
+                        ),
                     ));
                 }
             };
             self.insert(
-                &mut profiles,
+                &mut world.profiles,
                 child,
                 &format!("{owner} profile"),
                 profile,
                 spec,
             )?;
         }
-        Ok(profiles)
+        Ok(world)
+    }
+
+    /// Parses `instance { with … }`: what's made with each instance of
+    /// `owner`.
+    fn attachments(&self, node: &KdlNode, owner: &str) -> Result<Vec<Attachment>, ConfigError> {
+        if !node.entries().is_empty() || node.iter_children().next().is_none() {
+            return Err(self.error(
+                node,
+                format!(
+                    "{owner}: a world lists what's made with each of its instances in `instance \
+                     {{ with <world> <input> }}`; an instance with a name is declared at the top \
+                     level or in a patch"
+                ),
+            ));
+        }
+        node.iter_children()
+            .map(|child| match child.name().value() {
+                "with" => self.attachment(child, owner),
+                other => Err(self.error(
+                    child,
+                    format!(
+                        "{owner}: `instance` has unknown child node `{other}` (expected `with`)"
+                    ),
+                )),
+            })
+            .collect()
+    }
+
+    /// Parses `with <world>[/<profile>] <input>`, a world attached to
+    /// `owner`, or one profile of it, filling a role; `owner`'s instance
+    /// fills the input.
+    fn attachment(&self, node: &KdlNode, owner: &str) -> Result<Attachment, ConfigError> {
+        let (args, props) = self.entries(node, &["as"])?;
+        let args: Option<Vec<&str>> = args.iter().map(|arg| arg.as_string()).collect();
+        let (with, fills) = match args.as_deref() {
+            Some([with, fills]) => (*with, *fills),
+            Some([with]) => {
+                return Err(self.error(
+                    node,
+                    format!(
+                        "{owner}: `with {with}` names the input this world's instance fills: \
+                         `with {with} <input>`"
+                    ),
+                ));
+            }
+            _ => {
+                return Err(self.error(
+                    node,
+                    format!(
+                        "{owner}: write `with <world> <input>`, or `with \"<world>/<profile>\" \
+                         <input>`"
+                    ),
+                ));
+            }
+        };
+        let owner = format!("{owner}: `with {with}`");
+        let rename = match props.get("as") {
+            None => None,
+            Some(pattern) => Some(
+                pattern
+                    .as_string()
+                    .unwrap_or_default()
+                    .parse()
+                    .map_err(|error| self.error(node, format!("{owner}: {error}")))?,
+            ),
+        };
+        let (world, role) = match with.split_once('/') {
+            Some((world, profile)) => (world, Some(profile.to_owned())),
+            None => (with, None),
+        };
+        if role.is_some() && rename.is_some() {
+            return Err(self.error(
+                node,
+                format!("{owner}: a role's profile isn't offered, so `as=` has nothing to rename"),
+            ));
+        }
+        if let Some(child) = node
+            .iter_children()
+            .find(|child| child.name().value() != "passing")
+        {
+            return Err(self.error(
+                child,
+                format!(
+                    "{owner} takes no children but its world's other inputs, `passing <input> \
+                     \"<instance>\"`"
+                ),
+            ));
+        }
+        let inputs = self.passing(node, &owner)?;
+        Ok(Attachment {
+            image: ImageAttachment {
+                world: world.to_owned(),
+                fills: fills.to_owned(),
+                role,
+                inputs,
+            },
+            rename,
+        })
+    }
+
+    /// Joins to world `name` the profiles of the worlds it attaches, each
+    /// joined first, into `joined`. `within` are the worlds attaching it.
+    fn join(
+        &self,
+        name: &str,
+        names: &Names<'_>,
+        nodes: &IndexMap<&str, &KdlNode>,
+        interfaces: &IndexMap<String, Arc<Interface>>,
+        joined: &mut IndexMap<String, World>,
+        within: &[&str],
+    ) -> Result<(), ConfigError> {
+        if joined.contains_key(name) {
+            return Ok(());
+        }
+        let mut world = names.worlds[name].clone();
+        let attachments = world.attachments.clone();
+        // A module's world has no node, and attaches nothing.
+        let children: Vec<&KdlNode> = nodes
+            .get(name)
+            .into_iter()
+            .flat_map(|node| node.iter_children())
+            .filter(|child| child.name().value() == "instance")
+            .flat_map(|node| node.iter_children())
+            .collect();
+        let within: Vec<&str> = within.iter().copied().chain([name]).collect();
+        for (index, (attachment, node)) in attachments.iter().zip(children).enumerate() {
+            let ImageAttachment {
+                world: attached,
+                fills: input,
+                role,
+                ..
+            } = &attachment.image;
+            let with = attachment.address();
+            let error = |message: String| {
+                self.error(node, format!("world `{name}`: `with {with}`: {message}"))
+            };
+            if !names.worlds.contains_key(attached) {
+                return Err(error(format!("there's no world `{attached}`")));
+            }
+            if within.contains(&attached.as_str()) {
+                return Err(error(format!(
+                    "a world can't attach itself: {}",
+                    within
+                        .iter()
+                        .copied()
+                        .skip_while(|outer| outer != attached)
+                        .chain([attached.as_str()])
+                        .map(|world| format!("`{world}`"))
+                        .collect::<Vec<_>>()
+                        .join(" attaches ")
+                )));
+            }
+            let inputs = names.inputs(attached);
+            let Some(wanted) = inputs.get(input.as_str()) else {
+                return Err(error(match inputs.is_empty() {
+                    true => format!(
+                        "`{attached}` takes no instance to attach to; declare one in it, `input \
+                         {input} \"<world>\"`"
+                    ),
+                    false => format!(
+                        "`{attached}` has no input `{input}`; it has {}",
+                        inputs
+                            .keys()
+                            .map(|input| format!("`{input}`"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                }));
+            };
+            // A module's worlds are joined already.
+            let declared = if names.modules.contains_key(attached) {
+                names.types(attached).get(*wanted)
+            } else if within.contains(wanted) {
+                return Err(error(format!(
+                    "its input `{input}` is a `{wanted}`, which attaches it; name a world with \
+                     only the profiles it needs"
+                )));
+            } else if names.worlds.contains_key(*wanted) {
+                self.join(wanted, names, nodes, interfaces, joined, &within)?;
+                joined.get(*wanted)
+            } else {
+                None
+            };
+            let declared = declared.ok_or_else(|| {
+                error(format!(
+                    "its input `{input}` is a `{wanted}`, which isn't a world"
+                ))
+            })?;
+            names.world_fits(&world, declared).map_err(|problem| {
+                error(format!(
+                    "`{name}` doesn't fit its input `{input}`, a `{wanted}`: {problem}"
+                ))
+            })?;
+            self.join(attached, names, nodes, interfaces, joined, &within)?;
+            let extension = &joined[attached];
+            if let Some(role) = role {
+                let profile = extension
+                    .profiles
+                    .get(role)
+                    .ok_or_else(|| error(format!("`{attached}` has no profile `{role}`")))?;
+                fills(&profile.interface, &interfaces[LIFECYCLE]).map_err(|problem| {
+                    error(format!(
+                        "profile `{role}` fills no role; a `{LIFECYCLE}` has hooks `ready` and \
+                         `dispose`, but {problem}"
+                    ))
+                })?;
+                continue;
+            }
+            for (profile, spec) in &extension.profiles {
+                let as_named = match &attachment.rename {
+                    Some(rename) => rename.apply(profile),
+                    None => profile.clone(),
+                };
+                if world.profiles.contains_key(&as_named) {
+                    let owner = match world.attached.get(&as_named) {
+                        Some((other, _)) => {
+                            format!("`with {}` adds one too", attachments[*other].image.world)
+                        }
+                        None => format!("`{name}` has its own"),
+                    };
+                    return Err(error(format!(
+                        "it adds profile `{as_named}`, but {owner}; rename its profiles, e.g. \
+                         `as=\"{attached}_*\"`"
+                    )));
+                }
+                // A module's profiles are renamed already, for its name.
+                let rename = match names.modules.get(attached) {
+                    Some(module) => module.exports.profiles[profile].rename.clone(),
+                    None => spec.rename.clone(),
+                };
+                let spec = ProfileSpec {
+                    name: as_named.clone(),
+                    rename: rename.or_else(|| Some(qualified(&as_named, &spec.interface))),
+                    ..spec.clone()
+                };
+                world
+                    .attached
+                    .insert(as_named.clone(), (index, profile.clone()));
+                world.profiles.insert(as_named, spec);
+            }
+        }
+        joined.insert(name.to_owned(), world);
+        Ok(())
+    }
+
+    /// Checks each world the document defines, and `exports`, once every
+    /// patch is known: what their profiles pass fits, what's attached is
+    /// pure, and every instance can be made.
+    fn check_worlds(
+        &self,
+        doc: &KdlDocument,
+        names: &Names<'_>,
+        exports: &World,
+        patches: &IndexMap<String, PatchConfig>,
+    ) -> Result<(), ConfigError> {
+        // The profiles left open for a call to pass their inputs.
+        let mut passed = HashSet::new();
+        for node in patches.values().flat_map(|patch| patch.nodes.values()) {
+            if let PatchNode::Call(args) = node
+                && !args.passing.is_empty()
+                && let Some(instance) = names.instances.get(&args.tool.instance)
+                && let Some(profile) = &args.tool.profile
+            {
+                passed.insert((instance.world.clone(), profile.clone()));
+            }
+        }
+        for node in doc.nodes() {
+            let kind = node.name().value();
+            let (owner, world, is_type) = match kind {
+                "world" => {
+                    let name = self.name(node)?;
+                    let is_type = !names.is_minted(&name) && names.is_type(&name);
+                    (format!("world `{name}`"), &names.worlds[&name], is_type)
+                }
+                "export" => ("`export`".to_owned(), exports, false),
+                "instance" | "input" | "patch" => {
+                    self.check_instances(node, names)?;
+                    continue;
+                }
+                _ => continue,
+            };
+            for (name, world) in &world.inputs {
+                if !names.worlds.contains_key(world) {
+                    return Err(self.error(node, format!("{owner}: there's no world `{world}`")));
+                }
+                // Its profiles may pass either, by name.
+                if names.top_level(name).is_some() {
+                    return Err(self.error(
+                        node,
+                        format!(
+                            "{owner}: `{name}` names both an input and a top-level instance; \
+                             rename one"
+                        ),
+                    ));
+                }
+            }
+            if is_type {
+                continue;
+            }
+            for child in node.iter_children() {
+                if child.name().value() != "profile" {
+                    continue;
+                }
+                let profile = self.name(child)?;
+                let owner = format!("{owner} profile `{profile}`");
+                let spec = &world.profiles[&profile];
+                spec.check().map_err(|error| self.error(child, error))?;
+                self.check_bindings(child, &owner, world, &profile, names)?;
+                let left_open = match kind {
+                    "world" => passed.contains(&(self.name(node)?, profile.clone())),
+                    _ => false,
+                };
+                if let Some(slot) = names.open(world, &profile).first()
+                    && !left_open
+                {
+                    let patch = spec.interface.name.trim_start_matches(PATCH_INTERFACE);
+                    // Only a `call` passes one, and none calls an export.
+                    let otherwise = match kind {
+                        "export" => "",
+                        _ => " here, or at each `call`",
+                    };
+                    return Err(self.error(
+                        child,
+                        format!(
+                            "{owner}: patch `{patch}` takes an instance of `{}` as `{slot}`, \
+                             but nothing passes one; pass one with `{{ passing {slot} \
+                             \"<instance>\" }}`{otherwise}",
+                            names.slots[patch][*slot]
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks that what `world` passes the patch of `profile`, at `node`,
+    /// fits its slots.
+    fn check_bindings(
+        &self,
+        node: &KdlNode,
+        owner: &str,
+        world: &World,
+        profile: &str,
+        names: &Names<'_>,
+    ) -> Result<(), ConfigError> {
+        let Some(slots) = names.patch_slots(world, profile) else {
+            return Ok(());
+        };
+        let patch = world.profiles[profile].interface.name.as_str();
+        let patch = patch.trim_start_matches(PATCH_INTERFACE);
+        for (slot, passed) in world.bindings.get(profile).into_iter().flatten() {
+            let error = |message: String| {
+                self.error(
+                    node,
+                    format!("{owner}: `passing {slot} \"{passed}\"`: {message}"),
+                )
+            };
+            let Some(declared) = slots.get(slot) else {
+                let takes = match slots
+                    .keys()
+                    .map(|slot| format!("`{slot}`"))
+                    .collect::<Vec<_>>()
+                {
+                    slots if slots.is_empty() => "no instances".to_owned(),
+                    slots => slots.join(", "),
+                };
+                return Err(error(format!("patch `{patch}` takes {takes}")));
+            };
+            // What a slot takes is checked where it's declared.
+            let wants = &names.worlds[declared];
+            let fit = match world.inputs.get(passed) {
+                Some(input) => fits(&names.worlds[input], wants).map_err(|problem| {
+                    format!(
+                        "`{passed}`, a `{input}`, doesn't fit patch `{patch}`'s `{declared}`: \
+                             {problem}"
+                    )
+                }),
+                None => match names.instances.get(passed) {
+                    None => Err(format!("there's no instance `{passed}`")),
+                    Some(ImageInstance {
+                        owner: InstanceOwner::Patch { patch: owner },
+                        ..
+                    }) => Err(format!(
+                        "instance `{passed}` is patch `{owner}`'s own; pass one declared at the \
+                         top level"
+                    )),
+                    Some(instance) => {
+                        names
+                            .instance_fits(&instance.world, wants)
+                            .map_err(|problem| {
+                                format!(
+                                    "`{passed}`, a `{}`, doesn't fit patch `{patch}`'s \
+                                     `{declared}`: {problem}",
+                                    instance.world
+                                )
+                            })
+                    }
+                },
+            };
+            fit.map_err(error)?;
+        }
+        Ok(())
+    }
+
+    /// Checks that no instance `node` declares, itself or in its patch, is
+    /// of a world that's only attached.
+    fn check_instances(&self, node: &KdlNode, names: &Names<'_>) -> Result<(), ConfigError> {
+        let declared: Vec<&KdlNode> = match node.name().value() {
+            "patch" => node
+                .iter_children()
+                .filter(|child| child.name().value() == "instance")
+                .collect(),
+            _ => vec![node],
+        };
+        for node in declared {
+            let name = self.name(node)?;
+            let world = &names.instances[&name].world;
+            if names.is_attached(world) {
+                return Err(self.error(
+                    node,
+                    format!(
+                        "instance `{name}`: `{world}` has inputs, so it's minted only where it's \
+                         attached: `world <name> {{ instance {{ with {world} <input> }} }}`"
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Parses the instances patch `name` is passed, each slot with the world
+    /// whose instances fit it: `input <slot> "<world>"`.
+    fn slots(
+        &self,
+        node: &KdlNode,
+        name: &str,
+        worlds: &IndexMap<String, World>,
+        instances: &IndexMap<String, ImageInstance>,
+    ) -> Result<IndexMap<String, String>, ConfigError> {
+        let owner = format!("patch `{name}`");
+        if self.entries(node, &[])?.0.len() > 1 {
+            return Err(self.error(
+                node,
+                format!("{owner} takes only its name; its nodes go in children"),
+            ));
+        }
+        let mut slots = IndexMap::new();
+        for child in node.iter_children() {
+            if child.name().value() != "input" {
+                continue;
+            }
+            let (slot, world) = self.pair(child, &owner)?;
+            if slot == "." {
+                return Err(self.error(
+                    child,
+                    format!("{owner}: `.` names the image's own export; name the input"),
+                ));
+            }
+            let own = InstanceOwner::Patch {
+                patch: name.to_owned(),
+            };
+            if instances.get(&slot).is_some_and(|i| i.owner == own) {
+                return Err(self.error(
+                    child,
+                    format!("{owner} has both an input and an instance named `{slot}`"),
+                ));
+            }
+            self.insert(&mut slots, child, "input", slot, world)?;
+        }
+        match slots.iter().find(|(_, world)| !worlds.contains_key(*world)) {
+            Some((slot, world)) => Err(self.error(
+                node,
+                format!("{owner}: `{slot}` is an instance of `{world}`, which isn't a world"),
+            )),
+            None => Ok(slots),
+        }
+    }
+
+    /// Returns the world of the instance patch `patch` calls `instance`, one
+    /// it's passed or its own; `owner`, at `node`, names it. No other is
+    /// visible to it.
+    fn visible<'n>(
+        &self,
+        node: &KdlNode,
+        owner: &str,
+        patch: &str,
+        instance: &str,
+        names: &Names<'n>,
+    ) -> Result<&'n World, ConfigError> {
+        if let Some(world) = names.slots[patch].get(instance) {
+            return Ok(&names.worlds[world]);
+        }
+        let unbound = match names.instances.get(instance) {
+            None => format!("{owner} names unknown instance `{instance}`"),
+            Some(ImageInstance {
+                owner: InstanceOwner::Patch { patch: other },
+                world,
+                ..
+            }) => {
+                if other == patch {
+                    return names
+                        .worlds
+                        .get(world)
+                        .ok_or_else(|| ConfigError::UnknownWorld {
+                            instance: instance.to_owned(),
+                            world: world.clone(),
+                        });
+                }
+                format!(
+                    "{owner} uses instance `{instance}`, which belongs to patch `{other}`; a \
+                     patch's instances are its own"
+                )
+            }
+            Some(ImageInstance { world, .. }) => format!(
+                "{owner} uses instance `{instance}`, which patch `{patch}` isn't passed; take it \
+                 with `input {instance} \"{world}\"` in the patch, and pass it where the patch is \
+                 a profile, `\"{PATCH_INTERFACE}{patch}\" {{ passing {instance} \"{instance}\" }}`"
+            ),
+        };
+        Err(self.error(node, unbound))
+    }
+
+    /// Returns the world [`Source::visible`] does, for an agent or a script,
+    /// which uses every profile of it, so none may be left open.
+    fn used<'n>(
+        &self,
+        node: &KdlNode,
+        owner: &str,
+        patch: &str,
+        instance: &str,
+        names: &Names<'n>,
+    ) -> Result<&'n World, ConfigError> {
+        let node = self.child(node, "using")?.unwrap_or(node);
+        let world = self.visible(node, owner, patch, instance, names)?;
+        if !names.slots[patch].contains_key(instance)
+            && let Some((open, slot)) = world
+                .profiles
+                .keys()
+                .find_map(|profile| Some((profile, *names.open(world, profile).first()?)))
+        {
+            return Err(self.error(
+                node,
+                format!(
+                    "{owner}: `{instance}/{open}` takes an instance as `{slot}`, which its world \
+                     leaves open, and only a `call` can pass one; bind it there, `{{ passing \
+                     {slot} \"<instance>\" }}`"
+                ),
+            ));
+        }
+        Ok(world)
+    }
+
+    /// Checks that `call … { passing … }` at `node` names an instance that
+    /// fits for each slot the profile leaves open, and returns the world it
+    /// calls. That may be of any instance the image declares: with slots
+    /// left open, the profile reaches only what the call passes.
+    fn check_passing<'n>(
+        &self,
+        node: &KdlNode,
+        owner: &str,
+        patch: &str,
+        address: &Address,
+        passing: &IndexMap<String, String>,
+        names: &Names<'n>,
+    ) -> Result<&'n World, ConfigError> {
+        let instance = &address.instance;
+        let profile = address.profile.as_deref().unwrap_or_default();
+        // What a slot's type leaves open, whoever passed the instance bound.
+        let is_slot = names.slots[patch].contains_key(instance);
+        let declared = match is_slot {
+            true => None,
+            false => names.top_level(instance),
+        };
+        let world = match declared.and_then(|i| names.worlds.get(&i.world)) {
+            Some(world) if !names.open(world, profile).is_empty() => world,
+            _ => self.visible(node, owner, patch, instance, names)?,
+        };
+        let open = match is_slot {
+            true => Vec::new(),
+            false => names.open(world, profile),
+        };
+        if !world.profiles.contains_key(profile) {
+            return Ok(world);
+        }
+        for (slot, passed) in passing {
+            let error = |message: String| {
+                self.error(
+                    node,
+                    format!("{owner}: `passing {slot} \"{passed}\"`: {message}"),
+                )
+            };
+            if !open.contains(&slot.as_str()) {
+                return Err(error(format!(
+                    "`{instance}/{profile}` doesn't leave a `{slot}` open for a call to pass"
+                )));
+            }
+            let slots = names
+                .patch_slots(world, profile)
+                .expect("a patch has the slot");
+            let wanted = &slots[slot];
+            let wants = &names.worlds[wanted];
+            let fit = match (names.slots[patch].get(passed), names.top_level(passed)) {
+                (Some(input), _) => fits(&names.worlds[input], wants),
+                (None, Some(passed)) => names.instance_fits(&passed.world, wants),
+                (None, None) => {
+                    self.visible(node, owner, patch, passed, names)?;
+                    names.instance_fits(&names.instances[passed].world, wants)
+                }
+            };
+            fit.map_err(|problem| {
+                error(format!(
+                    "it doesn't fit `{instance}/{profile}`'s `{wanted}`: {problem}"
+                ))
+            })?;
+        }
+        match open.iter().find(|slot| !passing.contains_key(**slot)) {
+            Some(slot) => Err(self.error(
+                node,
+                format!(
+                    "{owner}: `{instance}/{profile}` takes an instance as `{slot}`, which its \
+                     world leaves open; pass one with `{{ passing {slot} \"<instance>\" }}`"
+                ),
+            )),
+            None => Ok(world),
+        }
+    }
+
+    /// Checks that script `source` imports only from the instance it uses,
+    /// and only what its world has.
+    fn check_imports(
+        &self,
+        node: &KdlNode,
+        owner: &str,
+        patch: &str,
+        source: &str,
+        using: Option<(&str, &World)>,
+        names: &Names<'_>,
+    ) -> Result<(), ConfigError> {
+        let node = self.child(node, "source")?.unwrap_or(node);
+        for import in imports(source) {
+            let (instance, profile) = (import.instance, import.profile);
+            let Some((_, world)) = using.filter(|(name, _)| *name == instance) else {
+                self.visible(node, owner, patch, instance, names)?;
+                return Err(self.error(
+                    node,
+                    format!(
+                        "{owner} imports from `iv:{instance}/{profile}`, so it needs `using \
+                         \"{instance}\"`"
+                    ),
+                ));
+            };
+            let Some(spec) = world.profiles.get(profile) else {
+                return Err(self.error(
+                    node,
+                    format!(
+                        "{owner} imports from `iv:{instance}/{profile}`, but `{instance}` has no \
+                         profile `{profile}`"
+                    ),
+                ));
+            };
+            let selected = spec.select()?;
+            let missing = |tool: &&&str| !selected.iter().any(|spec| spec.name == **tool);
+            if let Some(tool) = import.tools.iter().find(missing) {
+                return Err(self.error(
+                    node,
+                    format!(
+                        "{owner} imports `{tool}` from `iv:{instance}/{profile}`, which doesn't \
+                         select it"
+                    ),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Parses an `as` node's rename.
@@ -2484,17 +3341,11 @@ impl Source<'_> {
         &self,
         node: &KdlNode,
         name: &str,
-        worlds: &IndexMap<String, World>,
-        instances: &IndexMap<String, ImageInstance>,
+        names: &Names<'_>,
     ) -> Result<PatchConfig, ConfigError> {
         let owner = format!("patch `{name}`");
-        if node.entries().len() > 1 {
-            return Err(self.error(
-                node,
-                format!("{owner} takes only its name; its nodes go in children"),
-            ));
-        }
         let mut patch = PatchConfig {
+            inputs: names.slots[name].clone(),
             description: self.child_text(node, "description", &owner)?,
             ..PatchConfig::default()
         };
@@ -2504,7 +3355,7 @@ impl Source<'_> {
         for child in node.iter_children() {
             let kind = child.name().value();
             // Instances are gathered before patches are parsed.
-            if kind == "description" || kind == "instance" {
+            if ["description", "instance", "input"].contains(&kind) {
                 continue;
             }
             let id = match kind {
@@ -2591,16 +3442,13 @@ impl Source<'_> {
                     };
                     let address = self.address(child, address, Depth::Tool, &owner)?;
                     let (profile, tool) = address.profile_tool().expect("a tool's address");
-                    let world = instances
-                        .get(&address.instance)
-                        .and_then(|instance| worlds.get(&instance.world))
-                        .ok_or_else(|| {
-                            self.error(
-                                child,
-                                format!("{owner} names unknown instance `{}`", address.instance),
-                            )
-                        })?;
-                    let spec = world.get(profile).ok_or_else(|| {
+                    let passing = self.passing(child, &owner)?;
+                    if passing.is_empty() {
+                        self.visible(child, &owner, name, &address.instance, names)?;
+                    }
+                    let world =
+                        self.check_passing(child, &owner, name, &address, &passing, names)?;
+                    let spec = world.profiles.get(profile).ok_or_else(|| {
                         self.error(
                             child,
                             format!(
@@ -2609,13 +3457,17 @@ impl Source<'_> {
                             ),
                         )
                     })?;
-                    if !spec.check()?.iter().any(|selected| selected.name == tool) {
+                    let selected = spec.select()?;
+                    if !selected.iter().any(|selected| selected.name == tool) {
                         return Err(self.error(
                             child,
                             format!("{owner}: profile `{profile}` doesn't select a tool `{tool}`"),
                         ));
                     }
-                    let args = CallArgs { tool: address };
+                    let args = CallArgs {
+                        tool: address,
+                        passing,
+                    };
                     (PatchNode::Call(args), outputs)
                 }
                 "script" => {
@@ -2633,14 +3485,10 @@ impl Source<'_> {
                     }
                     self.entries_named(child, &[], &owner)?;
                     let instance = self.using(child, &owner)?;
-                    if let Some(instance) = &instance
-                        && !instances.contains_key(instance)
-                    {
-                        return Err(self.error(
-                            child,
-                            format!("{owner} names unknown instance `{instance}`"),
-                        ));
-                    }
+                    let world = match &instance {
+                        Some(instance) => Some(self.used(child, &owner, name, instance, names)?),
+                        None => None,
+                    };
                     let parameters = self.params(child, &owner)?;
                     if !parameters.descriptions.is_empty() {
                         return Err(self.error(
@@ -2668,6 +3516,14 @@ impl Source<'_> {
                                 ),
                             )
                         })?;
+                    self.check_imports(
+                        child,
+                        &owner,
+                        name,
+                        &source,
+                        instance.as_deref().zip(world),
+                        names,
+                    )?;
                     let args = ScriptArgs {
                         instance,
                         source,
@@ -2700,6 +3556,9 @@ impl Source<'_> {
                 }
                 "agent" => {
                     let agent = self.agent(child, &format!("{name}/{id}"), &owner)?;
+                    if let Some(instance) = &agent.instance {
+                        self.used(child, &owner, name, instance, names)?;
+                    }
                     let outputs = agent
                         .outputs()
                         .into_iter()
@@ -2722,6 +3581,7 @@ impl Source<'_> {
                 "hook" => &["param"],
                 "terminal" => &["param", "returns"],
                 "script" => &["param", "returns", "source", "using"],
+                "call" => &["passing"],
                 "render" => &["field"],
                 "agent" => Self::AGENT_KEYS,
                 _ => &[],

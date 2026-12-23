@@ -16,13 +16,13 @@ use ivcore::{CallOptions, CallOutcome, Edge, IntrinsicRef, NodeSpec, PatchSpec, 
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
-/// Returns world `w` with a profile `files` of the `fs` interface, rooted at
+/// Returns world `w` with a profile `files` of the `Filesystem` interface, rooted at
 /// `root` and read-only.
 fn world(root: &Path) -> IndexMap<String, LinkedWorld> {
     let config = Config::parse(
         r#"
 world w {
-    profile files "fs" {
+    profile files "Filesystem" {
         except "write_file" "edit_file" "delete_file"
     }
 }
@@ -37,9 +37,7 @@ world w {
         .unwrap();
     IndexMap::from([(
         "w".to_owned(),
-        LinkedWorld {
-            profiles: IndexMap::from([("files".to_owned(), linked)]),
-        },
+        LinkedWorld::new(IndexMap::from([("files".to_owned(), linked)])),
     )])
 }
 
@@ -58,6 +56,7 @@ fn call_spec(profile: &str, tool: &str, hook: Schema) -> PatchSpec {
     };
     let args = CallArgs {
         tool: Address::tool("w", profile, tool),
+        passing: IndexMap::new(),
     };
     PatchSpec {
         name: "read".into(),
@@ -256,9 +255,7 @@ world w {{
         .unwrap();
     IndexMap::from([(
         "w".to_owned(),
-        LinkedWorld {
-            profiles: IndexMap::from([("echo".to_owned(), linked)]),
-        },
+        LinkedWorld::new(IndexMap::from([("echo".to_owned(), linked)])),
     )])
 }
 

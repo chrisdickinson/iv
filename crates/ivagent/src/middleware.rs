@@ -10,7 +10,7 @@
 //! reaches its `success` terminal is the tool's result; reaching `error`
 //! (`{error}`) fails the invocation. Inside, the patch continues to the
 //! intercepted destination (the next intercept, and finally the tool) with
-//! an [`NEXT`] node, or, from an agent, the `middleware` interface's `call`
+//! an [`NEXT`] node, or, from an agent, the `Middleware` interface's `call`
 //! tool. So it may pass the call through, change its arguments, decline it,
 //! or change or replace its result: that's opaque to the caller.
 //!
@@ -42,7 +42,7 @@ use crate::world::{Inherited, ToolImpl};
 /// The intrinsic that continues an intercepted call.
 pub const NEXT: &str = "iv:next";
 /// The interface whose `call` tool continues an intercepted call, for agents.
-pub const MIDDLEWARE_INTERFACE: &str = "middleware";
+pub const MIDDLEWARE_INTERFACE: &str = "Middleware";
 
 /// Where an invocation is going.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -130,9 +130,8 @@ pub struct Layer {
 #[derive(Clone)]
 pub enum LayerKind {
     /// Calls a hook of a profile of the image's exports
-    /// (`./<profile>[/<hook>]` in runner.kdl), which
-    /// [`Image::link`](crate::Image::link) resolves to its patch; without a
-    /// hook, the patch's only one.
+    /// (`./<profile>[/<hook>]` in runner.kdl); without a hook, its patch's
+    /// only one, which [`Image::link`](crate::Image::link) fills in.
     Patch {
         profile: String,
         hook: Option<String>,
@@ -240,7 +239,7 @@ impl Stack {
                     let middleware: Arc<dyn Middleware> = match &layer.kind {
                         LayerKind::Patch { profile, hook } => Arc::new(PatchIntercept {
                             id,
-                            patch: profile.clone(),
+                            profile: profile.clone(),
                             hook: hook.clone().unwrap_or_default(),
                             agents: agents.clone(),
                         }),
@@ -403,7 +402,8 @@ impl Frame {
 struct PatchIntercept {
     /// The layer's place in the stack.
     id: usize,
-    patch: String,
+    /// The exported profile whose patch handles the call.
+    profile: String,
     hook: String,
     agents: Arc<Agents>,
 }
@@ -417,7 +417,10 @@ impl Middleware for PatchIntercept {
         arguments: Value,
         next: &Arc<dyn ToolImpl>,
     ) -> anyhow::Result<Value> {
-        let patch = self.agents.patch(&self.patch)?;
+        let patch = self.agents.exported(&self.profile)?;
+        let frame = self.agents.frame(ctx.root);
+        let home = frame.home(&self.agents);
+        let slots = self.agents.slots(home.as_ref(), &self.profile)?;
         let options = CallOptions {
             session: None,
             caller: Some(format!("intercept:{}", ctx.record)),
@@ -426,8 +429,9 @@ impl Middleware for PatchIntercept {
         let instance = site.minted.or_else(|| {
             self.agents
                 .mint(ctx.root, &site.instance)
+                .and_then(|handle| handle.core())
                 .ok()
-                .map(|mint| mint.id())
+                .map(|core| core.id())
         });
 
         let hook = ivcore::NodeId::from(self.hook.as_str());
@@ -435,9 +439,7 @@ impl Middleware for PatchIntercept {
         if let Some(schema) = patch.hook(&hook) {
             input = fit(schema, input);
         }
-        let call = ctx.harness.call(&patch, hook, input, options)?;
-        let mut frame = self.agents.frame(ctx.root);
-        frame.locals = self.agents.locals();
+        let mut frame = frame.entering(&self.agents, home, slots);
         frame.intercepts.push(Arc::new(Pending {
             layer: self.id,
             ctx: ctx.clone(),
@@ -446,7 +448,8 @@ impl Middleware for PatchIntercept {
             arguments,
             next: next.clone(),
         }));
-        let _frame = self.agents.enter(call.root, frame);
+        let enter = |root| self.agents.enter(root, frame);
+        let (call, _frame) = ctx.harness.call_with(&patch, hook, input, options, enter)?;
         let guard = CancelOnDrop::new(&ctx.harness, call.root);
         let outcome = call.outcome().await;
         guard.disarm();
@@ -461,12 +464,12 @@ impl Middleware for PatchIntercept {
             CallOutcome::Exhausted => {
                 anyhow::bail!(
                     "intercept `{}` ended without reaching a terminal",
-                    self.patch
+                    self.profile
                 )
             }
-            CallOutcome::Cancelled => anyhow::bail!("intercept `{}` was cancelled", self.patch),
+            CallOutcome::Cancelled => anyhow::bail!("intercept `{}` was cancelled", self.profile),
             CallOutcome::Failed { action, error } => {
-                anyhow::bail!("intercept `{}`: `{action}` failed: {error}", self.patch)
+                anyhow::bail!("intercept `{}`: `{action}` failed: {error}", self.profile)
             }
         }
     }
@@ -571,7 +574,7 @@ pub(crate) fn next(_args: &Value, ctx: &LinkContext<'_>) -> anyhow::Result<Arc<d
     }))
 }
 
-/// Implements the `middleware` interface: `call` continues the intercepted
+/// Implements the `Middleware` interface: `call` continues the intercepted
 /// call, so an agent inside an intercepting patch can.
 pub(crate) fn provide(
     request: &Request<'_>,
@@ -613,7 +616,7 @@ mod tests {
             world: "sandbox".into(),
             instance: instance.into(),
             profile: "shell".into(),
-            interface: "shell".into(),
+            interface: "Shell".into(),
             tool: "bash".into(),
             minted: None,
         };
@@ -637,7 +640,7 @@ mod tests {
             world: "sandbox".into(),
             instance: "box".into(),
             profile: "factory".into(),
-            interface: "factory".into(),
+            interface: "Factory".into(),
             tool: "request".into(),
             minted: None,
         };

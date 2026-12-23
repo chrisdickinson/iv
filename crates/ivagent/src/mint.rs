@@ -14,37 +14,46 @@
 //! `dispose`, which the factory is asked for even if the intercept doesn't
 //! continue it.
 //!
-//! Tools resolve their instance when they're called, through the calling
-//! frame (see [`crate::tools::patch::Frame`]): linking wraps each instance
-//! tool in [`Resolve`], which finds the minted instance and calls its
-//! implementation of the tool.
+//! A world may attach others: each instance of it mints one of each, passes
+//! itself as one of their inputs, and offers their profiles as its own. One
+//! attached for a role, the lifecycle, isn't offered: its `ready` runs before
+//! the instance's owner gets it, and its `dispose` before the factory's, seen
+//! by middleware as the factory's calls are (`<instance>/<profile>/ready`).
+//!
+//! A patch reaches the instances it's passed, by slot, and those it
+//! declares. Tools resolve them when they're called, through the calling
+//! frame (see [`crate::tools::patch::Frame`]): linking makes each tool of a
+//! slot a [`SlotTool`], and of a declared instance a [`Resolve`], which find
+//! the instance and call its implementation of the tool.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use indexmap::IndexMap;
 use ivcore::schema::Kind;
-use ivcore::{ActionContext, InstanceId, NodeId, RecordId, Schema};
+use ivcore::{ActionContext, InstanceId, RecordId, Schema};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore, watch};
 
 use crate::Services;
-use crate::attach::{Remote, Scope};
+use crate::attach::{self, Remote};
 use crate::export::{ExportInstance, ExportWorld};
-use crate::image::InstanceOwner;
-use crate::interface::{Factory, Linked, ProfileSpec, Provided, Request};
+use crate::image::{InstanceOwner, PatchBinding};
+use crate::interface::{Linked, ProfileSpec};
 use crate::link::{LinkedWorld, Registry};
 use crate::mcp::{Auth, McpServer, Transport};
-use crate::middleware::{Caller, Layer, Site, Stack};
-use crate::tools::patch::Agents;
+use crate::middleware::{Caller, Layer, Site, Stack, fit};
+use crate::tools;
+use crate::tools::patch::{Agents, Frame, HeldFrame};
 use crate::world::ToolImpl;
 
 // MARK: Factories
 
-/// Makes instances of a world: the prelude's `factory` interface.
+/// Makes instances of a world: the prelude's `Factory` interface.
 #[async_trait]
 pub trait InstanceFactory: Send + Sync {
     /// Says what it is, for messages.
@@ -101,7 +110,7 @@ pub struct RemoteFactory {
 
 impl RemoteFactory {
     async fn call(&self, tool: &str, arguments: Value) -> anyhow::Result<Value> {
-        let connection = self.remote.connect(&Scope::Runner).await?;
+        let connection = self.remote.connect(&attach::Scope::Runner).await?;
         connection.call(tool, arguments).await
     }
 }
@@ -216,10 +225,9 @@ fn copy(from: &std::path::Path, to: &std::path::Path) -> anyhow::Result<()> {
 
 // MARK: Minting
 
-/// What a runtime mints its instances from: each instance's world, owner,
-/// and profiles as linked, and its world's factory.
+/// What a runtime mints its instances from: how each one links, by name.
 pub(crate) struct Minting {
-    pub(crate) instances: IndexMap<String, MintSpec>,
+    pub(crate) instances: IndexMap<String, Arc<MintSpec>>,
     pub(crate) registry: Registry,
     pub(crate) services: Services,
     pub(crate) root: PathBuf,
@@ -236,40 +244,40 @@ impl Minting {
             .ok_or_else(|| anyhow::anyhow!("the runtime is gone"))
     }
 
-    /// Makes `call` to instance `instance`'s factory, for `ctx`, inside the
-    /// middleware selecting it.
+    /// Makes a call of the harness's own to `instance`, for `ctx`, inside
+    /// the middleware selecting it: its factory's, or a lifecycle's.
     async fn call_factory(
         &self,
         ctx: &ActionContext,
-        instance: &str,
-        call: &Arc<FactoryCall>,
+        instance: &MintSpec,
+        id: InstanceId,
+        (profile, interface): (&str, &str),
+        call: Arc<dyn ToolImpl>,
+        (tool, arguments): (&str, Value),
     ) -> anyhow::Result<Value> {
-        let implementation: Arc<dyn ToolImpl> = call.clone();
         let implementation = match self.agents() {
             Ok(agents) => {
                 let site = Site {
-                    world: self.instances[instance].world.clone(),
-                    instance: instance.to_owned(),
-                    profile: FACTORY.to_owned(),
-                    interface: FACTORY.to_owned(),
-                    tool: call.tool.name().to_owned(),
-                    minted: Some(call.id),
+                    world: instance.world.clone(),
+                    instance: instance.name.clone(),
+                    profile: profile.to_owned(),
+                    interface: interface.to_owned(),
+                    tool: tool.to_owned(),
+                    minted: Some(id),
                 };
-                Stack::new(&self.layers, &agents).wrap(
-                    &site,
-                    Caller::Factory,
-                    implementation,
-                    &Schema::any(),
-                )
+                Stack::new(&self.layers, &agents).wrap(&site, Caller::Factory, call, &Schema::any())
             }
-            Err(_) => implementation,
+            Err(_) => call,
         };
-        implementation.invoke(ctx, call.arguments()).await
+        implementation.invoke(ctx, arguments).await
     }
 }
 
-/// The profile and interface a factory's calls have, to middleware.
+/// The profile a factory's calls have, to middleware.
 const FACTORY: &str = "factory";
+
+/// The prelude's interface for what makes and disposes of instances.
+const FACTORY_INTERFACE: &str = "Factory";
 
 #[derive(Clone, Copy)]
 enum FactoryTool {
@@ -328,6 +336,25 @@ impl FactoryCall {
         }
     }
 
+    /// Makes the call for `instance`, inside the middleware selecting it.
+    async fn make(
+        self: &Arc<Self>,
+        minting: &Minting,
+        instance: &MintSpec,
+        ctx: &ActionContext,
+    ) -> anyhow::Result<Value> {
+        minting
+            .call_factory(
+                ctx,
+                instance,
+                self.id,
+                (FACTORY, FACTORY_INTERFACE),
+                self.clone(),
+                (self.tool.name(), self.arguments()),
+            )
+            .await
+    }
+
     async fn call(&self) -> anyhow::Result<Value> {
         self.reached.store(true, Ordering::SeqCst);
         let (factory, id) = (&self.factory, self.id);
@@ -349,35 +376,182 @@ impl ToolImpl for FactoryCall {
     }
 }
 
+/// How an instance links: its world's profiles, what makes its substrate,
+/// and what its world attaches to it.
 pub(crate) struct MintSpec {
+    /// Its name in the image; an attachment goes by its parent's.
+    pub(crate) name: String,
     pub(crate) world: String,
     pub(crate) owner: InstanceOwner,
     pub(crate) factory: Option<FactoryBinding>,
-    /// The instance's profiles, linked on the host and configured by the
-    /// runner, before any resolving or middleware.
-    pub(crate) profiles: LinkedWorld,
+    pub(crate) profiles: IndexMap<String, MintProfile>,
     /// For an instance of an imported module's world: the module.
-    pub(crate) module: Option<ModuleSpec>,
+    pub(crate) module: Option<Arc<ExportWorld>>,
+    /// The instances passed as its module's inputs, or an attachment's own,
+    /// by input.
+    pub(crate) inputs: IndexMap<String, String>,
+    /// The worlds attached to it, in order.
+    pub(crate) attachments: Vec<AttachSpec>,
 }
 
-/// An imported module, and what an instance of it is passed.
-pub(crate) struct ModuleSpec {
-    pub(crate) world: Arc<ExportWorld>,
-    /// The instance passed as each of the module's inputs, by input.
-    pub(crate) inputs: IndexMap<String, String>,
+/// A profile of an instance, and what its tools call.
+pub(crate) struct MintProfile {
+    /// Linked, before any middleware. Only a [`Backing::Substrate`]'s
+    /// implementations are called.
+    pub(crate) linked: Linked,
+    /// Its tools as calling the instance the calling frame holds.
+    pub(crate) resolved: Linked,
+    pub(crate) backing: Backing,
+}
+
+pub(crate) enum Backing {
+    /// The runner implements it: on the host, or where the factory says.
+    Substrate,
+    /// A patch of the image, passed these instances.
+    Patch(PatchBinding),
+    /// Profile `profile` of the attachment at `index`.
+    Attached { index: usize, profile: String },
+    /// A patch of the imported module the instance is one of.
+    Module,
+}
+
+/// A world attached to another: minted with each instance of it.
+pub(crate) struct AttachSpec {
+    pub(crate) spec: Arc<MintSpec>,
+    /// The input its parent fills.
+    pub(crate) fills: String,
+    /// The profile filling a role, whose tools aren't the parent's.
+    pub(crate) role: Option<String>,
+}
+
+/// How long an attachment's teardown is waited for before its parent's
+/// substrate is disposed anyway.
+const DETACH: Duration = Duration::from_secs(10);
+
+/// Counts instances that have something to dispose, so whoever ends them
+/// can wait until it's done.
+#[derive(Clone)]
+pub(crate) struct Live(watch::Sender<usize>);
+
+/// Counts one instance until dropped.
+struct LiveToken(Live);
+
+impl Default for Live {
+    fn default() -> Self {
+        Self(watch::Sender::new(0))
+    }
+}
+
+impl Live {
+    fn token(&self) -> LiveToken {
+        self.0.send_modify(|count| *count += 1);
+        LiveToken(self.clone())
+    }
+
+    /// Waits until every instance counted is disposed.
+    pub(crate) async fn ended(&self) {
+        // The sender is `self`'s, so it doesn't close meanwhile.
+        let _ = self.0.subscribe().wait_for(|count| *count == 0).await;
+    }
+}
+
+impl Drop for LiveToken {
+    fn drop(&mut self) {
+        self.0.0.send_modify(|count| *count -= 1);
+    }
+}
+
+// MARK: Owners
+
+/// The instances a patch, a module or an attachment is passed, by slot.
+pub(crate) type Slots = IndexMap<String, Handle>;
+
+/// An instance as something other than its owner holds it.
+#[derive(Clone)]
+pub(crate) enum Handle {
+    /// Kept alive while it's held.
+    Held(Arc<Mint>),
+    /// What an attachment is attached to, which outlives it: its substrate,
+    /// usable before the instance is ready for its owner.
+    Parent(Weak<Core>),
+}
+
+impl From<Arc<Mint>> for Handle {
+    fn from(mint: Arc<Mint>) -> Self {
+        Self::Held(mint)
+    }
+}
+
+impl Handle {
+    pub(crate) fn core(&self) -> anyhow::Result<Arc<Core>> {
+        match self {
+            Self::Held(mint) => Ok(mint.core.clone()),
+            Self::Parent(core) => core
+                .upgrade()
+                .ok_or_else(|| anyhow::anyhow!("the instance it's attached to is disposed")),
+        }
+    }
+
+    /// Its tools, each inside the middleware of the runtime it belongs to
+    /// and calling this instance, whichever frame calls it.
+    pub(crate) fn pinned(&self) -> anyhow::Result<LinkedWorld> {
+        self.core()?.pinned(self.stage())
+    }
+
+    fn stage(&self) -> Stage {
+        match self {
+            Self::Held(_) => Stage::Ready,
+            Self::Parent(_) => Stage::Made,
+        }
+    }
+}
+
+/// How far an instance must be minted for a call to it.
+#[derive(Clone, Copy)]
+enum Stage {
+    /// Its substrate is made: for what's attached to it.
+    Made,
+    /// Its attachments are minted and its lifecycles ran: for its owner.
+    Ready,
+}
+
+/// What names mean where an instance is declared.
+#[derive(Clone, Default)]
+struct Scope {
+    /// The export instance the image's own instances are minted for; the
+    /// runtime's own without one.
+    home: Option<Weak<ExportInstance>>,
+    /// The instances passed to the patch declaring it.
+    slots: Slots,
+    /// The instances its owner holds.
+    siblings: Weak<Mints>,
 }
 
 /// The instances one owner holds, minted on first use.
 pub struct Mints {
     minting: Arc<Minting>,
+    scope: Scope,
     cells: Mutex<IndexMap<String, Arc<Mint>>>,
+    /// Counts them until they're disposed.
+    live: Live,
 }
 
 impl Mints {
-    pub(crate) fn new(minting: Arc<Minting>) -> Arc<Self> {
-        Arc::new(Self {
+    pub(crate) fn new(
+        minting: Arc<Minting>,
+        home: Option<Weak<ExportInstance>>,
+        slots: Slots,
+        live: Live,
+    ) -> Arc<Self> {
+        Arc::new_cyclic(|siblings| Self {
             minting,
+            scope: Scope {
+                home,
+                slots,
+                siblings: siblings.clone(),
+            },
             cells: Mutex::default(),
+            live,
         })
     }
 
@@ -387,210 +561,456 @@ impl Mints {
         if let Some(mint) = cells.get(name) {
             return Ok(mint.clone());
         }
-        let mint = Mint::new(&self.minting, name)?;
+        let mint = Mint::new(&self.minting, name, self.scope.clone(), Some(&self.live))?;
         cells.insert(name.to_owned(), mint.clone());
         Ok(mint)
     }
+
+    /// Lets go of its instances: each is disposed once nothing running
+    /// holds it.
+    pub(crate) fn clear(&self) {
+        // Dropped outside the lock.
+        let cells = std::mem::take(&mut *self.cells.lock().unwrap_or_else(|p| p.into_inner()));
+        drop(cells);
+    }
 }
 
-/// An instance, minted when first used.
+// MARK: Instances
+
+/// An instance, minted when first used and disposed when its owner, and
+/// everything running that it's passed to, let go of it.
 pub struct Mint {
-    minting: Arc<Minting>,
-    name: String,
-    /// Assigned when it's declared, so middleware can name it before it's
-    /// minted.
-    id: InstanceId,
-    cell: OnceCell<Arc<Minted>>,
-    /// Its tools inside its runtime's middleware, for a module it's passed
-    /// to: [`Mint::pinned`].
-    pinned: std::sync::OnceLock<LinkedWorld>,
+    core: Arc<Core>,
 }
 
 impl std::fmt::Debug for Mint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Mint")
-            .field("name", &self.name)
-            .field("id", &self.id)
-            .field("minted", &self.cell.initialized())
+            .field("name", &self.name())
+            .field("id", &self.id())
+            .field("minted", &self.is_minted())
             .finish()
     }
 }
 
 impl Mint {
-    pub(crate) fn new(minting: &Arc<Minting>, name: &str) -> anyhow::Result<Arc<Self>> {
-        anyhow::ensure!(
-            minting.instances.contains_key(name),
-            "the image has no instance `{name}`"
-        );
+    fn new(
+        minting: &Arc<Minting>,
+        name: &str,
+        scope: Scope,
+        owner: Option<&Live>,
+    ) -> anyhow::Result<Arc<Self>> {
+        let spec = minting
+            .instances
+            .get(name)
+            .ok_or_else(|| anyhow::anyhow!("the image has no instance `{name}`"))?;
+        let mut live: Vec<Live> = owner.cloned().into_iter().collect();
+        if let Ok(agents) = minting.agents() {
+            live.push(agents.shared().live.clone());
+        }
         Ok(Arc::new(Self {
-            minting: minting.clone(),
-            name: name.to_owned(),
-            id: InstanceId::generate(),
-            cell: OnceCell::new(),
-            pinned: std::sync::OnceLock::new(),
+            core: Core::new(minting, spec, scope, Slots::new(), live),
         }))
+    }
+
+    /// Returns a new instance `name` of the runtime, owned by whoever holds
+    /// it.
+    pub(crate) fn unowned(minting: &Arc<Minting>, name: &str) -> anyhow::Result<Arc<Self>> {
+        Self::new(minting, name, Scope::default(), None)
     }
 
     /// The instance's name in the image.
     pub fn name(&self) -> &str {
-        &self.name
+        &self.core.spec.name
     }
 
     /// The world it instantiates.
     pub fn world(&self) -> &str {
-        &self.spec().world
+        &self.core.spec.world
     }
 
     /// Its id, which the factory is asked to make it as.
     pub fn id(&self) -> InstanceId {
-        self.id
+        self.core.id
     }
 
     /// Whether it's minted yet.
     pub fn is_minted(&self) -> bool {
-        self.cell.initialized()
+        self.core.ready.initialized()
+    }
+}
+
+impl Drop for Mint {
+    fn drop(&mut self) {
+        if let Some(minted) = self.core.ready.get() {
+            minted.clone().tear_down_later();
+        }
+    }
+}
+
+/// An instance: what it's minted from, and what it was minted as.
+pub(crate) struct Core {
+    minting: Arc<Minting>,
+    spec: Arc<MintSpec>,
+    /// Assigned when it's declared, so middleware can name it before it's
+    /// minted.
+    id: InstanceId,
+    scope: Scope,
+    /// For an attachment: what it's attached to, by the input that fills.
+    passed: Slots,
+    /// Counts it among its owner's, and the runtime's, once minted.
+    live: Vec<Live>,
+    /// Set while it's being minted, for its attachments.
+    made: Mutex<Weak<Minted>>,
+    ready: OnceCell<Arc<Minted>>,
+    /// Its tools inside its runtime's middleware, by stage: [`Core::pinned`].
+    pinned: [OnceLock<LinkedWorld>; 2],
+}
+
+impl Core {
+    fn new(
+        minting: &Arc<Minting>,
+        spec: &Arc<MintSpec>,
+        scope: Scope,
+        passed: Slots,
+        live: Vec<Live>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            minting: minting.clone(),
+            spec: spec.clone(),
+            id: InstanceId::generate(),
+            scope,
+            passed,
+            live,
+            made: Mutex::default(),
+            ready: OnceCell::new(),
+            pinned: Default::default(),
+        })
     }
 
-    /// Its tools, each inside the middleware of the runtime it belongs to
-    /// and calling this instance, whichever frame calls it: how a module
-    /// calls an instance it was passed, so the importer's middleware covers
-    /// what the module does with it.
-    pub(crate) fn pinned(self: &Arc<Self>) -> anyhow::Result<&LinkedWorld> {
-        if let Some(pinned) = self.pinned.get() {
-            return Ok(pinned);
+    pub(crate) fn id(&self) -> InstanceId {
+        self.id
+    }
+
+    /// The export instance it was minted for. The runtime's own instances
+    /// have none, so what they call runs in the caller's, if `caller` runs
+    /// in one of the same runtime.
+    fn home(&self, agents: &Agents, caller: &Frame) -> Option<Arc<ExportInstance>> {
+        match &self.scope.home {
+            Some(home) => home.upgrade(),
+            None => caller.home(agents),
+        }
+    }
+
+    /// Returns the instance a profile of its world binds by `name`: one of
+    /// the world's inputs, or one the image declares.
+    fn bound(&self, name: &str) -> anyhow::Result<Handle> {
+        match self.passed.get(name) {
+            Some(passed) => Ok(passed.clone()),
+            None => self.declared(self.spec.inputs.get(name).map_or(name, String::as_str)),
+        }
+    }
+
+    /// Returns the instance the image declares as `name`.
+    fn declared(&self, name: &str) -> anyhow::Result<Handle> {
+        match self.scope.home.as_ref().map(Weak::upgrade) {
+            Some(Some(home)) => home.instance(name),
+            Some(None) => anyhow::bail!("the instance of the image is gone"),
+            None => Ok(self.minting.agents()?.detached()?.get(name)?.into()),
+        }
+    }
+
+    /// Returns the instances profile binding `binding` passes. Those
+    /// it leaves open are what the action `ctx` passes.
+    fn slots(&self, binding: &PatchBinding, ctx: &ActionContext) -> anyhow::Result<Slots> {
+        let mut slots = Slots::new();
+        for (slot, name) in &binding.inputs {
+            slots.insert(slot.clone(), self.bound(name)?);
+        }
+        if !binding.open.is_empty() {
+            let passed = self.minting.agents()?.passed(ctx.record);
+            for slot in &binding.open {
+                let handle = passed.get(slot).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "`{}` takes an instance as `{slot}`, and the call passed none",
+                        binding.patch
+                    )
+                })?;
+                slots.insert(slot.clone(), handle.clone());
+            }
+        }
+        Ok(slots)
+    }
+
+    /// Returns its tools, each inside the middleware of the runtime it
+    /// belongs to and calling this instance: how anything it's passed to
+    /// calls it, so its runner's middleware covers what they do with it.
+    fn pinned(self: &Arc<Self>, stage: Stage) -> anyhow::Result<LinkedWorld> {
+        let cell = &self.pinned[stage as usize];
+        if let Some(pinned) = cell.get() {
+            return Ok(pinned.clone());
         }
         let agents = self.minting.agents()?;
         let stack = Stack::new(&self.minting.layers, &agents);
-        let spec = self.spec();
         let mut profiles = IndexMap::new();
-        for (name, linked) in &spec.profiles.profiles {
-            let mut linked = linked.clone();
-            let mint = Arc::downgrade(self);
-            linked.resolve_with(|tool, _, host| {
+        for (name, profile) in &self.spec.profiles {
+            let mut linked = profile.linked.clone();
+            linked.resolve_with(|tool, _, _| {
                 Arc::new(Pinned {
-                    mint: mint.clone(),
+                    core: Arc::downgrade(self),
+                    stage,
                     profile: name.clone(),
                     tool: tool.to_owned(),
-                    host,
                 })
             });
-            linked.wrap_pinned(&stack, &spec.world, &self.name, Some(self.id));
+            linked.wrap_pinned(&stack, &self.spec.world, &self.spec.name, Some(self.id));
             profiles.insert(name.clone(), linked);
         }
-        Ok(self.pinned.get_or_init(|| LinkedWorld { profiles }))
+        Ok(cell.get_or_init(|| LinkedWorld::new(profiles)).clone())
     }
 
-    fn spec(&self) -> &MintSpec {
-        &self.minting.instances[&self.name]
+    /// Calls `tool` of `profile`, minting the instance as far as `stage` if
+    /// it isn't yet.
+    async fn call(
+        self: &Arc<Self>,
+        stage: Stage,
+        profile: &str,
+        tool: &str,
+        ctx: &ActionContext,
+        arguments: Value,
+    ) -> anyhow::Result<Value> {
+        let spec = self.spec.profiles.get(profile).ok_or_else(|| {
+            anyhow::anyhow!("instance `{}` has no profile `{profile}`", self.spec.name)
+        })?;
+        let minted = match stage {
+            Stage::Ready => self.minted(ctx).await?,
+            Stage::Made => self
+                .made
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .upgrade()
+                .ok_or_else(|| anyhow::anyhow!("instance `{}` is disposed", self.spec.name))?,
+        };
+        match &spec.backing {
+            Backing::Substrate => {
+                let made = minted.profiles.get(profile);
+                if let Some(attachment) = made.and_then(Linked::attachment) {
+                    attachment.attach(&attach::Scope::Runner).await?;
+                }
+                let (_, implementation) =
+                    made.unwrap_or(&spec.linked).tool(tool).ok_or_else(|| {
+                        anyhow::anyhow!("instance profile `{profile}` has no tool `{tool}`")
+                    })?;
+                implementation.invoke(ctx, arguments).await
+            }
+            Backing::Patch(binding) => {
+                let slots = self.slots(binding, ctx)?;
+                self.call_patch(&binding.patch, slots, tool, ctx, arguments)
+                    .await
+            }
+            Backing::Attached { index, profile } => {
+                let attached = &minted.attachments[*index];
+                // Boxed, as attachments nest.
+                Box::pin(attached.call(Stage::Ready, profile, tool, ctx, arguments)).await
+            }
+            Backing::Module => {
+                minted
+                    .export()?
+                    .call_nested(ctx, profile, tool.into(), arguments)
+                    .await
+            }
+        }
+    }
+
+    /// Calls `hook` of the image's patch `patch`, passing it `slots`, a
+    /// frame deeper than `ctx`.
+    async fn call_patch(
+        &self,
+        patch: &str,
+        slots: Slots,
+        hook: &str,
+        ctx: &ActionContext,
+        arguments: Value,
+    ) -> anyhow::Result<Value> {
+        let agents = &self.minting.agents()?;
+        let frame = agents.frame(ctx.root);
+        let home = self.home(agents, &frame);
+        let frame = frame.deeper().entering(agents, home, slots);
+        let patch = agents.patch(patch)?;
+        tools::patch::call_framed(ctx, &patch, hook.into(), arguments, Some((agents, frame))).await
     }
 
     /// Returns the minted instance, minting it if it isn't yet, for the
     /// call `ctx`.
-    pub(crate) async fn minted(&self, ctx: &ActionContext) -> anyhow::Result<Arc<Minted>> {
-        self.cell
-            .get_or_try_init(|| async { self.mint(ctx).await.map(Arc::new) })
-            .await
-            .cloned()
+    async fn minted(self: &Arc<Self>, ctx: &ActionContext) -> anyhow::Result<Arc<Minted>> {
+        self.ready.get_or_try_init(|| self.mint(ctx)).await.cloned()
     }
 
-    async fn mint(&self, ctx: &ActionContext) -> anyhow::Result<Minted> {
-        let spec = self.spec();
+    /// Makes its substrate, then mints its attachments, then runs its
+    /// lifecycles' `ready`, each in order. If any fails, or the call is
+    /// cancelled, what was made is disposed.
+    async fn mint(self: &Arc<Self>, ctx: &ActionContext) -> anyhow::Result<Arc<Minted>> {
+        let guard = TearDownOnDrop(Some(Arc::new(self.make(ctx).await?)));
+        let minted = guard.0.as_ref().expect("it's kept until the end").clone();
+        *self.made.lock().unwrap_or_else(|p| p.into_inner()) = Arc::downgrade(&minted);
+        let readied = async {
+            for attached in &minted.attachments {
+                Box::pin(attached.minted(ctx)).await?;
+            }
+            for (index, attachment) in self.spec.attachments.iter().enumerate() {
+                if let Some(role) = &attachment.role {
+                    minted.lifecycle_ready(index, role, ctx).await?;
+                }
+            }
+            anyhow::Ok(())
+        }
+        .await;
+        let minted = guard.disarm();
+        match readied {
+            Ok(()) => Ok(minted),
+            Err(error) => {
+                minted.tear_down().await;
+                Err(error)
+            }
+        }
+    }
+
+    /// Makes its substrate, if its world has a factory, and what's minted
+    /// with it, itself unminted.
+    async fn make(self: &Arc<Self>, ctx: &ActionContext) -> anyhow::Result<Minted> {
+        let spec = &self.spec;
         let agents = &self.minting.agents()?;
         let id = self.id;
-        if let Some(module) = &spec.module {
-            // Its inputs are the instances the calling frame holds.
-            let mut inputs = IndexMap::new();
-            for (input, instance) in &module.inputs {
-                inputs.insert(input.clone(), agents.mint(ctx.root, instance)?);
-            }
-            let export = module.world.instantiate_passing(id, &ctx.harness, inputs);
-            tracing::debug!(instance = %self.name, id = %export.id(), "instantiated a module");
-            return Ok(Minted {
-                id: export.id(),
-                handle: Value::Null,
-                factory: None,
-                profiles: IndexMap::new(),
-                export: Some(export),
-                _permit: None,
-            });
-        }
-        let Some(binding) = &spec.factory else {
-            tracing::debug!(instance = %self.name, %id, "minted on the host");
-            return Ok(Minted {
-                id,
-                handle: Value::Null,
-                factory: None,
-                profiles: IndexMap::new(),
-                export: None,
-                _permit: None,
-            });
+        let frame = agents.frame(ctx.root);
+        let mut minted = Minted {
+            core: Arc::downgrade(self),
+            spec: spec.clone(),
+            minting: self.minting.clone(),
+            id,
+            origin: Origin::new(ctx, &frame),
+            factory: None,
+            profiles: IndexMap::new(),
+            export: None,
+            attachments: Vec::new(),
+            readied: Mutex::default(),
+            live: Mutex::new(Some(self.live.iter().map(Live::token).collect())),
         };
+        if let Some(module) = &spec.module {
+            let mut inputs = self.passed.clone();
+            for (input, instance) in &spec.inputs {
+                inputs.insert(input.clone(), self.input(instance)?);
+            }
+            let importer = self.home(agents, &frame);
+            let export = module.instantiate_passing(id, &ctx.harness, inputs, importer);
+            tracing::debug!(instance = %spec.name, %id, "instantiated a module");
+            minted.export = Some(export);
+        } else if let Some(binding) = &spec.factory {
+            self.request(binding, &mut minted, agents).await?;
+        } else {
+            tracing::debug!(instance = %spec.name, %id, "minted on the host");
+        }
+        let scope = Scope {
+            home: self.scope.home.clone(),
+            ..Scope::default()
+        };
+        minted.attachments = spec
+            .attachments
+            .iter()
+            .map(|AttachSpec { spec, fills, .. }| {
+                let parent = Handle::Parent(Arc::downgrade(self));
+                let passed = Slots::from([(fills.clone(), parent)]);
+                Core::new(&self.minting, spec, scope.clone(), passed, Vec::new())
+            })
+            .collect();
+        Ok(minted)
+    }
+
+    /// Returns the instance it passes as a module's input by `name`: one
+    /// passed to the patch declaring it, one of that patch's own, or one
+    /// the image declares.
+    fn input(&self, name: &str) -> anyhow::Result<Handle> {
+        if let Some(passed) = self.scope.slots.get(name) {
+            return Ok(passed.clone());
+        }
+        match self.minting.instances.get(name).map(|spec| &spec.owner) {
+            Some(InstanceOwner::Patch { .. }) => Ok(self
+                .scope
+                .siblings
+                .upgrade()
+                .ok_or_else(|| anyhow::anyhow!("the call owning `{name}` ended"))?
+                .get(name)?
+                .into()),
+            _ => self.declared(name),
+        }
+    }
+
+    /// Asks its world's factory for its substrate, into `minted`.
+    async fn request(
+        &self,
+        binding: &FactoryBinding,
+        minted: &mut Minted,
+        agents: &Arc<Agents>,
+    ) -> anyhow::Result<()> {
+        let (spec, id) = (&self.spec, self.id);
         let permit = match &binding.limit {
             Some(limit) => Some(limit.clone().acquire_owned().await?),
             None => None,
         };
         let factory = &binding.factory;
         let request = FactoryCall::new(factory, FactoryTool::Request, id, &spec.world, Value::Null);
-        let handle = self
-            .minting
-            .call_factory(ctx, &self.name, &request)
+        let handle = request
+            .make(&self.minting, spec, &minted.origin.ctx)
             .await
             .map_err(|error| {
                 anyhow::anyhow!(
                     "{} couldn't make instance `{}`: {error:#}",
                     factory.describe(),
-                    self.name
+                    spec.name
                 )
             })?
             .get("handle")
             .cloned()
             .unwrap_or(Value::Null);
         // Disposed if anything below fails.
-        let mut minted = Minted {
-            id,
-            handle,
-            factory: Some(Made {
-                factory: factory.clone(),
-                minting: self.minting.clone(),
-                name: self.name.clone(),
-                ctx: ctx.clone(),
-            }),
-            profiles: IndexMap::new(),
-            export: None,
+        let made = Made {
+            factory: factory.clone(),
+            handle: handle.clone(),
             _permit: permit,
         };
-        let ready = FactoryCall::new(
-            factory,
-            FactoryTool::Ready,
-            id,
-            &spec.world,
-            minted.handle.clone(),
-        );
-        let servers = self
-            .minting
-            .call_factory(ctx, &self.name, &ready)
+        let guard = DisposeOnDrop {
+            minted,
+            made: Some(made),
+        };
+        let ready = FactoryCall::new(factory, FactoryTool::Ready, id, &spec.world, handle);
+        let servers = ready
+            .make(&self.minting, spec, &guard.minted.origin.ctx)
             .await?
             .get("servers")
             .cloned()
             .unwrap_or(Value::Null);
-        for (name, linked) in &spec.profiles.profiles {
+        let mut profiles = IndexMap::new();
+        for (name, profile) in &spec.profiles {
+            if !matches!(profile.backing, Backing::Substrate) {
+                continue;
+            }
             let server = servers.get(name.as_str()).or_else(|| servers.get("*"));
             let Some(server) = server else {
                 anyhow::bail!(
                     "{} made instance `{}` without saying how to reach profile `{name}`",
                     factory.describe(),
-                    self.name
+                    spec.name
                 );
             };
             let relinked = self
-                .relink(linked.spec(), server, agents)
+                .relink(profile.linked.spec(), server, agents)
                 .map_err(|error| {
-                    anyhow::anyhow!("instance `{}` profile `{name}`: {error:#}", self.name)
+                    anyhow::anyhow!("instance `{}` profile `{name}`: {error:#}", spec.name)
                 })?;
-            minted.profiles.insert(name.clone(), relinked);
+            profiles.insert(name.clone(), relinked);
         }
-        tracing::debug!(instance = %self.name, %id, "minted by {}", factory.describe());
-        Ok(minted)
+        guard.keep(profiles);
+        tracing::debug!(instance = %spec.name, %id, "minted by {}", factory.describe());
+        Ok(())
     }
 
     /// Links `spec` to what `server` says reaches it.
@@ -652,249 +1072,501 @@ impl Mint {
     }
 }
 
-/// A minted instance: its profiles, when a factory made it; without one,
-/// the host's are its own.
+/// A minted instance.
 pub(crate) struct Minted {
-    pub(crate) id: InstanceId,
-    handle: Value,
+    core: Weak<Core>,
+    spec: Arc<MintSpec>,
+    minting: Arc<Minting>,
+    id: InstanceId,
+    origin: Origin,
+    /// What a factory made for it.
     factory: Option<Made>,
+    /// The profiles the factory made; without one, the host's are its own.
     profiles: IndexMap<String, Linked>,
     /// An instance of an imported module.
     export: Option<Arc<ExportInstance>>,
+    /// An instance of each world attached to it, in order.
+    attachments: Vec<Arc<Core>>,
+    /// The lifecycles whose `ready` succeeded, in order.
+    readied: Mutex<Vec<Arc<Lifecycle>>>,
+    /// Counts it until it's torn down.
+    live: Mutex<Option<Vec<LiveToken>>>,
+}
+
+/// A substrate a factory made.
+struct Made {
+    factory: Arc<dyn InstanceFactory>,
+    handle: Value,
+    /// Held until it's disposed.
     _permit: Option<OwnedSemaphorePermit>,
 }
 
-/// What made an instance: its factory, and the call that minted it, which
-/// middleware sees its disposal as.
-struct Made {
-    factory: Arc<dyn InstanceFactory>,
-    minting: Arc<Minting>,
-    name: String,
-    ctx: ActionContext,
+/// Disposes a substrate if it's dropped before it's kept.
+struct DisposeOnDrop<'a> {
+    minted: &'a mut Minted,
+    made: Option<Made>,
 }
 
-impl Drop for Minted {
+impl DisposeOnDrop<'_> {
+    fn keep(mut self, profiles: IndexMap<String, Linked>) {
+        self.minted.factory = self.made.take();
+        self.minted.profiles = profiles;
+    }
+}
+
+impl Drop for DisposeOnDrop<'_> {
     fn drop(&mut self) {
-        if let Some(export) = self.export.take() {
-            export.dispose();
-        }
-        let Some(made) = self.factory.take() else {
+        let Some(made) = self.made.take() else {
             return;
         };
-        let (id, handle) = (self.id, std::mem::take(&mut self.handle));
-        // Its permit is held until it's disposed.
-        let permit = self._permit.take();
-        let dispose = async move {
-            let world = &made.minting.instances[&made.name].world;
-            let call = FactoryCall::new(&made.factory, FactoryTool::Dispose, id, world, handle);
-            let mut result = made
-                .minting
-                .call_factory(&made.ctx, &made.name, &call)
-                .await;
-            if !call.reached.load(Ordering::SeqCst) {
-                // An intercept may watch a disposal, not stop it.
-                if let Err(error) = &result {
-                    tracing::warn!(%id, "middleware refused disposing an instance: {error:#}");
-                }
-                result = call.call().await;
+        let live = self
+            .minted
+            .live
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        let (spec, minting) = (self.minted.spec.clone(), self.minted.minting.clone());
+        let (id, origin) = (self.minted.id, self.minted.origin.clone());
+        spawn_disposal(id, async move {
+            let under = origin.enter(&minting);
+            made.dispose(id, &spec, &minting, &under.ctx).await;
+            drop(live);
+        });
+    }
+}
+
+impl Made {
+    async fn dispose(
+        &self,
+        id: InstanceId,
+        spec: &MintSpec,
+        minting: &Minting,
+        ctx: &ActionContext,
+    ) {
+        let handle = self.handle.clone();
+        let call = FactoryCall::new(&self.factory, FactoryTool::Dispose, id, &spec.world, handle);
+        let mut result = call.make(minting, spec, ctx).await;
+        if !call.reached.load(Ordering::SeqCst) {
+            // An intercept may watch a disposal, not stop it.
+            if let Err(error) = &result {
+                tracing::warn!(%id, "middleware refused disposing an instance: {error:#}");
             }
-            match result {
-                Ok(_) => tracing::debug!(%id, "disposed"),
-                Err(error) => tracing::warn!(%id, "disposing an instance failed: {error:#}"),
-            }
-            drop(permit);
-        };
-        match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => {
-                runtime.spawn(dispose);
-            }
-            Err(_) => tracing::warn!(%id, "no runtime to dispose an instance on"),
+            result = call.call().await;
         }
+        match result {
+            Ok(_) => tracing::debug!(%id, "disposed"),
+            Err(error) => tracing::warn!(%id, "disposing an instance failed: {error:#}"),
+        }
+    }
+}
+
+/// Tears an instance down if minting it is cancelled.
+struct TearDownOnDrop(Option<Arc<Minted>>);
+
+impl TearDownOnDrop {
+    fn disarm(mut self) -> Arc<Minted> {
+        self.0.take().expect("it's disarmed once")
+    }
+}
+
+impl Drop for TearDownOnDrop {
+    fn drop(&mut self) {
+        if let Some(minted) = self.0.take() {
+            minted.tear_down_later();
+        }
+    }
+}
+
+fn spawn_disposal(id: InstanceId, dispose: impl Future<Output = ()> + Send + 'static) {
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) => {
+            runtime.spawn(dispose);
+        }
+        Err(_) => tracing::warn!(%id, "no runtime to dispose an instance on"),
+    }
+}
+
+/// The call that minted an instance, and what its frame inherited: its
+/// disposal runs as part of the same.
+#[derive(Clone)]
+struct Origin {
+    ctx: ActionContext,
+    /// Without the instances it holds, which hold this.
+    frame: Frame,
+    export: Weak<ExportInstance>,
+}
+
+/// A Root Frame an instance is disposed under.
+struct Teardown {
+    ctx: ActionContext,
+    _frame: Option<HeldFrame>,
+}
+
+impl Origin {
+    fn new(ctx: &ActionContext, frame: &Frame) -> Self {
+        Self {
+            ctx: ctx.clone(),
+            frame: Frame {
+                depth: frame.depth,
+                intercepts: frame.intercepts.clone(),
+                teardown: true,
+                ..Frame::default()
+            },
+            export: frame
+                .export
+                .as_ref()
+                .map(Arc::downgrade)
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Returns the context to dispose the instance in: the frame that
+    /// minted it is likely gone, so a new one inherits what it did.
+    fn enter(&self, minting: &Minting) -> Teardown {
+        let ctx = ActionContext {
+            root: RecordId::generate(),
+            ..self.ctx.clone()
+        };
+        let frame = Frame {
+            export: self.export.upgrade(),
+            ..self.frame.clone()
+        };
+        let _frame = minting
+            .agents()
+            .ok()
+            .map(|agents| agents.hold(ctx.root, frame));
+        Teardown { ctx, _frame }
+    }
+}
+
+impl Minted {
+    fn export(&self) -> anyhow::Result<&Arc<ExportInstance>> {
+        self.export.as_ref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "instance `{}` isn't an instance of a module",
+                self.spec.name
+            )
+        })
+    }
+
+    /// Runs `ready` of profile `profile` of the attachment at `index`.
+    async fn lifecycle_ready(
+        &self,
+        index: usize,
+        profile: &str,
+        ctx: &ActionContext,
+    ) -> anyhow::Result<()> {
+        let attached = &self.attachments[index];
+        // What it's passed is resolved once, so `dispose` gets the same
+        // instances, even as their owner lets go of them.
+        let slots = match attached.spec.profiles.get(profile).map(|p| &p.backing) {
+            Some(Backing::Patch(binding)) => Some(attached.slots(binding, ctx)?),
+            _ => None,
+        };
+        let lifecycle = Arc::new(Lifecycle {
+            attached: attached.clone(),
+            profile: profile.to_owned(),
+            slots,
+        });
+        lifecycle.call(self, READY, ctx).await.map_err(|error| {
+            anyhow::anyhow!(
+                "instance `{}` isn't ready: `{}/{profile}`: {error:#}",
+                self.spec.name,
+                attached.spec.world
+            )
+        })?;
+        self.readied
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(lifecycle);
+        Ok(())
+    }
+
+    fn tear_down_later(self: Arc<Self>) {
+        // Attachments reach the instance until they're gone.
+        let core = self.core.upgrade();
+        spawn_disposal(self.id, async move {
+            self.tear_down().await;
+            drop(core);
+        });
+    }
+
+    /// Undoes [`Core::mint`], in reverse: runs each lifecycle's `dispose`,
+    /// disposes the attachments, then the substrate. A failure is logged,
+    /// and the rest goes on.
+    async fn tear_down(&self) {
+        let Some(live) = self.live.lock().unwrap_or_else(|p| p.into_inner()).take() else {
+            return;
+        };
+        let under = self.origin.enter(&self.minting);
+        let readied = std::mem::take(&mut *self.readied.lock().unwrap_or_else(|p| p.into_inner()));
+        for lifecycle in readied.into_iter().rev() {
+            if let Err(error) = lifecycle.call(self, DISPOSE, &under.ctx).await {
+                tracing::warn!(
+                    id = %self.id,
+                    instance = %self.spec.name,
+                    "`{}/{}`'s `dispose` failed: {error:#}",
+                    lifecycle.attached.spec.world,
+                    lifecycle.profile
+                );
+            }
+        }
+        for attached in self.attachments.iter().rev() {
+            if let Some(minted) = attached.ready.get() {
+                Box::pin(minted.tear_down()).await;
+            }
+        }
+        if let Some(export) = &self.export {
+            let closing = export.close();
+            if tokio::time::timeout(DETACH, closing).await.is_err() {
+                tracing::warn!(
+                    id = %self.id,
+                    instance = %self.spec.name,
+                    "a module's instances are still being disposed"
+                );
+            }
+        }
+        if let Some(made) = &self.factory {
+            made.dispose(self.id, &self.spec, &self.minting, &under.ctx)
+                .await;
+        }
+        drop(live);
+    }
+}
+
+// MARK: Lifecycles
+
+/// The interface whose tools the `Lifecycle` role's patches have as hooks.
+pub const LIFECYCLE: &str = "Lifecycle";
+const READY: &str = "ready";
+const DISPOSE: &str = "dispose";
+
+/// A profile filling the lifecycle role: its patch's `ready` decorates each
+/// instance of the world it's attached to, and its `dispose` undoes that.
+struct Lifecycle {
+    attached: Arc<Core>,
+    profile: String,
+    /// What its patch is passed; a module's binds its own.
+    slots: Option<Slots>,
+}
+
+impl Lifecycle {
+    /// Calls `hook` for `parent`, inside the middleware selecting it. An
+    /// `error` terminal fails it.
+    async fn call(
+        self: &Arc<Self>,
+        parent: &Minted,
+        hook: &'static str,
+        ctx: &ActionContext,
+    ) -> anyhow::Result<()> {
+        let arguments = json!({"instance": parent.id});
+        let call = Arc::new(LifecycleCall {
+            lifecycle: self.clone(),
+            hook,
+            arguments: arguments.clone(),
+        });
+        parent
+            .minting
+            .call_factory(
+                ctx,
+                &parent.spec,
+                parent.id,
+                (&self.profile, LIFECYCLE),
+                call,
+                (hook, arguments),
+            )
+            .await?;
+        Ok(())
+    }
+}
+
+/// A call to a lifecycle, as a tool middleware wraps. Like a
+/// [`FactoryCall`], it's made with its own arguments.
+struct LifecycleCall {
+    lifecycle: Arc<Lifecycle>,
+    hook: &'static str,
+    arguments: Value,
+}
+
+#[async_trait]
+impl ToolImpl for LifecycleCall {
+    async fn invoke(&self, ctx: &ActionContext, _arguments: Value) -> anyhow::Result<Value> {
+        let Lifecycle {
+            attached,
+            profile,
+            slots,
+        } = &*self.lifecycle;
+        let spec = &attached.spec.profiles.get(profile).ok_or_else(|| {
+            anyhow::anyhow!("world `{}` has no profile `{profile}`", attached.spec.world)
+        })?;
+        // A hook takes the parameters it declares.
+        let arguments = self.arguments.clone();
+        let arguments = match spec.linked.spec().interface.tool(self.hook) {
+            Some(tool) => fit(&tool.parameters.schema, arguments),
+            None => arguments,
+        };
+        let result = match (&spec.backing, slots) {
+            (Backing::Patch(binding), Some(slots)) => {
+                attached
+                    .call_patch(&binding.patch, slots.clone(), self.hook, ctx, arguments)
+                    .await?
+            }
+            _ => Box::pin(attached.call(Stage::Ready, profile, self.hook, ctx, arguments)).await?,
+        };
+        if result["terminal"] == json!(crate::call::ERROR) {
+            let output = &result["output"];
+            anyhow::bail!(
+                "{}",
+                output["error"]
+                    .as_str()
+                    .map_or_else(|| output.to_string(), str::to_owned)
+            );
+        }
+        Ok(result)
     }
 }
 
 // MARK: Resolving
 
-/// A tool of an instance, as linked with the image: calls the tool of the
-/// instance the calling frame holds.
+/// A tool of an instance a patch declares, or a script's world names, as
+/// linked with the image: calls the tool of the instance the calling frame
+/// holds.
 pub(crate) struct Resolve {
     pub(crate) instance: String,
     pub(crate) profile: String,
     pub(crate) tool: String,
-    /// Who it's linked for: an instance passed in from another runtime is
-    /// called through that runtime's middleware for the same caller.
-    pub(crate) caller: Caller,
-    /// The host's implementation, for an instance without a factory.
-    pub(crate) host: Arc<dyn ToolImpl>,
     pub(crate) agents: Arc<Agents>,
 }
 
 #[async_trait]
 impl ToolImpl for Resolve {
     async fn invoke(&self, ctx: &ActionContext, arguments: Value) -> anyhow::Result<Value> {
-        let mint = self.agents.mint(ctx.root, &self.instance)?;
-        if !Arc::ptr_eq(&mint.minting, self.agents.minting()?) {
-            // Passed in by an importer: its middleware covers the call.
-            let pinned = mint.pinned()?;
-            let implementation = pinned
-                .profiles
-                .get(&self.profile)
-                .and_then(|linked| linked.tool_for(&self.tool, self.caller))
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "instance `{}` profile `{}` has no tool `{}`",
-                        self.instance,
-                        self.profile,
-                        self.tool
-                    )
-                })?
-                .clone();
-            return implementation.invoke(ctx, arguments).await;
-        }
-        let minted = mint.minted(ctx).await?;
-        call_minted(
-            &minted,
-            &self.profile,
-            &self.tool,
-            &self.host,
-            ctx,
-            arguments,
-        )
-        .await
+        // Held through the call: an owner may let go of it meanwhile.
+        let handle = self.agents.mint(ctx.root, &self.instance)?;
+        handle
+            .core()?
+            .call(handle.stage(), &self.profile, &self.tool, ctx, arguments)
+            .await
     }
 }
 
-/// A tool of one instance, called from another runtime.
+/// A tool of one instance, whichever frame calls it.
 struct Pinned {
-    mint: Weak<Mint>,
+    core: Weak<Core>,
+    stage: Stage,
     profile: String,
     tool: String,
-    host: Arc<dyn ToolImpl>,
 }
 
 #[async_trait]
 impl ToolImpl for Pinned {
     async fn invoke(&self, ctx: &ActionContext, arguments: Value) -> anyhow::Result<Value> {
-        let mint = self
-            .mint
+        self.core
             .upgrade()
-            .ok_or_else(|| anyhow::anyhow!("the instance is disposed"))?;
-        let minted = mint.minted(ctx).await?;
-        call_minted(
-            &minted,
-            &self.profile,
-            &self.tool,
-            &self.host,
-            ctx,
-            arguments,
-        )
-        .await
+            .ok_or_else(|| anyhow::anyhow!("the instance is disposed"))?
+            .call(self.stage, &self.profile, &self.tool, ctx, arguments)
+            .await
     }
 }
 
-/// Calls `tool` of `profile` of a minted instance: the factory's, or
-/// without one, the host's.
-async fn call_minted(
-    minted: &Minted,
-    profile: &str,
-    tool: &str,
-    host: &Arc<dyn ToolImpl>,
-    ctx: &ActionContext,
-    arguments: Value,
-) -> anyhow::Result<Value> {
-    let Some(linked) = minted.profiles.get(profile) else {
-        return host.invoke(ctx, arguments).await;
-    };
-    if let Some(attachment) = linked.attachment() {
-        attachment.attach(&Scope::Runner).await?;
+/// A tool of the instance passed as a patch's `slot`, as its type declares
+/// it: calls it on whatever instance the calling frame was passed.
+pub(crate) struct SlotTool {
+    pub(crate) slot: String,
+    pub(crate) profile: String,
+    pub(crate) tool: String,
+    pub(crate) caller: Caller,
+    pub(crate) agents: Arc<Agents>,
+}
+
+impl SlotTool {
+    /// Returns the instance the calling frame was passed, to hold while
+    /// it's called, and its profile.
+    fn passed(&self, ctx: &ActionContext) -> anyhow::Result<(Handle, Linked)> {
+        let handle = self.agents.slot(ctx.root, &self.slot)?;
+        let linked = handle.pinned()?.profiles.shift_remove(&self.profile);
+        let linked = linked.ok_or_else(|| {
+            anyhow::anyhow!(
+                "the instance passed as `{}` has no profile `{}`",
+                self.slot,
+                self.profile
+            )
+        })?;
+        Ok((handle, linked))
     }
-    let (_, implementation) = linked
-        .tool(tool)
-        .ok_or_else(|| anyhow::anyhow!("instance profile `{profile}` has no tool `{tool}`"))?;
-    implementation.invoke(ctx, arguments).await
+}
+
+#[async_trait]
+impl ToolImpl for SlotTool {
+    async fn invoke(&self, ctx: &ActionContext, arguments: Value) -> anyhow::Result<Value> {
+        let (_held, linked) = self.passed(ctx)?;
+        let implementation = linked.tool_for(&self.tool, self.caller).ok_or_else(|| {
+            anyhow::anyhow!(
+                "the instance passed as `{}` has no tool `{}/{}`",
+                self.slot,
+                self.profile,
+                self.tool
+            )
+        })?;
+        implementation.invoke(ctx, arguments).await
+    }
+
+    async fn attach(&self, ctx: &ActionContext) -> anyhow::Result<()> {
+        let (_held, linked) = self.passed(ctx)?;
+        if let Some(attachment) = linked.attachment() {
+            attachment.attach(&attach::Scope::of(ctx)).await?;
+        }
+        Ok(())
+    }
 }
 
 impl Agents {
     /// Returns instance `instance` as the frame of `root` holds it: its
     /// patch entry's, its export instance's, or the one passed in to that;
     /// outside an export instance, the runtime's own.
-    pub(crate) fn mint(&self, root: RecordId, instance: &str) -> anyhow::Result<Arc<Mint>> {
-        let minting = self.minting()?;
-        let spec = minting
+    pub(crate) fn mint(&self, root: RecordId, instance: &str) -> anyhow::Result<Handle> {
+        let spec = self
+            .minting()?
             .instances
             .get(instance)
             .ok_or_else(|| anyhow::anyhow!("the image has no instance `{instance}`"))?;
         let frame = self.frame(root);
-        let held = match &spec.owner {
-            InstanceOwner::Patch { .. } => frame.locals.map(|locals| locals.get(instance)),
-            InstanceOwner::Export => frame
-                .export
-                .map(|export| export.mints().and_then(|mints| mints.get(instance))),
-            InstanceOwner::Input => frame.export.map(|export| export.input(instance)),
-        };
-        match held {
-            Some(mint) => mint,
-            None => self.detached()?.get(instance),
+        match (&spec.owner, &frame.locals) {
+            (InstanceOwner::Patch { .. }, Some(locals)) => Ok(locals.get(instance)?.into()),
+            (InstanceOwner::Patch { .. }, None) => Ok(self.detached()?.get(instance)?.into()),
+            _ => self.instance_of(frame.home(self).as_ref(), instance),
         }
     }
-}
 
-/// Implements a profile of an instance of an imported module's world: each
-/// tool calls the hook it's named after, of the profile's patch, in the
-/// module instance the calling frame holds.
-pub(crate) struct ModuleFactory {
-    pub(crate) instance: String,
-    pub(crate) profile: String,
-    pub(crate) module: Arc<ExportWorld>,
-    pub(crate) agents: Arc<Agents>,
-}
-
-impl Factory for ModuleFactory {
-    fn provide(&self, request: &Request<'_>) -> anyhow::Result<Vec<Provided>> {
-        let patch =
-            self.module.profiles().get(&self.profile).ok_or_else(|| {
-                anyhow::anyhow!("the module exports no profile `{}`", self.profile)
-            })?;
-        Ok(request
-            .tools
-            .iter()
-            .filter_map(|tool| {
-                let hook = NodeId::from(*tool);
-                let parameters = patch.hook(&hook)?.clone();
-                Some(Provided {
-                    name: (*tool).to_owned(),
-                    parameters,
-                    returns: crate::agent::returns(),
-                    implementation: Arc::new(ModuleTool {
-                        instance: self.instance.clone(),
-                        profile: self.profile.clone(),
-                        hook,
-                        agents: self.agents.clone(),
-                    }),
-                })
-            })
-            .collect())
+    /// Returns instance `instance`, which the image declares, as `home`
+    /// holds it, or the runtime's own.
+    pub(crate) fn instance_of(
+        &self,
+        home: Option<&Arc<ExportInstance>>,
+        instance: &str,
+    ) -> anyhow::Result<Handle> {
+        match home {
+            Some(home) => home.instance(instance),
+            None => Ok(self.detached()?.get(instance)?.into()),
+        }
     }
-}
 
-struct ModuleTool {
-    instance: String,
-    profile: String,
-    hook: NodeId,
-    agents: Arc<Agents>,
-}
+    /// Returns the instance the patch running in the frame of `root` was
+    /// passed as `slot`.
+    pub(crate) fn slot(&self, root: RecordId, slot: &str) -> anyhow::Result<Handle> {
+        self.frame(root)
+            .slots
+            .get(slot)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("the patch wasn't passed an instance as `{slot}`"))
+    }
 
-#[async_trait]
-impl ToolImpl for ModuleTool {
-    async fn invoke(&self, ctx: &ActionContext, arguments: Value) -> anyhow::Result<Value> {
-        let mint = self.agents.mint(ctx.root, &self.instance)?;
-        let minted = mint.minted(ctx).await?;
-        let export = minted.export.clone().ok_or_else(|| {
-            anyhow::anyhow!("instance `{}` isn't an instance of a module", self.instance)
-        })?;
-        let depth = self.agents.frame(ctx.root).depth;
-        export
-            .call_nested(ctx, &self.profile, self.hook.clone(), arguments, depth)
-            .await
+    /// Returns the instance the patch running in the frame of `root` calls
+    /// `name`: one it was passed, its own, or one the image declares.
+    pub(crate) fn named(&self, root: RecordId, name: &str) -> anyhow::Result<Handle> {
+        match self.slot(root, name) {
+            Ok(handle) => Ok(handle),
+            Err(_) => self.mint(root, name),
+        }
     }
 }

@@ -29,12 +29,12 @@ fn toolchain() -> bool {
     }
 }
 
-/// Returns world `w` with a read-only `fs` profile `files` rooted at `root`.
+/// Returns world `w` with a read-only `Filesystem` profile `files` rooted at `root`.
 fn world(root: &Path) -> IndexMap<String, LinkedWorld> {
     let config = Config::parse(
         r#"
 world w {
-    profile files "fs" {
+    profile files "Filesystem" {
         except "write_file" "edit_file" "delete_file"
     }
 }
@@ -49,9 +49,7 @@ world w {
         .unwrap();
     IndexMap::from([(
         "w".to_owned(),
-        LinkedWorld {
-            profiles: IndexMap::from([("files".to_owned(), linked)]),
-        },
+        LinkedWorld::new(IndexMap::from([("files".to_owned(), linked)])),
     )])
 }
 

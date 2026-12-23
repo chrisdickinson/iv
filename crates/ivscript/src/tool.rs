@@ -1,4 +1,4 @@
-//! The `js` interface's implementation: `run_js` runs JavaScript a model
+//! The `JavaScript` interface's implementation: `run_js` runs JavaScript a model
 //! writes, as a [`SCRIPT`](crate::SCRIPT) node runs its source, with the
 //! tools of the world its binding names as `iv:<instance>/<profile>` imports;
 //! `list_modules` describes those imports, so a model can write against a
@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use crate::runtime::Script;
 
 /// The interface's name.
-pub const JS_INTERFACE: &str = "js";
+pub const JS_INTERFACE: &str = "JavaScript";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,7 +35,7 @@ struct Settings {
     instance: String,
 }
 
-/// Implements `js`.
+/// Implements `JavaScript`.
 pub fn provide(request: &Request<'_>, runtime: WorldContext<'_>) -> anyhow::Result<Vec<Provided>> {
     let settings: Settings = request.config()?;
     let run = Arc::new(RunJs {

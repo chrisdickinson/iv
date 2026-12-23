@@ -19,6 +19,8 @@ use serde_json::{Value, json};
 use crate::address::Address;
 use crate::attach::{Attachment, Scope};
 use crate::link::LinkContext;
+use crate::mint::Slots;
+use crate::tools::patch::Agents;
 use crate::world::ToolImpl;
 
 /// The intrinsic that calls a tool of a world's profile.
@@ -33,6 +35,11 @@ pub const ERROR: &str = "error";
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CallArgs {
     pub tool: Address,
+    /// The instances passed to the tool's patch, by slot, for those the
+    /// profile leaves open: each one the calling patch was passed or
+    /// declares, or one the image does.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub passing: IndexMap<String, String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -58,6 +65,8 @@ struct Call {
     returns: Schema,
     implementation: Arc<dyn ToolImpl>,
     attachment: Option<Arc<Attachment>>,
+    passing: IndexMap<String, String>,
+    agents: Arc<Agents>,
 }
 
 impl Call {
@@ -84,6 +93,13 @@ impl Intrinsic for Call {
         if let Some(attachment) = &self.attachment {
             attachment.attach(&Scope::of(&ctx)).await?;
         }
+        self.implementation.attach(&ctx).await?;
+        let passing: Slots = self
+            .passing
+            .iter()
+            .map(|(slot, name)| Ok((slot.clone(), self.agents.named(ctx.root, name)?)))
+            .collect::<anyhow::Result<_>>()?;
+        let _passing = (!passing.is_empty()).then(|| self.agents.pass(ctx.record, passing));
         let emission = match self.implementation.invoke(&ctx, input).await {
             Ok(result) => match self.returns.validate(&result) {
                 Ok(()) => Emission::new(SUCCESS, result),
@@ -106,7 +122,10 @@ impl Intrinsic for Call {
 
 /// Constructs [`CALL`] from the linked instance's profile.
 pub(crate) fn call(args: &Value, ctx: &LinkContext<'_>) -> anyhow::Result<Arc<dyn Intrinsic>> {
-    let CallArgs { tool: address } = serde_json::from_value(args.clone())?;
+    let CallArgs {
+        tool: address,
+        passing,
+    } = serde_json::from_value(args.clone())?;
     let (profile, tool) = address
         .profile_tool()
         .ok_or_else(|| CallError::NotATool(address.clone()))?;
@@ -143,5 +162,7 @@ pub(crate) fn call(args: &Value, ctx: &LinkContext<'_>) -> anyhow::Result<Arc<dy
         returns: spec.returns.clone(),
         implementation: implementation.clone(),
         attachment: linked.attachment().cloned(),
+        passing,
+        agents: ctx.agents.clone(),
     }))
 }

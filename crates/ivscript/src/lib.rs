@@ -48,7 +48,7 @@ pub use runtime::script;
 pub use tool::JS_INTERFACE;
 pub use toolchain::{TOOLCHAIN_ENV, Toolchain, ToolchainError};
 
-/// Registers [`SCRIPT`], and the `js` interface's `run_js`, in `registry`.
+/// Registers [`SCRIPT`], and the `JavaScript` interface's `run_js`, in `registry`.
 pub fn register(registry: &mut ivagent::Registry) -> &mut ivagent::Registry {
     registry
         .register_intrinsic(SCRIPT, script)

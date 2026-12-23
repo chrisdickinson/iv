@@ -42,7 +42,7 @@ async fn test_agent_replies_after_tool_use() {
     let config = Config::parse(
         r#"
 world w {
-profile time "time"
+profile time "Time"
 }
 "#,
         Path::new("iv.kdl"),
@@ -335,14 +335,15 @@ async fn test_agent_calls_itself_up_to_the_depth_limit() {
         r#"
 provider main
 world r {
-    profile r "patch:r" { as "r" }
+    profile r "patch:r" { passing r "r"; as "r" }
 }
 instance r "r"
 export {
-    profile r "patch:r"
+    profile r "patch:r" { passing r "r" }
 }
 
 patch r {
+    input r "r"
     hook start {
         param message "string"
         out "r"
@@ -404,13 +405,9 @@ patch r {
         })
         .unwrap();
     let harness = ivcore::spawn(None);
-    let outcome = harness
-        .call(
-            &runtime.exports.profiles()["r"],
-            START,
-            json!({"message": "go"}),
-            CallOptions::default(),
-        )
+    let outcome = runtime
+        .instantiate(&harness)
+        .call("r", START, json!({"message": "go"}), CallOptions::default())
         .unwrap()
         .outcome()
         .await;
@@ -458,7 +455,7 @@ async fn test_agent_replies_without_tools_when_turns_run_out() {
     let config = Config::parse(
         r#"
 world w {
-profile time "time"
+profile time "Time"
 }
 "#,
         Path::new("iv.kdl"),
@@ -767,7 +764,7 @@ async fn test_repeated_call_with_same_result_is_flagged() {
     let config = Config::parse(
         r#"
 world w {
-profile files "fs" {
+profile files "Filesystem" {
     except "write_file" "edit_file" "delete_file"
 }
 }

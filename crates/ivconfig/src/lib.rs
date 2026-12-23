@@ -21,6 +21,7 @@
 //! its profiles with an MCP server.
 
 use std::collections::HashSet;
+use std::ops::Index;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -30,10 +31,11 @@ use ivagent::mcp::oauth::Browser;
 use ivagent::mcp::{McpServer, Transport};
 use ivagent::{
     Address, AddressError, AgentSpec, CALL, CallArgs, Capability, Deployment, Depth,
-    FactoryBinding, Image, ImageInstance, ImageProfile, InstanceConfig, InstanceFactory,
-    InstanceOwner, Interface, LinkFailure, LocalFactory, NEXT, OBJECT, ObjectArgs, PATCH_INTERFACE,
-    ProfileSpec, ProviderBinding, ProviderPath, Registry, RemoteFactory, Runtime, SCRIPT, START,
-    ScriptArgs, Services, Slot, Text, Trigger, TriggerError, TriggerSpec,
+    FactoryBinding, Image, ImageAttachment, ImageInstance, ImageProfile, ImageWorld, Implementer,
+    InstanceConfig, InstanceFactory, InstanceOwner, Interface, LinkFailure, LocalFactory, NEXT,
+    OBJECT, ObjectArgs, PATCH_INTERFACE, PatchBinding, ProfileSpec, ProviderBinding, ProviderPath,
+    Registry, RemoteFactory, Rename, Runtime, SCRIPT, START, ScriptArgs, Services, Slot, Text,
+    Trigger, TriggerError, TriggerSpec,
 };
 use ivcore::{Edge, IntrinsicRef, NodeSpec, PatchSpec, Schema};
 use ivllm::{
@@ -41,8 +43,11 @@ use ivllm::{
     OpenAiCompatible, OpenAiConfig, Provider, SendReasoning,
 };
 
+mod bind;
 mod import;
 mod parse;
+
+use bind::Names;
 
 pub use import::{Import, import};
 
@@ -68,6 +73,8 @@ pub struct Config {
 /// A patch as written: its nodes, by id, and the edges their outputs name.
 #[derive(Clone, Debug, Default)]
 pub struct PatchConfig {
+    /// The instances it's passed, by slot: the world whose instances fit.
+    pub inputs: IndexMap<String, String>,
     /// Describes the patch to callers, as its interface's tool, resolved
     /// for each caller's provider.
     pub description: Option<Text>,
@@ -97,6 +104,13 @@ pub enum PatchNode {
 }
 
 impl PatchConfig {
+    fn agents(&self) -> impl Iterator<Item = &AgentSpec> {
+        self.nodes.values().filter_map(|node| match node {
+            PatchNode::Agent(agent) => Some(agent.as_ref()),
+            _ => None,
+        })
+    }
+
     /// Returns the patch as data, embedding each agent's internal patch.
     pub fn spec(&self, name: &str) -> PatchSpec {
         let intrinsic = |name: &str, args: serde_json::Value| {
@@ -147,8 +161,59 @@ impl PatchConfig {
     }
 }
 
-/// A world: its profiles, by name.
-pub type World = IndexMap<String, ProfileSpec>;
+/// A world: its profiles, and what it attaches and is attached to.
+#[derive(Clone, Debug, Default)]
+pub struct World {
+    /// What it takes, if it's only attached: the world whose instances fit
+    /// each input.
+    pub inputs: IndexMap<String, String>,
+    /// Its profiles by name, those of the worlds it attaches included.
+    pub profiles: IndexMap<String, ProfileSpec>,
+    /// What each profile passes its patch: an instance, by slot.
+    pub bindings: IndexMap<String, IndexMap<String, String>>,
+    /// The profiles that come from what it attaches: which of its
+    /// `attachments`, and the profile's name there.
+    pub attached: IndexMap<String, (usize, String)>,
+    pub attachments: Vec<Attachment>,
+}
+
+/// A world attached to another, `instance { with <world> <input> }`.
+#[derive(Clone, Debug)]
+pub struct Attachment {
+    pub image: ImageAttachment,
+    /// Renames the profiles it adds.
+    pub rename: Option<Rename>,
+}
+
+impl Attachment {
+    /// Returns the world, or the profile of it, that's attached.
+    fn address(&self) -> String {
+        match &self.image.role {
+            Some(role) => format!("{}/{role}", self.image.world),
+            None => self.image.world.clone(),
+        }
+    }
+}
+
+impl World {
+    /// Returns the names of the image's instances that `profile` passes its
+    /// patch.
+    fn passes(&self, profile: &str) -> impl Iterator<Item = &String> {
+        self.bindings
+            .get(profile)
+            .into_iter()
+            .flat_map(IndexMap::values)
+            .filter(|passed| !self.inputs.contains_key(*passed))
+    }
+}
+
+impl Index<&str> for World {
+    type Output = ProfileSpec;
+
+    fn index(&self, profile: &str) -> &ProfileSpec {
+        &self.profiles[profile]
+    }
+}
 
 /// Where the harness runs: `runner.kdl`, parsed.
 #[derive(Clone, Debug)]
@@ -267,8 +332,6 @@ pub enum ConfigError {
     NoExports,
     #[error("agent `{agent}` uses unknown provider slot `{slot}`")]
     UnknownSlot { agent: String, slot: String },
-    #[error("agent `{agent}` uses unknown instance `{instance}`")]
-    UnknownInstance { agent: String, instance: String },
     #[error("instance `{instance}` instantiates unknown world `{world}`")]
     UnknownWorld { instance: String, world: String },
     #[error("module `{world}`: {source}")]
@@ -276,18 +339,25 @@ pub enum ConfigError {
         world: String,
         source: Box<ConfigError>,
     },
-    #[error("instance `{instance}`: {message}")]
-    ModuleInput { instance: String, message: String },
-    #[error("world `{world}` has no instance; name one with `instance \"<name>\" \"{world}\"`")]
+    #[error("{owner}: {message}")]
+    Input { owner: String, message: String },
+    #[error(
+        "world `{world}` has no instance, and nothing takes one; name one with `instance \
+         \"<name>\" \"{world}\"`"
+    )]
     UninstantiatedWorld { world: String },
     #[error(
-        "patch `{patch}` uses instance `{instance}`, which belongs to patch `{owner}`; a patch's \
-         instances are its own"
+        "nothing attaches world `{world}`; do with `world <name> {{ instance {{ with {world} <input> }} }}`"
     )]
-    ForeignInstance {
-        patch: String,
+    UnattachedWorld { world: String },
+    #[error(
+        "world `{world}`: `with {with}` is passed instance `{instance}`, which would be made \
+         with one too, passed it in turn"
+    )]
+    CircularAttachment {
+        world: String,
+        with: String,
         instance: String,
-        owner: String,
     },
     #[error("world `{world}` has two tools named `{tool}`")]
     DuplicateTool { world: String, tool: String },
@@ -319,12 +389,7 @@ impl Config {
 
     /// Returns each patch's agents, named `<patch>/<node>`.
     pub fn agents(&self) -> impl Iterator<Item = &AgentSpec> {
-        self.patches.values().flat_map(|patch| {
-            patch.nodes.values().filter_map(|node| match node {
-                PatchNode::Agent(agent) => Some(agent.as_ref()),
-                _ => None,
-            })
-        })
+        self.patches.values().flat_map(PatchConfig::agents)
     }
 }
 
@@ -457,92 +522,199 @@ fn read(path: &Path) -> Result<String, ConfigError> {
 
 // MARK: Building
 
-/// Checks what `instance` passes as its world's module's inputs: an
-/// instance for each one, of a world with the same profiles, that a node
-/// using `instance` may use too.
-fn check_inputs(config: &Config, name: &str, instance: &ImageInstance) -> Result<(), ConfigError> {
-    let error = |message: String| ConfigError::ModuleInput {
-        instance: name.to_owned(),
+/// Checks what `owner`, which `patch` declares, if one does, passes as the
+/// inputs of `world`: for each but the one it `fills` itself, an instance that
+/// fits it.
+fn check_inputs(
+    names: &Names<'_>,
+    owner: &str,
+    patch: Option<&str>,
+    world: &str,
+    fills: Option<&str>,
+    inputs: &IndexMap<String, String>,
+) -> Result<(), ConfigError> {
+    let error = |message: String| ConfigError::Input {
+        owner: owner.to_owned(),
         message,
     };
-    let Some(module) = config.modules.get(&instance.world) else {
-        if instance.inputs.is_empty() {
-            return Ok(());
-        }
-        return Err(error(format!(
-            "it passes inputs, but `{}` is no module's world",
-            instance.world
-        )));
+    let kind = match names.modules.contains_key(world) {
+        true => "module",
+        false => "world",
     };
-    let expected: IndexMap<&String, &ImageInstance> = module
-        .instances
-        .iter()
-        .filter(|(_, instance)| instance.owner == InstanceOwner::Input)
-        .collect();
+    let expected = names.inputs(world);
     for (input, expects) in &expected {
-        let passed = instance.inputs.get(*input).ok_or_else(|| {
+        if fills == Some(*input) {
+            if inputs.contains_key(*input) {
+                return Err(error(format!(
+                    "`{input}` is what {kind} `{world}` is attached to, so it's passed already"
+                )));
+            }
+            continue;
+        }
+        let passed = inputs.get(*input).ok_or_else(|| {
             error(format!(
-                "module `{}` takes input `{input}`, an instance of its world `{}`; pass one with \
-                 `input {input} \"<instance>\"`",
-                instance.world, expects.world
+                "{kind} `{world}` takes input `{input}`, an instance of its world `{expects}`; \
+                 pass one with `passing {input} \"<instance>\"`"
             ))
         })?;
-        let source = config
-            .instances
-            .get(passed)
-            .ok_or_else(|| error(format!("input `{input}`: there's no instance `{passed}`")))?;
-        if let InstanceOwner::Patch { patch } = &source.owner
-            && instance.owner != source.owner
-        {
-            return Err(error(format!(
-                "input `{input}`: instance `{passed}` belongs to patch `{patch}`, so only an \
-                 instance declared in `{patch}` may pass it"
-            )));
-        }
-        let shape = |world: &World| -> Vec<(String, String)> {
-            world
-                .iter()
-                .map(|(profile, spec)| (profile.clone(), spec.interface.name.clone()))
-                .collect()
+        let slot = patch.and_then(|patch| names.slots.get(patch)?.get(passed));
+        let source = match (slot, names.instances.get(passed)) {
+            (Some(world), _) => world,
+            (None, Some(source)) => {
+                if let InstanceOwner::Patch { patch: owner } = &source.owner
+                    && patch != Some(owner)
+                {
+                    return Err(error(format!(
+                        "input `{input}`: instance `{passed}` belongs to patch `{owner}`, so only \
+                         an instance declared in `{owner}` may pass it"
+                    )));
+                }
+                &source.world
+            }
+            (None, None) => {
+                return Err(error(format!(
+                    "input `{input}`: there's no instance `{passed}`"
+                )));
+            }
         };
-        let wants = module
-            .worlds
-            .get(&expects.world)
-            .map(shape)
-            .unwrap_or_default();
-        // An unknown world is reported where the instance is checked.
-        let Some(has) = config.worlds.get(&source.world).map(shape) else {
+        let Some(wants) = names.types(world).get(*expects) else {
             continue;
         };
-        if wants != has {
-            let list = |shape: &[(String, String)]| {
-                shape
-                    .iter()
-                    .map(|(profile, interface)| format!("{profile} \"{interface}\""))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            };
-            return Err(error(format!(
-                "input `{input}`: module `{}` wants profiles [{}], but `{passed}`'s world `{}` \
-                 has [{}]",
-                instance.world,
-                list(&wants),
-                source.world,
-                list(&has)
-            )));
-        }
+        let fit = match (slot, names.worlds.get(source)) {
+            // What a patch is passed has only what its type promises.
+            (Some(_), Some(world)) => bind::fits(world, wants),
+            _ => names.instance_fits(source, wants),
+        };
+        fit.map_err(|problem| {
+            error(format!(
+                "input `{input}`: `{passed}`, a `{source}`, doesn't fit {kind} `{world}`'s \
+                 `{expects}`: {problem}"
+            ))
+        })?;
     }
-    if let Some(input) = instance
-        .inputs
+    if let Some(input) = inputs
         .keys()
-        .find(|input| !expected.contains_key(input))
+        .find(|input| !expected.contains_key(input.as_str()))
     {
-        return Err(error(format!(
-            "module `{}` takes no input `{input}`",
-            instance.world
-        )));
+        return Err(error(format!("{kind} `{world}` takes no input `{input}`")));
     }
     Ok(())
+}
+
+/// Checks that no instance passes itself as an input, through others.
+fn check_input_cycles(instances: &IndexMap<String, ImageInstance>) -> Result<(), ConfigError> {
+    for name in instances.keys() {
+        let mut seen = HashSet::new();
+        let mut next: Vec<&String> = instances[name].inputs.values().collect();
+        while let Some(passed) = next.pop() {
+            if passed == name {
+                return Err(ConfigError::Input {
+                    owner: format!("instance `{name}`"),
+                    message: "it's passed to itself, through its inputs".to_owned(),
+                });
+            }
+            if seen.insert(passed) {
+                next.extend(instances.get(passed).iter().flat_map(|i| i.inputs.values()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Checks that nothing attached to a world is passed an instance that would
+/// be made with it in turn: one of the same world, or one whose profiles or
+/// attachments are passed such an instance. A lifecycle would wait for
+/// itself, and a module would keep the instance it's attached to alive.
+fn check_attachments(names: &Names<'_>) -> Result<(), ConfigError> {
+    for (name, world) in names.worlds {
+        for attachment in &world.attachments {
+            let ImageAttachment {
+                world: attached,
+                role,
+                inputs,
+                ..
+            } = &attachment.image;
+            if role.is_none() && !names.modules.contains_key(attached) {
+                continue;
+            }
+            let bound = role
+                .iter()
+                .flat_map(|role| names.worlds[attached].passes(role));
+            for instance in inputs.values().chain(bound) {
+                let mut seen = HashSet::new();
+                let mut next = vec![instance];
+                while let Some(passed) = next.pop() {
+                    let Some(ImageInstance { world, inputs, .. }) = names.instances.get(passed)
+                    else {
+                        continue;
+                    };
+                    if world == name {
+                        return Err(ConfigError::CircularAttachment {
+                            world: name.clone(),
+                            with: attachment.address(),
+                            instance: instance.clone(),
+                        });
+                    }
+                    if !seen.insert(world) {
+                        continue;
+                    }
+                    next.extend(inputs.values());
+                    let mut worlds = vec![world];
+                    while let Some(world) = worlds.pop().and_then(|w| names.worlds.get(w)) {
+                        next.extend(world.bindings.keys().flat_map(|name| world.passes(name)));
+                        for attachment in &world.attachments {
+                            next.extend(attachment.image.inputs.values());
+                            worlds.push(&attachment.image.world);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Returns a world as data, `names` telling which profiles its patches
+/// leave open.
+fn image_world(names: &Names<'_>, world: &World) -> ImageWorld {
+    ImageWorld {
+        inputs: world.inputs.clone(),
+        profiles: world
+            .profiles
+            .iter()
+            .map(|(name, spec)| {
+                let by = match world.attached.get(name) {
+                    Some((index, profile)) => Implementer::Attached {
+                        index: *index,
+                        profile: profile.clone(),
+                    },
+                    None => patch_binding(names, world, name)
+                        .map_or(Implementer::Runner, Implementer::Patch),
+                };
+                (name.clone(), ImageProfile::new(spec, by))
+            })
+            .collect(),
+        attachments: world
+            .attachments
+            .iter()
+            .map(|attachment| attachment.image.clone())
+            .collect(),
+    }
+}
+
+/// Returns the patch that implements `profile` of `world`, and what it's
+/// passed, if one of this image does.
+fn patch_binding(names: &Names<'_>, world: &World, profile: &str) -> Option<PatchBinding> {
+    let interface = &world.profiles[profile].interface.name;
+    Some(PatchBinding {
+        patch: interface.strip_prefix(PATCH_INTERFACE)?.to_owned(),
+        inputs: world.bindings.get(profile).cloned().unwrap_or_default(),
+        open: names
+            .open(world, profile)
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+    })
 }
 
 /// Validates `config` and builds its image. Each slot's requirements are
@@ -558,12 +730,59 @@ pub fn build(config: &Config) -> Result<Image, ConfigError> {
         })?;
         modules.insert(world.clone(), image);
     }
+    let slots_by_patch: IndexMap<String, IndexMap<String, String>> = config
+        .patches
+        .iter()
+        .map(|(name, patch)| (name.clone(), patch.inputs.clone()))
+        .collect();
+    let names = Names {
+        worlds: &config.worlds,
+        modules: &config.modules,
+        instances: &config.instances,
+        slots: &slots_by_patch,
+    };
     for (name, instance) in &config.instances {
-        check_inputs(config, name, instance)?;
+        let patch = match &instance.owner {
+            InstanceOwner::Patch { patch } => Some(patch.as_str()),
+            _ => None,
+        };
+        check_inputs(
+            &names,
+            &format!("instance `{name}`"),
+            patch,
+            &instance.world,
+            None,
+            &instance.inputs,
+        )?;
     }
-    let mut tools = IndexMap::with_capacity(config.worlds.len());
     for (name, world) in &config.worlds {
-        tools.insert(name.as_str(), world_tools(name, world)?);
+        for attachment in &world.attachments {
+            let ImageAttachment {
+                world,
+                fills,
+                inputs,
+                ..
+            } = &attachment.image;
+            check_inputs(
+                &names,
+                &format!("world `{name}`: `with {}`", attachment.address()),
+                None,
+                world,
+                Some(fills),
+                inputs,
+            )?;
+        }
+    }
+    check_input_cycles(&config.instances)?;
+    check_attachments(&names)?;
+    // Models see an attached world's tools only where they're merged into
+    // another's, renamed.
+    let seen = config
+        .worlds
+        .iter()
+        .filter(|(name, _)| !names.is_attached(name));
+    for (name, world) in seen {
+        world_tools(name, world)?;
     }
     for (name, instance) in &config.instances {
         if !config.worlds.contains_key(&instance.world) {
@@ -573,56 +792,33 @@ pub fn build(config: &Config) -> Result<Image, ConfigError> {
             });
         }
     }
-    // A world no instance names can't be used.
-    if let Some(world) = config.worlds.keys().find(|world| {
-        !config
-            .instances
-            .values()
-            .any(|instance| &instance.world == *world)
-    }) {
-        return Err(ConfigError::UninstantiatedWorld {
-            world: world.clone(),
+    // A world nothing mints, and that types no slot, can't be used.
+    if let Some(world) = config
+        .worlds
+        .keys()
+        .find(|world| !names.is_minted(world) && !names.is_type(world))
+    {
+        let world = world.clone();
+        return Err(match names.is_attached(&world) {
+            true => ConfigError::UnattachedWorld { world },
+            false => ConfigError::UninstantiatedWorld { world },
         });
     }
-    // A patch's instances are its nodes' alone.
-    for (patch, spec) in &config.patches {
-        for node in spec.nodes.values() {
-            let instance = match node {
-                PatchNode::Call(args) => Some(&args.tool.instance),
-                PatchNode::Script(args) => args.instance.as_ref(),
-                PatchNode::Agent(agent) => agent.instance.as_ref(),
-                _ => None,
-            };
-            if let Some(instance) = instance
-                && let Some(ImageInstance {
-                    owner: InstanceOwner::Patch { patch: owner },
-                    ..
-                }) = config.instances.get(instance)
-                && owner != patch
-            {
-                return Err(ConfigError::ForeignInstance {
-                    patch: patch.clone(),
-                    instance: instance.clone(),
-                    owner: owner.clone(),
-                });
-            }
-        }
-    }
     let mut slots = config.slots.clone();
-    for spec in config.agents() {
+    let agents = config
+        .patches
+        .iter()
+        .flat_map(|(patch, spec)| spec.agents().map(move |agent| (patch, agent)));
+    for (patch, spec) in agents {
         let has_tools = match &spec.instance {
             None => false,
             Some(instance) => {
-                let world = config
-                    .instances
-                    .get(instance)
-                    .ok_or_else(|| ConfigError::UnknownInstance {
-                        agent: spec.name.clone(),
-                        instance: instance.clone(),
-                    })?
-                    .world
-                    .as_str();
-                let names = &tools[world];
+                // Parsing checked that the patch has the instance.
+                let world = match slots_by_patch[patch].get(instance) {
+                    Some(world) => world.as_str(),
+                    None => config.instances[instance].world.as_str(),
+                };
+                let names = world_tools(world, &config.worlds[world])?;
                 if let Some(exit) = spec.exits.iter().find(|exit| names.contains(&exit.name)) {
                     return Err(ConfigError::ShadowedExit {
                         agent: spec.name.clone(),
@@ -646,23 +842,24 @@ pub fn build(config: &Config) -> Result<Image, ConfigError> {
         }
     }
     // Checked last, so a module's own errors come first.
-    if config.exports.is_empty() {
+    if config.exports.profiles.is_empty() {
         return Err(ConfigError::NoExports);
     }
     let used: HashSet<&str> = config
         .worlds
         .values()
-        .flat_map(IndexMap::values)
+        .flat_map(|world| world.profiles.values())
         .map(|profile| profile.interface.name.as_str())
         .collect();
     Ok(Image {
         exports: config
             .exports
-            .iter()
-            .map(|(profile, spec)| {
-                let patch = spec.interface.name.strip_prefix(PATCH_INTERFACE);
-                let patch = patch.expect("exports are patches' interfaces");
-                (profile.clone(), patch.to_owned())
+            .profiles
+            .keys()
+            .map(|profile| {
+                let binding = patch_binding(&names, &config.exports, profile);
+                let binding = binding.expect("exports are patches' interfaces");
+                (profile.clone(), binding)
             })
             .collect(),
         slots,
@@ -675,15 +872,14 @@ pub fn build(config: &Config) -> Result<Image, ConfigError> {
         worlds: config
             .worlds
             .iter()
-            .map(|(name, world)| {
-                let profiles = world
-                    .iter()
-                    .map(|(name, profile)| (name.clone(), ImageProfile::from(profile)))
-                    .collect();
-                (name.clone(), profiles)
-            })
+            .map(|(name, world)| (name.clone(), image_world(&names, world)))
             .collect(),
         instances: config.instances.clone(),
+        inputs: slots_by_patch
+            .iter()
+            .filter(|(_, slots)| !slots.is_empty())
+            .map(|(patch, slots)| (patch.clone(), slots.clone()))
+            .collect(),
         modules,
         patches: config
             .patches
@@ -698,8 +894,8 @@ pub fn build(config: &Config) -> Result<Image, ConfigError> {
 /// renaming.
 fn world_tools(name: &str, world: &World) -> Result<HashSet<String>, ConfigError> {
     let mut names = HashSet::new();
-    for profile in world.values() {
-        for tool in profile.check()? {
+    for profile in world.profiles.values() {
+        for tool in profile.select()? {
             let tool = profile
                 .rename
                 .as_ref()
@@ -909,10 +1105,11 @@ world a {
 instance a "a"
 
 export {
-    profile a "patch:a"
+    profile a "patch:a" { passing a "a" }
 }
 
 patch a {
+    input a "a"
     hook start {
         param message "string"
         out "a"
@@ -981,10 +1178,11 @@ world a {
 instance a "a"
 
 export {
-    profile a "patch:a"
+    profile a "patch:a" { passing a "a" }
 }
 
 patch a {
+    input a "a"
     hook start {
         param message "string"
         out "a"
@@ -1038,7 +1236,7 @@ provider local {
         let config = Config::parse(
             r#"
 world w {
-    profile reader "fs" {
+    profile reader "Filesystem" {
         except "write_file" "edit_file" "delete_file"
     }
 }
@@ -1068,7 +1266,7 @@ world w {
         let config = Config::parse(
             r#"
 world w {
-    profile deps "fs" {
+    profile deps "Filesystem" {
         only "list_dir" "read_file" "search"
         as "deps_*"
     }
@@ -1102,7 +1300,7 @@ world w {
         let config = Config::parse(
             r#"
 world w {
-    profile workspace "fs"
+    profile workspace "Filesystem"
 }
 "#,
             Path::new("iv.kdl"),
@@ -1131,7 +1329,7 @@ world w {
         let config = Config::parse(
             r#"
 world w {
-    profile cargo "command" {
+    profile cargo "Command" {
         binding {
             allow "cargo check"
             allow "cargo test"
@@ -1164,17 +1362,18 @@ world w {
         let error = Config::parse(
             r#"
 world a {
-    profile deps "fs" {
+    profile deps "Filesystem" {
         as "*_*"
     }
 }
 instance a "a"
 
 export {
-    profile a "patch:a"
+    profile a "patch:a" { passing a "a" }
 }
 
 patch a {
+    input a "a"
     hook start {
         param message "string"
         out "a"
@@ -1204,7 +1403,7 @@ patch a {
         let config = Config::parse(
             r#"
 world a {
-    profile deps "fs" {
+    profile deps "Filesystem" {
         only "read_file" "list_dir" "search"
         as "deps_*"
     }
@@ -1213,11 +1412,12 @@ world a {
 instance a "a"
 
 export {
-    profile a "patch:a"
+    profile a "patch:a" { passing a "a" }
     profile b "patch:b"
 }
 
 patch a {
+    input a "a"
     hook start {
         param message "string"
         out "a"
@@ -1254,7 +1454,7 @@ patch b {
         .unwrap();
         assert_eq!(agent(&config, "a").instance.as_deref(), Some("a"));
         let world = &config.worlds["a"];
-        assert_eq!(world.keys().collect::<Vec<_>>(), ["deps", "b"]);
+        assert_eq!(world.profiles.keys().collect::<Vec<_>>(), ["deps", "b"]);
         assert_eq!(world["deps"].rename, Some("deps_*".parse().unwrap()));
         let b = &world["b"];
         assert_eq!(b.interface.name, "patch:b");
@@ -1293,14 +1493,14 @@ patch b {
              nope \"patch:nope\"`"
         );
         let error = Config::parse(
-            "world a {\n    profile w {\n        interface \"fs\"\n    }\n}\n",
+            "world a {\n    profile w {\n        interface \"Filesystem\"\n    }\n}\n",
             Path::new("iv.kdl"),
         )
         .unwrap_err();
         assert_eq!(
             error.to_string(),
             "parsing `iv.kdl`: line 3: world `a` profile `w`: the interface is the profile's \
-             argument: `profile w \"fs\"`"
+             argument: `profile w \"Filesystem\"`"
         );
     }
 
@@ -1351,7 +1551,7 @@ patch b {
         let error = Config::parse(
             r#"
 world w {
-    profile reader "fs" {
+    profile reader "Filesystem" {
         only "read_file" "cat"
     }
 }
@@ -1361,7 +1561,7 @@ world w {
         .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "parsing `iv.kdl`: line 3: profile `reader` selects `cat`, which interface `fs` \
+            "parsing `iv.kdl`: line 3: profile `reader` selects `cat`, which interface `Filesystem` \
              doesn't define"
         );
     }
@@ -1371,7 +1571,7 @@ world w {
         let error = Config::parse(
             r#"
 world w {
-    profile cargo "command"
+    profile cargo "Command"
 }
 "#,
             Path::new("iv.kdl"),
@@ -1380,7 +1580,7 @@ world w {
         assert_eq!(
             error.to_string(),
             "parsing `iv.kdl`: line 3: profile `cargo` has an invalid binding for interface \
-             `command` at `$`: missing required property `allow`"
+             `Command` at `$`: missing required property `allow`"
         );
     }
 
@@ -1389,7 +1589,7 @@ world w {
         let error = Config::parse(
             r#"
 world w {
-    profile one "fs" {
+    profile one "Filesystem" {
         only "read_file"
     }
 }
@@ -1544,10 +1744,11 @@ patch two {
             &format!(
                 r#"{PATCH_HARNESS}
 export {{
-    profile p "patch:p"
+    profile p "patch:p" {{ passing code "code" }}
 }}
 
 patch p {{
+    input code "code"
     hook start {{
         out "clock" "ask"
     }}
@@ -1601,10 +1802,11 @@ patch p {{
             &format!(
                 r##"{PATCH_HARNESS}
 export {{
-    profile p "patch:p"
+    profile p "patch:p" {{ passing code "code" }}
 }}
 
 patch p {{
+    input code "code"
     hook start {{
         param zone "string"
         out "clock"
@@ -1671,7 +1873,7 @@ patch p {{
                  incoming edges",
             ),
             (
-                r#"patch p { hook a; call c "code/time/later" }"#,
+                r#"patch p { input code "code"; hook a; call c "code/time/later" }"#,
                 "line 7: patch `p` call `c`: profile `time` doesn't select a tool `later`",
             ),
             (
@@ -1689,7 +1891,7 @@ patch p {{
                 "line 7: patch `p` agent `b` has no output `verdict`; its outputs are `reply`",
             ),
             (
-                r#"patch p { hook a; script s { using "code" } }"#,
+                r#"patch p { input code "code"; hook a; script s { using "code" } }"#,
                 "line 7: patch `p` script `s` needs its `source`, a module whose default export \
                  runs it",
             ),
@@ -1742,10 +1944,10 @@ patch p {{
 
     #[test]
     fn test_redefining_a_prelude_interface_is_an_error() {
-        let error = Config::parse("interface fs {\n}\n", Path::new("iv.kdl")).unwrap_err();
+        let error = Config::parse("interface Filesystem {\n}\n", Path::new("iv.kdl")).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "parsing `iv.kdl`: line 1: interface `fs` is already defined by the prelude \
+            "parsing `iv.kdl`: line 1: interface `Filesystem` is already defined by the prelude \
              (std.kdl)"
         );
     }
@@ -1839,7 +2041,7 @@ interface modes {
         assert_eq!(
             error.to_string(),
             "parsing `iv.kdl`: line 3: world `w` profile `workspace`: `kind` is now `interface`, e.g. \
-             `interface \"fs\"`"
+             `interface \"Filesystem\"`"
         );
     }
 
@@ -2156,7 +2358,7 @@ patch a {
         let runtime = assemble(&config, &runner, &services, &Registry::builtin()).unwrap();
         assert_eq!(
             runtime.exports.profiles().keys().collect::<Vec<_>>(),
-            ["chat", "voice", "voice_stop"]
+            ["chat", "voice", "voice-stop"]
         );
         runner.triggers(&runtime).unwrap();
     }
@@ -2177,7 +2379,7 @@ patch a {
         };
         let runtime = assemble(&config, &runner, &services, &Registry::builtin()).unwrap();
         for (profile, patch) in runtime.exports.profiles() {
-            let name = &build(&config).unwrap().exports[profile];
+            let name = &build(&config).unwrap().exports[profile].patch;
             let spec = config.patches[name].spec(name);
             assert_eq!(patch.spec().unwrap(), spec, "{name}");
             let json = serde_json::to_value(&**patch).unwrap();
@@ -2251,7 +2453,7 @@ provider local {
         assert_eq!(read, image);
         assert_eq!(read.hash(), image.hash());
         let file: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(file["format"], 9);
+        assert_eq!(file["format"], 10);
         assert_eq!(file["hash"], image.hash().to_string());
     }
 
@@ -2272,7 +2474,7 @@ provider local {
             Image::from_json(r#"{"format": 1, "hash": "?", "image": {"old": true}}"#).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "the image is format 1; this runner reads format 9"
+            "the image is format 1; this runner reads format 10"
         );
     }
 
@@ -2289,11 +2491,12 @@ world a {
 instance a "a"
 
 export {
-    profile a "patch:a"
+    profile a "patch:a" { passing a "a" }
     profile b "patch:b"
 }
 
 patch a {
+    input a "a"
     hook start {
         param message "string"
         out "a"
@@ -2361,12 +2564,13 @@ world a {
 instance a "a"
 
 export {
-    profile a "patch:a"
+    profile a "patch:a" { passing a "a" }
     profile b "patch:b"
     profile c "patch:c"
 }
 
 patch a {
+    input a "a"
     hook start {
         param message "string"
         out "a"
@@ -2672,8 +2876,34 @@ patch a {
         );
         assert_eq!(
             config.unwrap_err().to_string(),
-            "parsing `iv.kdl`: line 3: world `a` profile `nope` uses unknown interface `nope`"
+            "parsing `iv.kdl`: line 3: world `a` profile `nope` uses unknown interface `Nope`"
         );
+    }
+
+    /// An intercept on a name that's gone would cover nothing, in silence.
+    #[test]
+    fn test_renamed_interfaces_are_refused() {
+        for profile in ["profile files \"fs\"", "profile fs"] {
+            let text = format!("world a {{\n    {profile}\n}}\n");
+            let error = Config::parse(&text, Path::new("iv.kdl")).unwrap_err();
+            assert!(
+                error.to_string().ends_with("; it's `Filesystem` now"),
+                "{error}"
+            );
+        }
+        for text in [
+            "middleware {\n    intercept interface=\"shell\" invoke=\"./approve\"\n}\n",
+            "middleware {\n    background interface=\"shell\" yield_secs=10\n}\n",
+            "implement shell {\n    command \"sh-server\"\n}\n",
+        ] {
+            let error = RunnerConfig::parse(text, Path::new("runner.kdl")).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("interface `shell` is `Shell` now"),
+                "{error}"
+            );
+        }
     }
 
     #[test]
@@ -2682,20 +2912,21 @@ patch a {
             r#"
 provider main
 world x {
-    profile a "time" {
+    profile a "Time" {
         as "clock_*"
     }
-    profile b "time" {
+    profile b "Time" {
         as "clock_*"
     }
 }
 instance x "x"
 
 export {
-    profile x "patch:x"
+    profile x "patch:x" { passing x "x" }
 }
 
 patch x {
+    input x "x"
     hook start {
         param message "string"
         out "x"
@@ -2725,15 +2956,16 @@ patch x {
             r#"
 provider main
 world x {
-    profile time "time"
+    profile time "Time"
 }
 instance x "x"
 
 export {
-    profile x "patch:x"
+    profile x "patch:x" { passing x "x" }
 }
 
 patch x {
+    input x "x"
     hook start {
         param message "string"
         out "x"
@@ -3151,17 +3383,10 @@ provider main {
         };
         let config = Config::parse(&source("none"), Path::new("iv.kdl"));
         assert!(config.is_err());
-        let config = Config::parse(&source("own"), Path::new("iv.kdl")).unwrap();
         assert_eq!(
-            config.instances["own"].owner,
-            ivagent::InstanceOwner::Patch {
-                patch: "a".to_owned()
-            }
-        );
-        assert_eq!(
-            build(&config).unwrap_err().to_string(),
-            "patch `b` uses instance `own`, which belongs to patch `a`; a patch's instances are \
-             its own"
+            parse_error(&source("own")),
+            "parsing `iv.kdl`: line 21: patch `b` script `run` uses instance `own`, which belongs \
+             to patch `a`; a patch's instances are its own"
         );
     }
 
@@ -3285,10 +3510,11 @@ world a {
 instance a "a"
 
 export {
-    profile a "patch:a"
+    profile a "patch:a" { passing a "a" }
 }
 
 patch a {
+    input a "a"
     hook start {
         param message "string"
         out "a"
@@ -3363,7 +3589,7 @@ world w {
             label "net"
         }
     }
-    profile cargo "command" {
+    profile cargo "Command" {
         binding {
             allow "cargo check"
         }
@@ -3371,10 +3597,11 @@ world w {
 }
 instance w "w"
 export {
-    profile a "patch:a"
+    profile a "patch:a" { passing w "w" }
 }
 
 patch a {
+    input w "w"
     hook start {
         param message "string"
         out "a"
@@ -3410,14 +3637,14 @@ provider main {{
     #[test]
     fn test_config_in_iv_kdl_points_to_runner_kdl() {
         assert_eq!(
-            parse_error("world w {\nprofile cargo \"command\" {\n    config {\n    }\n}\n}\n"),
+            parse_error("world w {\nprofile cargo \"Command\" {\n    config {\n    }\n}\n}\n"),
             "parsing `iv.kdl`: line 3: world `w` profile `cargo`: config is the runner's: give \
              it in runner.kdl as `instance \"<name>\" { profile \"cargo\" { … } }`, and bind `allow`, \
              `timeout_secs` here in `binding { }`"
         );
         assert_eq!(
             parse_error(
-                "world w {\nprofile cargo \"command\" {\n    binding {\n        \
+                "world w {\nprofile cargo \"Command\" {\n    binding {\n        \
                  root \".\"\n    }\n}\n}\n"
             ),
             "parsing `iv.kdl`: line 4: world `w` profile `cargo`: `root` is config, which the \
@@ -3429,12 +3656,12 @@ provider main {{
     #[test]
     fn test_bare_profile_keys_say_where_they_belong() {
         assert_eq!(
-            parse_error("world w {\nprofile cargo \"command\" {\n    allow \"ls\"\n}\n}\n"),
+            parse_error("world w {\nprofile cargo \"Command\" {\n    allow \"ls\"\n}\n}\n"),
             "parsing `iv.kdl`: line 3: world `w` profile `cargo`: move `allow` into the \
              profile's `binding { }` block"
         );
         assert_eq!(
-            parse_error("world w {\nprofile files \"fs\" {\n    root \".\"\n}\n}\n"),
+            parse_error("world w {\nprofile files \"Filesystem\" {\n    root \".\"\n}\n}\n"),
             "parsing `iv.kdl`: line 3: world `w` profile `files`: `root` is config, which the \
              runner supplies: give it in runner.kdl as `instance \"<name>\" { profile \"files\" { root \
              … } }`"
@@ -3476,7 +3703,10 @@ provider main {{
             config["w"].profiles["net"],
             json!({"hosts": ["example.com"]})
         );
-        assert_eq!(image.worlds["w"]["net"].binding, json!({"label": "net"}));
+        assert_eq!(
+            image.worlds["w"].profiles["net"].binding,
+            json!({"label": "net"})
+        );
     }
 
     #[test]
@@ -3528,7 +3758,7 @@ provider main {{
         );
         assert!(
             problems[2].starts_with(
-                "instance `w`: profile `cargo` has invalid runner config for interface `command` \
+                "instance `w`: profile `cargo` has invalid runner config for interface `Command` \
                  at `$.root`"
             ),
             "{problems:#?}"
@@ -3549,7 +3779,7 @@ provider main {{
         let mut registry = Registry::builtin();
         let capture = seen.clone();
         registry.register(
-            "command",
+            "Command",
             move |request: &ivagent::interface::Request<'_>| {
                 *capture.lock().unwrap() = Some(request.config.clone());
                 tools::command::provide(request)
@@ -3567,26 +3797,27 @@ provider main {{
     const WORLDS: &str = r#"
 provider main
 world shared {
-    profile files "fs" {
+    profile files "Filesystem" {
         except "write_file" "edit_file" "delete_file"
     }
 }
 instance shared "shared"
 world z {
-    profile files "fs" {
+    profile files "Filesystem" {
         except "write_file" "edit_file" "delete_file"
     }
-    profile z "patch:z"
+    profile z "patch:z" { passing z "z" }
 }
 instance z "z"
 
 export {
-    profile x "patch:x"
-    profile y "patch:y"
-    profile z "patch:z"
+    profile x "patch:x" { passing shared "shared" }
+    profile y "patch:y" { passing shared "shared" }
+    profile z "patch:z" { passing z "z" }
 }
 
 patch x {
+    input shared "shared"
     hook start {
         param message "string"
         out "x"
@@ -3601,6 +3832,7 @@ patch x {
     }
 }
 patch y {
+    input shared "shared"
     hook start {
         param message "string"
         out "y"
@@ -3615,6 +3847,7 @@ patch y {
     }
 }
 patch z {
+    input z "z"
     hook start {
         param message "string"
         out "z"
@@ -3666,18 +3899,19 @@ world tools {
 instance a "tools"
 input b "tools"
 export {
-    profile a "patch:a"
-    profile b "patch:b"
+    profile a "patch:a" { passing tools "a" }
+    profile b "patch:b" { passing tools "b" }
 }
 
 patch a {
+    input tools "tools"
     hook start {
         param message "string"
         out "a"
     }
     agent a {
         provider "main"
-        using "a"
+        using "tools"
         reply "reply"
     }
     terminal reply {
@@ -3685,13 +3919,14 @@ patch a {
     }
 }
 patch b {
+    input tools "tools"
     hook start {
         param message "string"
         out "b"
     }
     agent b {
         provider "main"
-        using "b"
+        using "tools"
         reply "reply"
     }
     terminal reply {
@@ -3702,7 +3937,7 @@ patch b {
             Path::new("iv.kdl"),
         )
         .unwrap();
-        assert_eq!(agent(&config, "b").instance.as_deref(), Some("b"));
+        assert_eq!(agent(&config, "b").instance.as_deref(), Some("tools"));
         let image = build(&config).unwrap();
         assert_eq!(image.instances["a"].owner, ivagent::InstanceOwner::Export);
         assert_eq!(image.instances["b"].owner, ivagent::InstanceOwner::Input);
@@ -3762,7 +3997,8 @@ patch b {
         .unwrap();
         assert_eq!(
             build(&config).unwrap_err().to_string(),
-            "world `w` has no instance; name one with `instance \"<name>\" \"w\"`"
+            "world `w` has no instance, and nothing takes one; name one with `instance \
+             \"<name>\" \"w\"`"
         );
     }
 
@@ -3785,16 +4021,13 @@ patch b {
     }
 
     #[test]
-    fn test_build_rejects_an_unknown_world() {
-        let config = Config::parse(
-            "provider main\npatch a {\n    hook start {\n        out \"a\"\n    }\n    agent a {\n        provider \"main\"\n        using \
-             \"nope\"\n    }\n}\n",
-            Path::new("iv.kdl"),
-        )
-        .unwrap();
+    fn test_agents_use_known_instances() {
         assert_eq!(
-            build(&config).unwrap_err().to_string(),
-            "agent `a/a` uses unknown instance `nope`"
+            parse_error(
+                "provider main\npatch a {\n    hook start {\n        out \"a\"\n    }\n    agent a \
+                 {\n        provider \"main\"\n        using \"nope\"\n    }\n}\n"
+            ),
+            "parsing `iv.kdl`: line 8: patch `a` agent `a` names unknown instance `nope`"
         );
     }
 
@@ -3804,20 +4037,21 @@ patch b {
             r#"
 provider main
 world a {
-    profile b "patch:b" { as "b" }
+    profile b "patch:b" { passing b "b"; as "b" }
 }
 world b {
-    profile a "patch:a" { as "a" }
-    profile b "patch:b" { as "b" }
+    profile a "patch:a" { passing a "a"; as "a" }
+    profile b "patch:b" { passing b "b"; as "b" }
 }
 instance a "a"
 instance b "b"
 export {
-    profile a "patch:a"
-    profile b "patch:b"
+    profile a "patch:a" { passing a "a" }
+    profile b "patch:b" { passing b "b" }
 }
 
 patch a {
+    input a "a"
     hook start {
         param message "string"
         out "a"
@@ -3832,6 +4066,7 @@ patch a {
     }
 }
 patch b {
+    input b "b"
     hook start {
         param message "string"
         out "b"
@@ -3863,10 +4098,13 @@ patch b {
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let capture = seen.clone();
         let mut registry = Registry::builtin();
-        registry.register("fs", move |request: &ivagent::interface::Request<'_>| {
-            capture.lock().unwrap().push(request.config["root"].clone());
-            tools::fs::provide(request)
-        });
+        registry.register(
+            "Filesystem",
+            move |request: &ivagent::interface::Request<'_>| {
+                capture.lock().unwrap().push(request.config["root"].clone());
+                tools::fs::provide(request)
+            },
+        );
         assemble(&config, runner, &services(), &registry)?;
         Ok(seen.lock().unwrap().clone())
     }
@@ -3909,12 +4147,13 @@ world code {
 }
 instance code "code"
 export {
-    profile assistant "patch:assistant"
+    profile assistant "patch:assistant" { passing code "code" }
     profile pass "patch:pass"
     profile narrow "patch:narrow"
 }
 
 patch assistant {
+    input code "code"
     hook start {
         param message "string"
         out "assistant"
@@ -4002,10 +4241,11 @@ world w {
 }
 instance w "w"
 export {
-    profile front "patch:outer"
+    profile front "patch:outer" { passing w "w" }
 }
 
 patch outer {
+    input w "w"
     hook start {
         param text "string"
         out "inner"
@@ -4057,10 +4297,576 @@ patch inner {
         );
     }
 
+    // MARK: Passing instances
+
+    /// Worlds and patches that pass instances every way there is.
+    const PASSING: &str = r#"
+world shelled {
+    profile shell
+}
+world full {
+    profile shell
+    profile clock "Time"
+}
+world timed {
+    profile clock "Time"
+}
+instance box "full"
+instance clock "timed"
+export {
+    profile run "patch:run" { passing sh "box" }
+}
+patch run {
+    input sh "shelled"
+    hook start {
+        param command "string"
+        out "bash"
+    }
+    call bash "sh/shell/bash" {
+        success "done"
+        error "done"
+    }
+    terminal done
+}
+"#;
+
+    /// Returns why `PASSING` with each `(old, new)` replaced doesn't build.
+    fn passing_error(replacements: &[(&str, &str)]) -> String {
+        let source = replacements
+            .iter()
+            .fold(PASSING.to_owned(), |source, (old, new)| {
+                assert!(source.contains(old), "{old}");
+                source.replace(old, new)
+            });
+        match Config::parse(&source, Path::new("iv.kdl")).and_then(|config| build(&config)) {
+            Ok(_) => panic!("it builds: {source}"),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    #[test]
+    fn test_a_type_needs_no_instance() {
+        let config = Config::parse(PASSING, Path::new("iv.kdl")).unwrap();
+        let image = build(&config).unwrap();
+        assert_eq!(image.inputs["run"]["sh"], "shelled");
+        assert_eq!(image.exports["run"].inputs["sh"], "box");
+    }
+
+    #[test]
+    fn test_patches_see_only_what_theyre_passed() {
+        let ambient = "line 23: patch `run` call `bash` uses instance `box`, which patch `run` \
+                       isn't passed; take it with `input box \"full\"` in the patch, and pass \
+                       it where the patch is a profile, `\"patch:run\" { passing box \"box\" }`";
+        let input = "    input sh \"shelled\"\n";
+        let call = ("\"sh/shell/bash\"", "\"box/shell/bash\"");
+        let cases = [
+            (vec![call], ambient),
+            (
+                vec![(input, ""), (" { passing sh \"box\" }", "")],
+                "line 22: patch `run` call `bash` names unknown instance `sh`",
+            ),
+            // What's passed has a clock, but `shelled` doesn't promise one.
+            (
+                vec![("\"sh/shell/bash\"", "\"sh/clock/now\"")],
+                "line 23: patch `run` call `bash`: ",
+            ),
+            (
+                vec![(
+                    "    call bash \"sh/shell/bash\" {\n",
+                    "    script bash {\n        using \"sh\"\n        source #\"\"\"\n            \
+                     import { bash } from \"iv:box/shell\";\n            export default () => \
+                     bash({ command: \"\" });\n            \"\"\"#\n",
+                )],
+                "line 25: patch `run` script `bash` uses instance `box`",
+            ),
+        ];
+        for (replacements, expected) in cases {
+            let error = passing_error(&replacements);
+            assert!(
+                error.contains(expected),
+                "{replacements:?}\n{error}\n{expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_what_a_profile_passes_must_fit() {
+        let binding = "{ passing sh \"box\" }";
+        let cases = [
+            (
+                (binding, "{ passing sh \"clock\" }"),
+                "line 15: `export` profile `run`: `passing sh \"clock\"`: `clock`, a `timed`, doesn't fit \
+                 patch `run`'s `shelled`: it has no profile `shell` (`Shell`)",
+            ),
+            (
+                (binding, "{ passing sh \"nope\" }"),
+                "line 15: `export` profile `run`: `passing sh \"nope\"`: there's no instance `nope`",
+            ),
+            (
+                (binding, "{ passing x \"box\" }"),
+                "line 15: `export` profile `run`: `passing x \"box\"`: patch `run` takes `sh`",
+            ),
+            (
+                (binding, "{ passing sh }"),
+                "line 15: world `export` profile `run`: write `passing sh \"<instance>\"`",
+            ),
+            (
+                (binding, ""),
+                "line 15: `export` profile `run`: patch `run` takes an instance of `shelled` as \
+                 `sh`, but nothing passes one; pass one with `{ passing sh \"<instance>\" }`",
+            ),
+            (
+                (
+                    "    input sh \"shelled\"\n",
+                    "    input sh \"shelled\"\n    input ws \"shelled\"\n",
+                ),
+                "line 15: `export` profile `run`: patch `run` takes an instance of `shelled` as \
+                 `ws`, but nothing passes one",
+            ),
+            (
+                (
+                    "world full {\n    profile shell\n",
+                    "world full {\n    profile shell \"Time\" { as \"other_*\" }\n",
+                ),
+                "it's profile",
+            ),
+            (
+                ("input sh \"shelled\"", "input sh \"nope\""),
+                "patch `run`: `sh` is an instance of `nope`, which isn't a world",
+            ),
+        ];
+        for (replacement, expected) in cases {
+            let error = passing_error(&[replacement]);
+            let expected = expected.replace("it's profile", "its profile `shell` is `Time`");
+            assert!(
+                error.contains(&expected),
+                "{replacement:?}\n{error}\n{expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_a_type_holds_whats_passed_to_its_tools_and_binding() {
+        let world =
+            |profile: &str| format!("world full {{\n    {profile}\n    profile clock \"Time\"\n");
+        let full = "world full {\n    profile shell\n    profile clock \"Time\"\n";
+        let shelled = "world shelled {\n    profile shell\n}\n";
+        let shell = "\"sh/shell/bash\"";
+        let label = "world shelled {\n    profile shell \"Command\" {\n        binding { allow \"cat\" }\n    }\n}\n";
+        let cases = [
+            // A renamed tool fits: a patch names tools as the type does.
+            (
+                world("profile shell { as \"sh_*\" }"),
+                shelled.to_owned(),
+                None,
+            ),
+            (
+                world("profile shell \"Command\" { binding { allow \"ls\" }; as \"sh_*\" }"),
+                label.to_owned(),
+                Some("its profile `shell` is bound to "),
+            ),
+        ];
+        for (passed, declared, expected) in cases {
+            let source = PASSING.replace(full, &passed).replace(shelled, &declared);
+            let source = match expected {
+                Some(_) => source.replace(shell, "\"sh/shell/run\""),
+                None => source,
+            };
+            let built =
+                Config::parse(&source, Path::new("iv.kdl")).and_then(|config| build(&config));
+            match (built, expected) {
+                (Ok(_), None) => {}
+                (Err(error), Some(expected)) if error.to_string().contains(expected) => {}
+                (built, expected) => {
+                    panic!(
+                        "{expected:?} {:?}\n{source}",
+                        built.map(|image| image.hash())
+                    )
+                }
+            }
+        }
+    }
+
+    // MARK: Attaching worlds
+
+    /// A world with an extension, `git`, and a lifecycle, `setup/hooks`.
+    const ATTACHING: &str = r#"
+world shelled {
+    profile shell
+}
+world git {
+    input sh "shelled"
+    profile vcs "patch:vcs" { passing sh "sh" }
+}
+world setup {
+    input sh "shelled"
+    profile hooks "patch:prep" { passing sh "sh" }
+}
+world sandbox {
+    profile shell
+    instance {
+        with git sh
+        with "setup/hooks" sh
+    }
+}
+instance box "sandbox"
+export {
+    profile status "patch:status" { passing box "box" }
+}
+patch vcs {
+    input sh "shelled"
+    hook status { out "status_command" }
+    hook diff { out "diff_command" }
+    render status_command {
+        field command "git status"
+        out "bash"
+    }
+    render diff_command {
+        field command "git diff"
+        out "bash"
+    }
+    call bash "sh/shell/bash" {
+        success "done"
+        error "done"
+    }
+    terminal done
+}
+patch prep {
+    input sh "shelled"
+    hook ready { out "ok" }
+    hook dispose {
+        param instance "string"
+        out "ok"
+    }
+    terminal ok
+}
+patch status {
+    input box "sandbox"
+    hook start { out "status" }
+    call status "box/vcs/status" {
+        success "done"
+        error "done"
+    }
+    terminal done
+}
+"#;
+
+    #[test]
+    fn test_an_extensions_profiles_are_merged() {
+        let config = Config::parse(ATTACHING, Path::new("iv.kdl")).unwrap();
+        let sandbox = &config.worlds["sandbox"];
+        assert_eq!(
+            sandbox.profiles.keys().collect::<Vec<_>>(),
+            ["shell", "vcs"]
+        );
+        assert_eq!(sandbox["vcs"].rename, Some("vcs_*".parse().unwrap()));
+        let image = build(&config).unwrap();
+        assert_eq!(
+            image.worlds["sandbox"].profiles["vcs"].by,
+            ivagent::Implementer::Attached {
+                index: 0,
+                profile: "vcs".to_owned()
+            }
+        );
+        assert_eq!(
+            image.worlds["sandbox"].attachments[1].role.as_deref(),
+            Some("hooks")
+        );
+        assert_eq!(image.worlds["sandbox"].attachments[0].fills, "sh");
+        assert_eq!(image.worlds["git"].inputs["sh"], "shelled");
+
+        let renamed = ATTACHING
+            .replace("with git sh", "with git sh as=\"git_*\"")
+            .replace("box/vcs/", "box/git_vcs/");
+        let config = Config::parse(&renamed, Path::new("iv.kdl")).unwrap();
+        build(&config).unwrap();
+        assert_eq!(
+            config.worlds["sandbox"]["git_vcs"].rename,
+            Some("git_vcs_*".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn test_attachments_are_checked() {
+        let with = "        with git sh\n";
+        let cases = [
+            (
+                (with, "        with nope sh\n"),
+                "line 16: world `sandbox`: `with nope`: there's no world `nope`",
+            ),
+            (
+                (with, "        with shelled sh\n"),
+                "`shelled` takes no instance to attach to; declare one in it, `input sh \
+                 \"<world>\"`",
+            ),
+            (
+                (with, "        with git sh\n        with git sh\n"),
+                "it adds profile `vcs`, but `with git` adds one too; rename its \
+                 profiles, e.g. `as=\"git_*\"`",
+            ),
+            (
+                (
+                    "    instance {\n",
+                    "    profile vcs \"Time\"\n    instance {\n",
+                ),
+                "it adds profile `vcs`, but `sandbox` has its own",
+            ),
+            (
+                (
+                    "world sandbox {\n    profile shell\n",
+                    "world sandbox {\n    profile shell \"Time\"\n",
+                ),
+                "`sandbox` doesn't fit its input `sh`, a `shelled`: its profile `shell` is `Time`, not \
+                 `Shell`",
+            ),
+            (
+                ("with \"setup/hooks\"", "with \"git/vcs\""),
+                "profile `vcs` fills no role; a `Lifecycle` has hooks `ready` and `dispose`, but \
+                 it has no hook `ready`",
+            ),
+            (
+                ("with \"setup/hooks\"", "with \"setup/nope\""),
+                "`setup` has no profile `nope`",
+            ),
+            (
+                (
+                    "    hook ready { out \"ok\" }",
+                    "    hook ready {\n        param count \"integer\"\n        out \"ok\"\n    }",
+                ),
+                "its hook `ready` can't take `{instance}`",
+            ),
+            (
+                ("    profile vcs ", "    profile shell\n    profile vcs "),
+                "world `git` profile `shell`: a world with an `input` is attached to an \
+                 instance it doesn't make, so its profiles are patches, not `Shell`",
+            ),
+            (
+                (
+                    "instance box \"sandbox\"",
+                    "instance box \"sandbox\"\ninstance g \"git\"",
+                ),
+                "instance `g`: `git` has inputs, so it's minted only where it's attached: \
+                 `world <name> { instance { with git <input> } }`",
+            ),
+            (
+                (
+                    "    profile vcs ",
+                    "    instance { with git sh; }\n    profile vcs ",
+                ),
+                "a world can't attach itself: `git` attaches `git`",
+            ),
+            (
+                (
+                    "input sh \"shelled\"\n    profile vcs",
+                    "input sh \"sandbox\"\n    profile vcs",
+                ),
+                "its input `sh` is a `sandbox`, which attaches it; name a world with only the \
+                 profiles it needs",
+            ),
+            (
+                (
+                    "input sh \"shelled\"\n    profile vcs",
+                    "input sh \"shelled\"\n    input ws \"shelled\"\n    profile vcs",
+                ),
+                "world `sandbox`: `with git`: world `git` takes input `ws`, an instance of its world \
+                 `shelled`; pass one with `passing ws \"<instance>\"`",
+            ),
+            (
+                (
+                    "instance box \"sandbox\"",
+                    "instance box \"sandbox\"\ninstance sh \"sandbox\"",
+                ),
+                "world `git`: `sh` names both an input and a top-level instance; rename one",
+            ),
+            (
+                (with, "        with git sh { passing x \"box\"; }\n"),
+                "world `git` takes no input `x`",
+            ),
+            (
+                (with, "        with git sh { passing sh \"box\"; }\n"),
+                "`sh` is what world `git` is attached to, so it's passed already",
+            ),
+            (
+                (with, "        with git ws\n"),
+                "`with git`: `git` has no input `ws`; it has `sh`",
+            ),
+            (
+                (with, "        with git\n"),
+                "`with git` names the input this world's instance fills: `with git <input>`",
+            ),
+            (
+                (with, "        with\n"),
+                "write `with <world> <input>`, or `with \"<world>/<profile>\" <input>`",
+            ),
+            (
+                (with, "        profile git\n"),
+                "`instance` has unknown child node `profile` (expected `with`)",
+            ),
+            (
+                (
+                    "    profile shell\n    instance {",
+                    "    profile shell\n    instance { with git sh; }\n    instance {",
+                ),
+                "world `sandbox`: list every `with` in one `instance`",
+            ),
+            (
+                ("export {\n", "export {\n    input sh \"shelled\"\n"),
+                "`export`: an image takes its `input`s at the top level of the file",
+            ),
+            (
+                (
+                    "    profile hooks \"patch:prep\" { passing sh \"sh\" }\n",
+                    "    profile hooks \"patch:prep\" { passing sh \"box\" }\n",
+                ),
+                "world `sandbox`: `with setup/hooks` is passed instance `box`, which would be made \
+                 with one too, passed it in turn",
+            ),
+            (
+                ("    instance {\n", "    instance git {\n"),
+                "a world lists what's made with each of its instances in `instance { with \
+                 <world> <input> }`",
+            ),
+        ];
+        for ((old, new), expected) in cases {
+            assert!(ATTACHING.contains(old), "{old}");
+            let source = ATTACHING.replace(old, new);
+            let error = Config::parse(&source, Path::new("iv.kdl"))
+                .and_then(|config| build(&config))
+                .map(|image| image.hash())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(expected), "{new}\n{error}\n{expected}");
+        }
+        let unattached = ATTACHING
+            .replace(with, "")
+            .replace("box/vcs/status", "box/shell/bash");
+        let error = build(&Config::parse(&unattached, Path::new("iv.kdl")).unwrap());
+        assert_eq!(
+            error.unwrap_err().to_string(),
+            "nothing attaches world `git`; do with `world <name> { instance { with git <input> } }`"
+        );
+    }
+
+    #[test]
+    fn test_calls_pass_instances_only_where_left_open() {
+        let source = |bound: &str, call: &str, passing: &str| {
+            format!(
+                r#"
+world shelled {{
+    profile shell
+}}
+world timed {{
+    profile clock "Time"
+}}
+world tools {{
+    profile vcs "patch:vcs"{bound}
+}}
+instance tools "tools"
+instance box "shelled"
+instance clock "timed"
+export {{
+    profile report "patch:report" {{ passing sh "box" }}
+}}
+patch vcs {{
+    input sh "shelled"
+    hook start {{ out "done" }}
+    terminal done
+}}
+patch report {{
+    input sh "shelled"
+    hook start {{ out "status" }}
+    {call} {{
+        {passing}
+        success "done"
+        error "done"
+    }}
+    terminal done
+}}
+"#
+            )
+        };
+        let result = |bound: &str, call: &str, passing: &str| {
+            Config::parse(&source(bound, call, passing), Path::new("iv.kdl"))
+                .and_then(|config| build(&config))
+                .map_err(|error| error.to_string())
+        };
+        let image = result("", "call status \"tools/vcs/start\"", "passing sh \"sh\"").unwrap();
+        let profiles = &image.worlds["tools"].profiles;
+        assert!(
+            matches!(&profiles["vcs"].by, ivagent::Implementer::Patch(binding) if binding.open == ["sh"])
+        );
+        let cases = [
+            (
+                " { passing sh \"box\" }",
+                "call status \"tools/vcs/start\"",
+                "passing sh \"sh\"",
+                "patch `report` call `status` uses instance `tools`, which patch `report` isn't \
+                 passed",
+            ),
+            (
+                "",
+                "call status \"tools/vcs/start\"",
+                "passing sh \"clock\"",
+                "`passing sh \"clock\"`: it doesn't fit `tools/vcs`'s `shelled`: it has no profile \
+                 `shell`",
+            ),
+            (
+                "",
+                "call status \"tools/vcs/start\"",
+                "passing sh \"sh\"; passing ws \"sh\"",
+                "`passing ws \"sh\"`: `tools/vcs` doesn't leave a `ws` open for a call to pass",
+            ),
+            (
+                "",
+                "call status \"sh/shell/bash\"",
+                "passing sh \"sh\"",
+                "`sh/shell` doesn't leave a `sh` open for a call to pass",
+            ),
+            (
+                "",
+                "call status \"sh/shell/bash\"",
+                "",
+                "world `tools` profile `vcs`: patch `vcs` takes an instance of `shelled` as `sh`, \
+                 but nothing passes one",
+            ),
+        ];
+        for (bound, call, passing, expected) in cases {
+            let error = result(bound, call, passing).unwrap_err();
+            assert!(
+                error.contains(expected),
+                "{call} {passing}\n{error}\n{expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_an_extension_module_says_what_its_attached_to() {
+        let module = "world shelled {\n    profile shell\n}\n\
+                      export {\n    profile vcs \"patch:vcs\"\n}\n\
+                      patch vcs {\n    input ws \"shelled\"\n    hook start { out \"done\" }\n    \
+                      terminal done\n}\n";
+        let error = Config::parse(module, Path::new("git.kdl")).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("nothing passes one; pass one with `{ passing ws \"<instance>\" }`"),
+            "{error}"
+        );
+        let module = module
+            .replace("export {", "input sh \"shelled\"\nexport {")
+            .replace("\"patch:vcs\"\n", "\"patch:vcs\" { passing ws \"sh\"; }\n");
+        let image = build(&Config::parse(&module, Path::new("git.kdl")).unwrap()).unwrap();
+        assert_eq!(image.instances["sh"].owner, ivagent::InstanceOwner::Input);
+        assert_eq!(image.exports["vcs"].inputs["ws"], "sh");
+    }
+
     #[test]
     fn test_exports_are_a_world_of_patches() {
         let module = |exports: &str| {
-            MODULE.replace("export {\n    profile front \"patch:outer\"\n}\n", exports)
+            MODULE.replace(
+                "export {\n    profile front \"patch:outer\" { passing w \"w\" }\n}\n",
+                exports,
+            )
         };
         let build_error = |exports: &str| {
             build(&Config::parse(&module(exports), Path::new("iv.kdl")).unwrap())
@@ -4091,12 +4897,13 @@ patch inner {
                 "`export` is a world: export a patch as a profile, `profile outer \"patch:outer\"`",
             ),
             (
-                "export {\n    profile t \"time\"\n}\n",
-                "line 7: `export`: profile `t` is `time`, but only patches are exported for now",
+                "export {\n    profile t \"Time\"\n}\n",
+                "line 7: `export`: profile `t` is `Time`, but only patches are exported for now",
             ),
             (
                 "export {\n    profile a \"patch:outer\" {\n        as \"b\"\n    }\n}\n",
-                "a profile takes only its name and interface",
+                "`export`: a profile takes only its name, its interface, and the instances its patch \
+                 is passed",
             ),
             ("export \"outer\"\n", "`export` takes only children"),
         ];
@@ -4149,7 +4956,7 @@ patch inner {
         let runner = intercepted_runner(
             r#"
 middleware {
-    intercept "code/*/read_file" world="code" interface="fs" invoke="./approve"
+    intercept "code/*/read_file" world="code" interface="Filesystem" invoke="./approve"
     intercept caller="agent" invoke="./truncate"
     intercept invoke="./pass"
     intercept "*/factory/request" caller="factory" invoke="./approve"
@@ -4175,7 +4982,7 @@ middleware {
                     tool: Some("read_file".into()),
                 },
                 world: Some("code".into()),
-                interface: Some("fs".into()),
+                interface: Some("Filesystem".into()),
                 ..Selector::default()
             }
         );
@@ -4189,7 +4996,7 @@ middleware {
         let runner = intercepted_runner(
             r#"
 middleware {
-    background interface="command" yield_secs=10
+    background interface="Command" yield_secs=10
     background "*/*/search" yield_secs=0.5
 }
 "#,
@@ -4211,7 +5018,7 @@ middleware {
         );
         assert_eq!(
             runner.middleware[0].only.interface.as_deref(),
-            Some("command")
+            Some("Command")
         );
         let error = RunnerConfig::parse(
             "middleware {\n    background caller=\"agent\" yield_secs=1\n}\n",

@@ -1,4 +1,4 @@
-//! The `command` interface's implementation: runs allowlisted commands in a
+//! The `Command` interface's implementation: runs allowlisted commands in a
 //! workspace directory, e.g. so an agent can check that its edits build.
 
 use std::path::PathBuf;
@@ -21,7 +21,7 @@ use crate::world::ToolImpl;
 /// and the summary.
 const OUTPUT_LIMIT: usize = 24 * 1024;
 
-/// The `command` interface's binding and configuration.
+/// The `Command` interface's binding and configuration.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Settings {
@@ -156,7 +156,7 @@ pub(crate) async fn drain(
     }
 }
 
-/// What `run` returns, and `shell`'s `bash`.
+/// What `run` returns, and `Shell`'s `bash`.
 pub(crate) fn returns() -> Schema {
     Schema::try_from(json!({
         "type": "object",

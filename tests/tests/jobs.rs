@@ -181,7 +181,7 @@ async fn test_unfinished_jobs_end_with_the_call() {
 fn test_background_applies_to_agents_only() {
     let layers = [Layer {
         only: Selector {
-            interface: Some("command".to_owned()),
+            interface: Some("Command".to_owned()),
             ..Selector::default()
         },
         kind: LayerKind::Background {
@@ -200,11 +200,11 @@ fn test_background_applies_to_agents_only() {
     let tool = plain();
     let wrap = |site: &Site, caller| stack.wrap(site, caller, tool.clone(), &Schema::any());
     assert_eq!(
-        wrap(&site("command"), Caller::Agent).yield_after(),
+        wrap(&site("Command"), Caller::Agent).yield_after(),
         Some(Duration::from_secs(10))
     );
-    assert_eq!(wrap(&site("command"), Caller::Patch).yield_after(), None);
-    assert_eq!(wrap(&site("fs"), Caller::Agent).yield_after(), None);
+    assert_eq!(wrap(&site("Command"), Caller::Patch).yield_after(), None);
+    assert_eq!(wrap(&site("Filesystem"), Caller::Agent).yield_after(), None);
 }
 
 /// A tool that never yields on its own.

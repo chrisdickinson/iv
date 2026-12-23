@@ -23,20 +23,21 @@ use tokio::sync::broadcast;
 /// `own`, minted once per instance of the module.
 const MODULE: &str = r#"
 world files {
-    profile files "fs"
+    profile files "Filesystem"
 }
 input code "files"
 instance own "files"
 export {
-    profile theirs "patch:theirs"
-    profile mine "patch:mine"
+    profile theirs "patch:theirs" { passing fs "code" }
+    profile mine "patch:mine" { passing fs "own" }
 }
 patch theirs {
+    input fs "files"
     hook start {
         param path "string"
         out "read"
     }
-    call read "code/files/read_file" {
+    call read "fs/files/read_file" {
         success "done"
         error "failed"
     }
@@ -48,11 +49,12 @@ patch theirs {
     }
 }
 patch mine {
+    input fs "files"
     hook start {
         param path "string"
         out "read"
     }
-    call read "own/files/read_file" {
+    call read "fs/files/read_file" {
         success "done"
         error "failed"
     }
@@ -70,14 +72,14 @@ patch mine {
 const HARNESS: &str = r#"
 import lib "./lib.kdl"
 world files {
-    profile files "fs"
+    profile files "Filesystem"
 }
 instance box "files"
 instance shared "lib" {
-    input code "box"
+    passing code "box"
 }
 export {
-    profile shared "patch:shared"
+    profile shared "patch:shared" { passing lib "shared" }
     profile fresh "patch:fresh"
     profile deny "patch:deny"
 }
@@ -100,6 +102,7 @@ patch deny {
     }
 }
 patch shared {
+    input lib "lib"
     hook theirs_in {
         param path "string"
         out "theirs"
@@ -108,11 +111,11 @@ patch shared {
         param path "string"
         out "mine"
     }
-    call theirs "shared/theirs/start" {
+    call theirs "lib/theirs/start" {
         success "done"
         error "failed"
     }
-    call mine "shared/mine/start" {
+    call mine "lib/mine/start" {
         success "done"
         error "failed"
     }
@@ -125,7 +128,7 @@ patch shared {
 }
 patch fresh {
     instance each "lib" {
-        input code "box"
+        passing code "box"
     }
     hook start {
         param path "string"
@@ -309,7 +312,7 @@ fn build_error(name: &str, harness: &str) -> String {
 fn test_an_import_must_be_passed_its_inputs() {
     let error = build_error(
         "modules-missing",
-        &HARNESS.replace("    input code \"box\"\n", ""),
+        &HARNESS.replace("    passing code \"box\"\n", ""),
     );
     assert!(error.contains("module `lib` takes input `code`"), "{error}");
 }
@@ -317,13 +320,15 @@ fn test_an_import_must_be_passed_its_inputs() {
 #[test]
 fn test_an_input_must_have_the_modules_profiles() {
     let harness = HARNESS.replace(
-        "world files {\n    profile files \"fs\"\n}\n",
-        "world files {\n    profile docs \"fs\"\n}\n",
+        "world files {\n    profile files \"Filesystem\"\n}\n",
+        "world files {\n    profile docs \"Filesystem\"\n}\n",
     );
     let error = build_error("modules-shape", &harness);
     assert!(
-        error
-            .contains("wants profiles [files \"fs\"], but `box`'s world `files` has [docs \"fs\"]"),
+        error.contains(
+            "input `code`: `box`, a `files`, doesn't fit module `lib`'s `files`: it has no \
+             profile `files` (`Filesystem`)"
+        ),
         "{error}"
     );
 }
