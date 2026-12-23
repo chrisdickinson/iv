@@ -1,0 +1,36 @@
+// The smallest useful harness: one agent, a clock, and a directory it can
+// read. Nothing here says which model runs it; each runner*.kdl does.
+
+export {
+    profile chat "patch:gardener" { passing garden "garden" }
+}
+
+provider main
+
+world Garden {
+    profile time
+    profile notes "Filesystem" {
+        only "list_dir" "read_file" "search"
+    }
+}
+
+input garden "Garden"
+
+patch gardener {
+    input garden "Garden"
+    hook start {
+        param message "string"
+        out "gardener"
+    }
+    agent gardener {
+        provider "main"
+        system "You look after a garden, described by the files in your notes. List your notes, read the ones that matter, and check the date before you answer. Answer in at most three short sentences."
+        prompt "{{message}}"
+        using "garden"
+        max_turns 10
+        reply "reply"
+    }
+    terminal reply {
+        param text "string"
+    }
+}

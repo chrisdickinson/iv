@@ -1,0 +1,21 @@
+// `local` clones ./seed into $IV_STATE_DIR/instances for each instance, and
+// deletes the copy when the instance ends. It's a fresh directory, not
+// isolation: `bash` still runs on this machine as you. For a real boundary,
+// name an MCP server that implements the prelude's `Factory` instead.
+world Sandbox {
+    factory "local" {
+        seed "./seed"
+    }
+    max 2
+}
+
+provider main {
+    kind "openai"
+    capabilities "tools" "structured_output"
+    base_url "http://localhost:1234/v1"
+    model "thinkingmachines/inkling-2-mini"
+    path "thinkingmachines:inkling:2-mini"
+    max_tokens 8192
+    reasoning_effort "low"
+    send_reasoning "always"
+}

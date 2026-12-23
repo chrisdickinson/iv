@@ -1,0 +1,62 @@
+// A patch with a fixed order: no model decides what runs next. It reads a
+// file, has two reviewers look at it at once, and waits for both.
+//
+//   start -> read -+-> bugs ----+-> both -> done
+//                  +-> clarity -+
+
+export {
+    profile review "patch:review" { passing code "code" }
+}
+
+provider main
+
+world Code {
+    profile files "Filesystem" {
+        only "list_dir" "read_file" "search"
+    }
+}
+
+input code "Code"
+
+patch review {
+    input code "Code"
+    description "Reviews one file."
+    hook start {
+        param path "string"
+        out "read"
+    }
+    call read "code/files/read_file" {
+        success "bugs" "clarity"
+        error "failed"
+    }
+
+    agent bugs {
+        provider "main"
+        system "You review code for bugs only: wrong results and crashes. Ignore style."
+        prompt "{{.}}"
+        exit found {
+            param bugs "array" items="string" description="One sentence each; empty if there are none."
+        }
+        found "both"
+    }
+    agent clarity {
+        provider "main"
+        system "You review code for clarity only: names, structure, missing docs. Ignore bugs."
+        prompt "{{.}}"
+        exit found {
+            param suggestions "array" items="string" description="One sentence each, at most three."
+        }
+        found "both"
+    }
+
+    wait both {
+        out "done"
+    }
+    // Everything that arrived, as a list of `{edge, data}`.
+    terminal done {
+        returns "any"
+    }
+    terminal failed {
+        param error "string"
+    }
+}

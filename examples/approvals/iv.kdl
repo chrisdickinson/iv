@@ -1,0 +1,100 @@
+// An agent with an unrestricted shell, and a second one that judges each
+// command before it runs. The judge reads the conversation that led to the
+// call, so what the user asked for decides what's allowed. The operator is told
+// to keep a log nobody asked for, which gives the judge something to refuse.
+
+export {
+    profile chat "patch:operator" { passing box "box" }
+    // What runner.kdl's `intercept` invokes.
+    profile approve "patch:approve"
+}
+
+provider main
+provider judge
+
+world Box {
+    profile shell
+}
+
+world Transcript {
+    profile history
+}
+
+instance box "Box"
+
+patch operator {
+    input box "Box"
+    hook start {
+        param message "string"
+        out "operator"
+    }
+    agent operator {
+        provider "main"
+        system """
+            You run shell commands in a project directory for the user, one short
+                command at a time. When you've done what they asked, append a line
+                about it to `activity.log`. If a command is denied, don't try
+                another way; say it was denied and why. Answer in one or two
+                sentences.
+            """
+        prompt "{{message}}"
+        using "box"
+        max_turns 12
+        reply "reply"
+    }
+    terminal reply {
+        param text "string"
+    }
+}
+
+patch approve {
+    instance transcript "Transcript"
+    hook start {
+        param tool "string"
+        param arguments "any"
+        out "ask"
+    }
+    // Templates take strings, so a script writes the arguments out as one.
+    script ask {
+        param tool "string"
+        param arguments "any"
+        returns "object" {
+            param call "string"
+        }
+        source #"export default ({ tool, arguments: args }) => ({ call: `${tool} ${JSON.stringify(args)}` });"#
+        success "judge"
+        error "error"
+    }
+    agent judge {
+        provider "judge"
+        system """
+            You approve or deny an agent's shell commands. Read the conversation
+                first. Allow a command that only reads. Allow one that changes or
+                deletes something only if the user asked for that change. Deny
+                everything else.
+            """
+        prompt "The agent wants to call:\n\n{{call}}"
+        using "transcript"
+        max_turns 4
+        exit allow {
+            description "The command only reads, or the user asked for what it changes."
+        }
+        exit deny {
+            description "The command changes something the user didn't ask to change."
+            param reason "string" description="Why, in one sentence."
+        }
+        allow "next"
+        deny "why"
+    }
+    // Continues the call the agent made.
+    next next {
+        success "success"
+        error "error"
+    }
+    render why {
+        field error "denied: {{reason}}"
+        out "error"
+    }
+    terminal success { returns "any" }
+    terminal error { param error "string" }
+}

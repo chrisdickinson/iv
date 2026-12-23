@@ -1,0 +1,33 @@
+// A module: git tools for any world with a shell. iv.kdl imports it as `Git`
+// and attaches it to its sandbox.
+
+export {
+    profile vcs "patch:vcs" { passing sh "sh" }
+}
+
+world Shelled {
+    profile shell
+}
+
+input sh "Shelled"
+
+patch vcs {
+    input sh "Shelled"
+    description "Runs git in the workspace and returns what it prints."
+    hook status { out "status-args" }
+    hook diff { out "diff-args" }
+    render status-args {
+        field command "git status --short"
+        out "bash"
+    }
+    render diff-args {
+        field command "git diff"
+        out "bash"
+    }
+    call bash "sh/shell/bash" {
+        success "done"
+        error "failed"
+    }
+    terminal done { returns "any" }
+    terminal failed { param error "string" }
+}

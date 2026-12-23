@@ -1,0 +1,45 @@
+// Code mode: rather than call `read_file` once per log and carry every line
+// through its context, the agent writes one script that reads them all and
+// returns the numbers. Scripts are compiled to Wasm and can reach only the
+// tools of the instance they're bound to.
+
+export {
+    profile chat "patch:analyst" { passing desk "desk" }
+}
+
+provider main
+
+world Desk {
+    profile logs "Filesystem" {
+        only "list_dir" "read_file" "search"
+    }
+    profile js "JavaScript" {
+        binding { instance "desk" }
+    }
+}
+
+instance desk "Desk"
+
+patch analyst {
+    input desk "Desk"
+    hook start {
+        param message "string"
+        out "analyst"
+    }
+    agent analyst {
+        provider "main"
+        system """
+            You answer questions about request logs. List the files, read one to
+                learn its format, then compute the answer over all of them with a
+                single script. Don't count by hand. Answer with the numbers, in a
+                sentence or a short list.
+            """
+        prompt "{{message}}"
+        using "desk"
+        max_turns 16
+        reply "reply"
+    }
+    terminal reply {
+        param text "string"
+    }
+}
