@@ -1,0 +1,32 @@
+// The conversation runs on LM Studio, the prompt tools on Apple's on-device
+// model, which answers in about a second.
+provider main {
+    kind "openai"
+    capabilities "tools" "structured_output"
+    base_url "http://localhost:1234/v1"
+    model "thinkingmachines/inkling-2-mini"
+    path "thinkingmachines:inkling:2-mini"
+    max_tokens 8192
+    reasoning_effort "low"
+    send_reasoning "always"
+}
+
+provider small {
+    kind "apple"
+    capabilities "tools" "structured_output" context_size=4096
+}
+
+// Replaces what you've typed with a tidier version.
+trigger tidy {
+    call "./tidy"
+    command "/tidy"
+    keys "ctrl-alt-t"
+    into "replace"
+}
+
+// Shows a title for it in the transcript.
+trigger title {
+    call "./title"
+    command "/title"
+    into "note"
+}

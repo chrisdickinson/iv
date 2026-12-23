@@ -36,6 +36,11 @@ run *args:
 memory *args:
 	just cargo run --quiet -p ivcli -- --memory "$@"
 
+# Opens an example's TUI, e.g. `just example sandbox`, or
+# `just example chat runner-qwen` for another of its runners.
+example name runner="runner":
+	just memory --no-nvim -c "examples/$1/iv.kdl" -r "examples/$1/$2.kdl"
+
 test *args:
 	just cargo test --workspace "$@"
 

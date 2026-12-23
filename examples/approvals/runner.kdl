@@ -1,0 +1,35 @@
+// Both slots are the same model here; `judge` is its own slot so that you
+// can give it a different one.
+provider main {
+    kind "openai"
+    capabilities "tools" "structured_output"
+    base_url "http://localhost:1234/v1"
+    model "thinkingmachines/inkling-2-mini"
+    path "thinkingmachines:inkling:2-mini"
+    max_tokens 8192
+    reasoning_effort "low"
+    send_reasoning "always"
+}
+provider judge {
+    kind "openai"
+    capabilities "tools" "structured_output"
+    base_url "http://localhost:1234/v1"
+    model "thinkingmachines/inkling-2-mini"
+    path "thinkingmachines:inkling:2-mini"
+    max_tokens 8192
+    reasoning_effort "low"
+    send_reasoning "always"
+}
+
+// Each run gets its own copy of ./workspace, so nothing here is changed. It's a
+// copy, not isolation: `bash` still runs on this machine as you.
+world Box {
+    factory "local" {
+        seed "./workspace"
+    }
+}
+
+middleware {
+    // Every `bash` call an agent makes goes through `approve` first.
+    intercept "box/shell/bash" caller="agent" invoke="./approve"
+}

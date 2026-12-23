@@ -1,0 +1,13 @@
+// The same image on a different local model.
+instance garden {
+    profile notes { root "./garden" }
+}
+
+provider main {
+    kind "openai"
+    capabilities "tools" "structured_output"
+    base_url "http://localhost:1234/v1"
+    model "qwen/qwen3-coder-30b"
+    path "qwen:qwen3:coder-30b"
+    max_tokens 8192
+}

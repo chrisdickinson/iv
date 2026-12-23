@@ -1,0 +1,66 @@
+// Tools from an MCP server. The interface below was written by
+// `ivcli import Todo`, which asks the server what it offers; runner.kdl says
+// which server that is.
+
+export {
+    profile chat "patch:planner" { passing list "list" }
+}
+
+provider main
+
+// The tools of mcp `node`, from `ivcli import Todo`; run it again to update them.
+interface Todo {
+    tool add {
+        description "Adds an item to the list."
+        param text "string" description="What to do."
+        returns "object" {
+            param id "integer"
+            param text "string"
+            param done "boolean"
+        }
+    }
+    tool list {
+        description "Returns every item, done or not."
+        returns "object" {
+            param items "array" items="object" {
+                param id "integer"
+                param text "string"
+                param done "boolean"
+            }
+        }
+    }
+    tool finish {
+        description "Marks an item done."
+        param id "integer" description="The item's id."
+        returns "object" {
+            param id "integer"
+            param text "string"
+            param done "boolean"
+        }
+    }
+}
+
+world List {
+    profile todo
+}
+
+instance list "List"
+
+patch planner {
+    input list "List"
+    hook start {
+        param message "string"
+        out "planner"
+    }
+    agent planner {
+        provider "main"
+        system "You keep the user's to-do list with your tools. Answer in one or two short sentences."
+        prompt "{{message}}"
+        using "list"
+        max_turns 16
+        reply "reply"
+    }
+    terminal reply {
+        param text "string"
+    }
+}

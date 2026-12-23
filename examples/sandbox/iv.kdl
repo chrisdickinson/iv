@@ -1,0 +1,79 @@
+// A coding agent with a workspace of its own. runner.kdl's factory copies
+// ./seed for each instance of `Sandbox`; before the agent gets it, `prep`
+// commits the seed, so `vcs_diff` shows exactly what the agent changed.
+
+import Git "./git.kdl"
+
+export {
+    profile chat "patch:coder" { passing box "box" }
+}
+
+provider main
+
+world Sandbox {
+    profile files "Filesystem"
+    profile shell
+    instance {
+        with Git sh            // adds vcs_status and vcs_diff
+        with "Setup/hooks" sh  // runs `prep`; offered to no one
+    }
+}
+
+world Shelled {
+    profile shell
+}
+
+world Setup {
+    input sh "Shelled"
+    profile hooks "patch:prep" { passing sh "sh" }
+}
+
+// At the top level, so it lasts as long as the TUI's run, across messages.
+instance box "Sandbox"
+
+patch coder {
+    input box "Sandbox"
+    hook start {
+        param message "string"
+        out "coder"
+    }
+    agent coder {
+        provider "main"
+        system """
+            You are a terse coding agent in a small Python project. Read before you
+                edit, and run `python3 -m unittest` after. When the tests pass, look
+                at `vcs_diff`, then say what you changed in one sentence.
+            """
+        prompt "{{message}}"
+        using "box"
+        max_turns 30
+        reply "reply"
+    }
+    terminal reply {
+        param text "string"
+    }
+}
+
+// Fills the prelude's `Lifecycle` role.
+patch prep {
+    input sh "Shelled"
+    hook ready {
+        out "commit"
+    }
+    hook dispose {
+        out "nothing"
+    }
+    render commit {
+        field command "git init -q && printf '__pycache__/\n' > .git/info/exclude && git add -A && git -c user.name=iv -c user.email=iv@localhost commit -qm seed"
+        out "bash"
+    }
+    call bash "sh/shell/bash" {
+        success "done"
+        error "failed"
+    }
+    render nothing {
+        out "done"
+    }
+    terminal done { returns "any" }
+    terminal failed { param error "string" }
+}

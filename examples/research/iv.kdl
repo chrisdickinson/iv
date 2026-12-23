@@ -1,0 +1,72 @@
+// Subagents: `lead` splits a question up and hands the parts to
+// `researcher`, which it calls as a tool. Each call is its own root frame, with
+// its own conversation, and ends by filling in the `report` exit.
+
+export {
+    profile chat "patch:lead" { passing team "team" }
+}
+
+provider main
+
+world Team {
+    profile researcher "patch:researcher"
+}
+
+world Library {
+    profile docs "Filesystem" {
+        only "list_dir" "read_file" "search"
+    }
+}
+
+instance team "Team"
+
+patch lead {
+    input team "Team"
+    hook start {
+        param message "string"
+        out "lead"
+    }
+    agent lead {
+        provider "main"
+        system """
+            You answer questions about the iv harness. You can't read its docs
+                yourself: ask `research` one narrow question per topic, several at
+                once when they're independent. Then answer in a few sentences,
+                naming the files the answer came from.
+            """
+        prompt "{{message}}"
+        using "team"
+        max_turns 8
+        reply "reply"
+    }
+    terminal reply {
+        param text "string"
+    }
+}
+
+patch researcher {
+    description "Answers one narrow question from iv's docs, with its sources."
+    // Declared in the patch, so each call gets its own.
+    instance library "Library"
+    hook research {
+        param question "string"
+        out "researcher"
+    }
+    agent researcher {
+        provider "main"
+        system "Answer the question from the files in your directory. Search first, and read only the lines you need."
+        prompt "{{question}}"
+        using "library"
+        max_turns 10
+        exit report {
+            description "Reports what you found."
+            param answer "string" description="The answer, in at most three sentences."
+            param sources "array" items="string" description="The files it came from."
+        }
+        report "report"
+    }
+    terminal report {
+        param answer "string"
+        param sources "array" items="string"
+    }
+}

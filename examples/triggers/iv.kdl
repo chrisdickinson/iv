@@ -1,0 +1,63 @@
+// Two models with different jobs: `main` holds the conversation, `small`
+// rewrites the prompt you're typing. runner.kdl binds `tidy` and `title` to
+// commands and keys.
+
+export {
+    profile chat "patch:chat"
+    profile tidy "patch:tidy"
+    profile title "patch:title"
+}
+
+provider main
+provider small
+
+patch chat {
+    hook start {
+        param message "string"
+        out "chat"
+    }
+    agent chat {
+        provider "main"
+        system "You are a terse assistant. Answer in one or two sentences."
+        prompt "{{message}}"
+        reply "reply"
+    }
+    terminal reply {
+        param text "string"
+    }
+}
+
+patch tidy {
+    hook start {
+        param text "string"
+        out "tidy"
+    }
+    agent tidy {
+        provider "small"
+        system "Rewrite the user's text to be shorter and clearer, keeping its meaning. If it asks a question, keep it a question; never answer it. Reply with only the rewrite."
+        prompt "Rewrite this:\n\n{{text}}"
+        reply "reply"
+    }
+    terminal reply {
+        param text "string"
+    }
+}
+
+patch title {
+    hook start {
+        param text "string"
+        out "title"
+    }
+    agent title {
+        provider "small"
+        prompt "Name the topic of this text:\n\n{{text}}"
+        // An exit makes the model fill in a schema instead of replying.
+        exit titled {
+            param text "string" description="The topic, in two to five words."
+        }
+        titled "titled"
+    }
+    terminal titled {
+        param text "string"
+    }
+}

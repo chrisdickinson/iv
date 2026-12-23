@@ -1,0 +1,15 @@
+// Amazon Bedrock. Credentials come from the AWS profile; if the session has
+// expired, `aws login --profile iv-bedrock` renews it.
+instance garden {
+    profile notes { root "./garden" }
+}
+
+provider main {
+    kind "bedrock"
+    capabilities "tools" "structured_output"
+    region "us-west-2"
+    profile "iv-bedrock"
+    model "us.amazon.ergo-1.0"
+    path "amazon:ergo:1.0"
+    max_tokens 8192
+}
