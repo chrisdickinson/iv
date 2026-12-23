@@ -38,8 +38,9 @@ pub use call::{CALL, CallArgs, CallError, ERROR, SUCCESS};
 pub use export::{ExportCall, ExportError, ExportInstance, ExportWorld};
 pub use facilitator::{Facilitator, FacilitatorParts, IMAGES, REPLY, image_schema};
 pub use image::{
-    Capability, Deployment, Image, ImageError, ImageInstance, ImageProfile, InstanceConfig,
-    InstanceOwner, LinkFailure, LinkProblem, Reason, Requirement, Runtime, Slot,
+    Capability, Deployment, Image, ImageAttachment, ImageError, ImageInstance, ImageProfile,
+    ImageWorld, Implementer, InstanceConfig, InstanceOwner, LinkFailure, LinkProblem, PatchBinding,
+    Reason, Requirement, Runtime, Slot,
 };
 pub use interface::{
     Factory, Interface, Linked, Mismatch, ProfileError, ProfileSpec, Provided, Rename, Selection,
@@ -52,7 +53,7 @@ pub use link::{
 pub use middleware::{
     Caller, Layer, LayerKind, MIDDLEWARE_INTERFACE, Middleware, NEXT, Selector, Site, Stack,
 };
-pub use mint::{FactoryBinding, InstanceFactory, LocalFactory, Mint, RemoteFactory};
+pub use mint::{FactoryBinding, InstanceFactory, LIFECYCLE, LocalFactory, Mint, RemoteFactory};
 pub use object::{OBJECT, ObjectArgs};
 pub use script::{SCRIPT, ScriptArgs};
 pub use store::{AgentEvent, ConversationStore, Entry, MemoryStore, NewConversation, Session};

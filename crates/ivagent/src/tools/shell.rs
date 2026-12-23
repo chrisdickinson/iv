@@ -1,7 +1,7 @@
-//! The `shell` interface's implementation: runs a bash script in a workspace
-//! directory. Unlike `command`, nothing is allowlisted here; gate it with an
+//! The `Shell` interface's implementation: runs a bash script in a workspace
+//! directory. Unlike `Command`, nothing is allowlisted here; gate it with an
 //! intercept (see `crate::middleware`), e.g. a classifier patch that reads
-//! the session's `history`.
+//! the session's `History`.
 
 use std::path::PathBuf;
 use std::process::Stdio;

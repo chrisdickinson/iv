@@ -72,6 +72,18 @@ impl LinkContext<'_> {
 pub struct LinkedWorld {
     /// The world's profiles, by name, each configured for this instance.
     pub profiles: IndexMap<String, Linked>,
+    /// Whether it's a patch's slot: its profiles are its type's, and stand
+    /// for those of whatever instance the patch is passed.
+    pub slot: bool,
+}
+
+impl LinkedWorld {
+    pub fn new(profiles: IndexMap<String, Linked>) -> Self {
+        Self {
+            profiles,
+            slot: false,
+        }
+    }
 }
 
 /// Constructs an intrinsic from its arguments.
@@ -167,18 +179,18 @@ impl fmt::Debug for Registry {
 }
 
 impl Registry {
-    /// Returns a registry of the built-ins: the `fs`, `command`, `shell`,
-    /// `nvim`, and `time` profile factories, the `middleware` and `history`
+    /// Returns a registry of the built-ins: the `Filesystem`, `Command`, `Shell`,
+    /// `Neovim`, and `Time` profile factories, the `Middleware` and `History`
     /// world factories, and the [`RENDER`], [`FACILITATOR`],
     /// [`CALL`], and [`OBJECT`] intrinsics.
     pub fn builtin() -> Self {
         let mut registry = Self::default();
         registry
-            .register("fs", tools::fs::provide)
-            .register("command", tools::command::provide)
-            .register("shell", tools::shell::provide)
-            .register("nvim", tools::nvim::provide)
-            .register("time", tools::time::provide)
+            .register("Filesystem", tools::fs::provide)
+            .register("Command", tools::command::provide)
+            .register("Shell", tools::shell::provide)
+            .register("Neovim", tools::nvim::provide)
+            .register("Time", tools::time::provide)
             .register_world(MIDDLEWARE_INTERFACE, middleware::provide)
             .register_world(HISTORY_INTERFACE, history::provide)
             .register_intrinsic(RENDER, agent::render)

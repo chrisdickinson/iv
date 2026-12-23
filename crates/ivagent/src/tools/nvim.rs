@@ -1,4 +1,4 @@
-//! The `nvim` interface's implementation: drives the Neovim the harness runs
+//! The `Neovim` interface's implementation: drives the Neovim the harness runs
 //! inside, over its RPC socket (`$NVIM`, which Neovim sets in its
 //! terminals). Each tool is a Lua chunk run with `nvim_exec_lua`, taking its
 //! arguments and returning its result as JSON, so the only MessagePack
@@ -24,7 +24,7 @@ use crate::world::ToolImpl;
 /// prompt), and then it shouldn't hold the agent up.
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The `nvim` interface's binding and configuration.
+/// The `Neovim` interface's binding and configuration.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Settings {

@@ -2,22 +2,26 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 use ivagent::mcp::McpServer;
 use ivagent::mcp::oauth::SystemBrowser;
 use ivagent::{
-    AgentEvent, ConversationStore, Deployment, Image, MemoryStore, Registry, Remote, Scope,
-    Services,
+    AgentEvent, ConversationStore, Deployment, ExportInstance, Image, MemoryStore, Registry,
+    Remote, Runtime, Scope, Services,
 };
 use ivconfig::{Config, RunnerConfig};
-use ivcore::{CallOptions, SessionId, TreeStore};
+use ivcore::{CallOptions, HarnessHandle, SessionId, TreeStore};
 use ivllm::Message;
 use ivstore::PgStore;
 use tokio::sync::broadcast;
 
 mod nvim;
+
+/// How long an exit waits for instances to be cleaned up.
+const CLOSING: Duration = Duration::from_secs(30);
 
 #[derive(Parser)]
 #[command(version, about = "An agent harness.")]
@@ -240,8 +244,7 @@ async fn main() -> anyhow::Result<()> {
                 triggers,
             })
             .await;
-            export.dispose();
-            harness.flush().await;
+            close(export, &runtime, &harness).await;
             result
         }
         Command::Call {
@@ -290,8 +293,7 @@ async fn main() -> anyhow::Result<()> {
             // A fresh instance of the exported world for each call.
             let export = runtime.instantiate(&harness);
             let outcome = export.call(&name, hook, input, options)?.outcome().await;
-            export.dispose();
-            harness.flush().await;
+            close(export, &runtime, &harness).await;
             println!("{}", serde_json::to_string_pretty(&outcome)?);
             Ok(())
         }
@@ -309,6 +311,22 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
     }
+}
+
+/// Disposes `export` and every instance made for it, then saves what's left
+/// to save. Cleaning up may call patches (a lifecycle's `dispose`), so an exit waits
+/// [`CLOSING`] for it, and no longer.
+async fn close(export: Arc<ExportInstance>, runtime: &Runtime, harness: &HarnessHandle) {
+    export.dispose();
+    // It holds the instances it was passed, which the runtime waits for.
+    drop(export);
+    if tokio::time::timeout(CLOSING, runtime.close())
+        .await
+        .is_err()
+    {
+        eprintln!("some instances weren't cleaned up within {CLOSING:?}");
+    }
+    harness.flush().await;
 }
 
 /// Connects to each MCP server the runner names, or only `name`'s.

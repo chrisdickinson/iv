@@ -25,6 +25,13 @@ import`/`login` a profile (`code/workspace`). Scripts import a profile as
 a profile's rename. runner.kdl's middleware selects with patterns, which
 may write `*` for a segment and leave later ones off.
 
+In a patch, `<instance>` is one the patch is passed (its
+[`input`](#patch-input)s) or [its own](#patch-instance). No other is visible
+to it. A name declared at the top level is used only where something is
+handed over, by `passing` in a [profile](#world-profile), a
+[`call`](#patch-call) or another [instance](#instance), and in runner.kdl's
+addresses, which name instances as they're declared.
+
 A consumer that instantiates the image's [`export`](#export) without naming
 it, as runner.kdl's triggers and middleware do, addresses that incoming
 world with `./` in place of an instance: `./<profile>[/<tool>]`, e.g.
@@ -38,8 +45,9 @@ The module's own world, unnamed: what its consumers instantiate. Each
 consumer mints its own instance: the TUI one for its run, `ivcli call` one
 per call. Everything a call into it starts, nested patches and jobs
 included, runs under that instance, and ends when the consumer disposes
-of it. Its profiles are patches, `profile <name> "patch:<patch>"`, and take
-no children. The TUI, `ivcli call` and `patches`, and runner.kdl's triggers
+of it. Its profiles are patches, `profile <name> "patch:<patch>"`, each
+passing the instances its patch takes, as any [profile](#world-profile)
+does. The TUI, `ivcli call` and `patches`, and runner.kdl's triggers
 and middleware name these profiles, and reach no other patch; the rest are
 the module's own, reached through its worlds. One `export` per file, with
 at least one profile.
@@ -52,8 +60,8 @@ both.
 
 ```kdl
 export {
-    profile chat "patch:assistant"
-    profile voice "patch:voice"
+    profile chat "patch:assistant" { passing code "code" }
+    profile voice "patch:voice" { passing voice "voice" }
 }
 ```
 
@@ -73,19 +81,19 @@ Its profiles' tools are named, for agents, by the profile alone when its
 patch has one hook (`tinker`), and `<profile>_<hook>` otherwise; addresses
 name the hook, `helper/tinker/start`. The module's provider slots are filled
 by name, as this file's are. The runner configures its instances and gives
-its worlds factories by qualified name: `instance "tinkerer/box"`,
-`world "tinkerer/sandbox"`. Middleware sees calls into the module, and the
+its worlds factories by qualified name: `instance "Tinkerer/box"`,
+`world "Tinkerer/Sandbox"`. Middleware sees calls into the module, and the
 module's calls to instances it was passed (an intercept on `box` covers what
-`tinkerer` does with `box`), but not its calls to its own instances.
+`Tinkerer` does with `box`), but not its calls to its own instances.
 
 ```kdl
-import tinkerer "./tinkerer.kdl"
+import Tinkerer "./tinkerer.kdl"
 
-instance box "sandbox"
+instance box "Sandbox"
 
 patch chat {
-    instance helper "tinkerer" {
-        input box "box"
+    instance helper "Tinkerer" {
+        passing box "box"
     }
     …
     agent assistant {
@@ -94,6 +102,10 @@ patch chat {
     }
 }
 ```
+
+A module with an [`input`](#input) may instead be
+[attached](#world-attachment) to a world, each of whose instances fills it:
+`world Sandbox { instance { with Git sh } }`.
 
 ---
 
@@ -105,7 +117,7 @@ TUI and `ivcli` pass the runner's own, shared by every call; a consumer of
 the image may pass its own.
 
 ```kdl
-input code "code"
+input code "Code"
 ```
 
 ---
@@ -115,9 +127,10 @@ input code "code"
 An [**Instance**](../taxonomy.md#instance) of a world:
 `instance <name> "<world>"`. Agents and scripts (`using`), calls and
 middleware name instances, never worlds; whatever names the same instance
-shares its substrate. Instance names are their own namespace, so an
-instance may share its world's name, and every instance in the file has
-its own name.
+shares its substrate. Declaring one at the top level only names it: a patch
+uses it where a profile [passes it](#world-profile). Instance names are their
+own namespace, so an instance may share its world's name, and every instance
+in the file has its own name.
 
 Where it's declared says when it's minted, on first use, and how long it
 lives. At the top level, one per instance of the image's
@@ -128,13 +141,13 @@ lives. At the top level, one per instance of the image's
 instance is the runner's host.
 
 ```kdl
-instance scratch "sandbox"
+instance scratch "Sandbox"
 ```
 
-An instance of an [`import`](#import)ed module's world passes the module's
-inputs as children, `input <input> "<instance>"`: each an instance of a
-world with the same profiles as the module's input world. An instance a
-patch owns may be passed only by an instance that patch owns.
+An instance of an [`import`](#import)ed module's world passes the module its
+[`input`](#input)s, `passing <input> "<instance>"` for each: an instance that
+[fits](#world) the input's world. An instance a patch owns, or is
+passed, may be passed only by an instance that patch owns.
 
 ---
 
@@ -143,13 +156,13 @@ patch owns may be passed only by an instance that patch owns.
 An [**Interface**](../taxonomy.md#interface): named tool definitions, the
 instructions for using them, and the schemas of its profiles'
 [`binding`](#interface-binding) and [`config`](#interface-config). The
-prelude (`crates/ivconfig/src/std.kdl`) defines the built-in ones (`fs`,
-`command`, `shell`, `time`, `js`, `nvim`, `history`, `middleware`,
-`factory`); iv.kdl may define more, usually written by `ivcli import` from an
-MCP server. Each patch gets one, `patch:<name>`, generated by the build.
+prelude (`crates/ivconfig/src/std.kdl`) defines the built-in ones
+(`Filesystem`, `Command`, `Shell`, `Time`, `JavaScript`, `Neovim`, `History`,
+`Middleware`, `Factory`, `Lifecycle`); iv.kdl may define more, usually written
+by `ivcli import` from an MCP server. Each patch gets one, `patch:<name>`, generated by the build.
 
 ```kdl
-interface voice {
+interface Voice {
     tool transcribe {
         description "Listens until the speaker pauses, then returns what they said."
         param max_seconds "number" optional=#true
@@ -243,6 +256,19 @@ param entries "array" items="object" {
     param path "string"
 }
 ```
+
+---
+
+## names
+
+By convention, a type's name is PascalCase: a [`world`](#world)'s, an
+[`import`](#import)ed module's and an [`interface`](#interface)'s. An
+[`instance`](#instance)'s, [`input`](#input)'s,
+[`profile`](#world-profile)'s and [`patch`](#patch)'s is kebab-case. So in
+`instance scratch "Sandbox"`, `Sandbox` is the type. iv doesn't check this.
+
+Tools are snake_case (`read_file`), since a script imports them as JavaScript
+identifiers.
 
 ---
 
@@ -390,10 +416,12 @@ system """
 
 ## patch agent using
 
-The [`instance`](#instance) whose tools the agent holds. Agents naming the
+The [`instance`](#instance) whose tools the agent holds: one its patch
+[is passed](#patch-input) or [owns](#patch-instance). Agents holding the
 same instance share its profiles and its
-[**Substrate**](../taxonomy.md#substrate). Without `using`, the agent has no
-tools but its exits.
+[**Substrate**](../taxonomy.md#substrate). Of an instance it's passed, an
+agent holds only the profiles and tools the input's world has, named as they
+are there. Without `using`, the agent has no tools but its exits.
 
 ```kdl
 using "code"
@@ -411,6 +439,19 @@ input is the tool's parameters. Outputs: `success` (the tool's result) and
 ```kdl
 call read "code/workspace/read_file" {
     success "ask"
+    error "error"
+}
+```
+
+A [profile](#world-profile) may leave its patch's inputs open. A call of one
+fills each, `passing <input> "<instance>"`, with an instance of this patch's
+or a top-level one. Such a call may name an instance the patch isn't passed,
+as the profile reaches only what it and the call pass.
+
+```kdl
+call status "tools/vcs/status" {
+    passing sh "box"
+    success "done"
     error "error"
 }
 ```
@@ -444,15 +485,43 @@ hook start {
 
 ---
 
+## patch input
+
+What the patch takes: `input <name> "<world>"`, an instance that
+[fits](#world) the world, which its nodes call `<name>`. The world is only a
+type, and needs no instance. A patch may use only what the world has,
+whatever else it's passed has, which is checked when the patch is built,
+against the world alone.
+
+The [profile](#world-profile) naming the patch passes the instances, so one
+patch can run in several places.
+
+```kdl
+patch status {
+    input box "Shelled"
+    hook start {
+        out "status"
+    }
+    …
+}
+patch dictate {
+    input ws "Code"
+    input mic "Voice"
+    …
+}
+```
+
+---
+
 ## patch instance
 
 An [`instance`](#instance) the patch owns: minted per entry into the patch,
 on first use, and disposed when the entry ends. Only the patch's own nodes
-use it; a patch it calls gets its own.
+use it, unless a [`call`](#patch-call) passes it on.
 
 ```kdl
 patch tinker {
-    instance box "sandbox"
+    instance box "Sandbox"
     hook start {
         param task "string"
         out "worker"
@@ -617,25 +686,85 @@ system "Be brief." {
 ## world
 
 A [**World**](../taxonomy.md#world): a type, made of
-[`profile`](#world-profile)s, a patch's among them. Agents
-and patches use its [`instance`](#instance)s, never the world itself, and a
-world no instance names fails the build.
+[`profile`](#world-profile)s, a patch's among them, and the worlds
+[attached](#world-attachment) to it. Agents and patches use its
+[`instance`](#instance)s, never the world itself. A world with no instance,
+which nothing takes one of either, fails the build.
 
 ```kdl
-world sandbox {
-    profile workspace "fs"
+world Sandbox {
+    profile workspace "Filesystem"
     profile shell
     profile researcher "patch:researcher"
 }
 ```
+
+An instance fits a world, where something takes one (the `input` of a
+[patch](#patch-input), an attached world or a [module](#input)), if its own
+world has each of that world's profiles: by the same name, with the
+same interface, selecting at least the same tools, and with the same binding
+if one is given. It may have more, and its names for tools (`as`) don't
+matter. The world it's an instance of needn't be the same one.
+
+A world with `input <name> "<world>"`s is only
+[attached](#world-attachment) to other worlds, which say what fills each. All
+its profiles are patches, as it makes no substrate, and they pass its inputs
+by name, which no top-level instance may share.
+
+```kdl
+world Git {
+    input sh "Shelled"
+    profile vcs "patch:vcs" { passing sh "sh" }
+}
+```
+
+---
+
+## world attachment
+
+A world lists what's made with each instance of it in `instance`. `with
+<world> <input>` attaches a world, and the instance fills that input of it.
+Any others are passed top-level instances, `{ passing <input> "<instance>" }`.
+
+Its profiles become this world's: `box/vcs/status`. Agents see their tools as
+`<profile>`, for a patch with one hook, or `<profile>_<hook>`, unless the
+profile says `as`. Two profiles of one name fail the build; `as="git_*"`
+renames those it adds. An [`import`](#import)ed module attaches the same way, by its top-level
+[`input`](#input)s, with its own instances minted for each.
+
+`with "<world>/<profile>" <input>` attaches a profile that fills a role,
+and offers it to no one. The one role is the prelude's `Lifecycle`: a patch
+with the hooks `ready` and `dispose`, which may take the `instance`'s id. Once
+an instance is made, each lifecycle's `ready` runs, in the order listed,
+before whatever asked for the instance gets it; when the instance ends, each
+`dispose` runs, in reverse, before the instance is disposed. A `ready` that
+ends in `error` fails the use of the instance, and disposes it. A `dispose`
+that does is logged.
+
+```kdl
+world Sandbox {
+    profile shell
+    instance {
+        with Git sh
+        with "Setup/hooks" sh
+    }
+}
+world Setup {
+    input sh "Shelled"
+    profile hooks "patch:prep" { passing sh "sh" }
+}
+```
+
+Middleware with [`caller="factory"`](runner-kdl.md#middleware) sees a
+lifecycle's calls.
 
 ---
 
 ## world profile
 
 A [**Tool Profile**](../taxonomy.md#tool-profile): `profile <name>
-"<interface>"`, the interface defaulting to the one named like the profile;
-the tools it selects, its binding, and how it renames them. The runner
+"<interface>"`, the interface defaulting to the profile's name in PascalCase
+(`profile shell` is a `Shell`); the tools it selects, its binding, and how it renames them. The runner
 configures it per instance.
 
 A profile of a patch's generated interface, `patch:<name>`, makes it a
@@ -646,17 +775,22 @@ for what they do (`hook research`), and the model sees that name.
 - `only "<tool>" …` or `except "<tool>" …`
 - `as "deps_*"` (a pattern with one `*`), or `as "<name>"` for a single tool
 - `binding { … }`: values for the interface's [`binding`](#interface-binding)
+- `passing <input> "<instance>"`: what one of the patch's
+  [`input`](#patch-input)s is, a top-level instance or the world's own
+  [`input`](#world). It may be left out if each [`call`](#patch-call) of the
+  profile passes one.
 
 ```kdl
-profile deps "fs" {
+profile deps "Filesystem" {
     only "list_dir" "read_file" "search"
     as "deps_*"
 }
-profile cargo "command" {
+profile cargo "Command" {
     binding {
         allow "cargo check"
         allow "cargo test"
     }
 }
 profile researcher "patch:researcher"
+profile status "patch:status" { passing box "box" }
 ```

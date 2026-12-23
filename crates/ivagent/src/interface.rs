@@ -103,11 +103,9 @@ impl Interface {
 
 impl ProfileSpec {
     /// Returns the interface's tools the profile selects, in the interface's
-    /// order. Fails if the selection names a tool the interface lacks, if the
-    /// binding doesn't conform to the interface's binding schema, or if the
-    /// profile's text can't be rendered. The configuration isn't checked:
-    /// it's the runner's, so [`ProfileSpec::check_config`] checks it at link.
-    pub fn check(&self) -> Result<Vec<&ToolSpec>, ProfileError> {
+    /// order. Fails if the selection names a tool the interface lacks. The
+    /// binding isn't checked: a world that's only a type may leave it out.
+    pub fn select(&self) -> Result<Vec<&ToolSpec>, ProfileError> {
         let names = match &self.selection {
             Selection::All => &[][..],
             Selection::Only(names) | Selection::Except(names) => names.as_slice(),
@@ -122,6 +120,25 @@ impl ProfileSpec {
                 tool: unknown.clone(),
             });
         }
+        Ok(self
+            .interface
+            .tools
+            .iter()
+            .filter(|tool| match &self.selection {
+                Selection::All => true,
+                Selection::Only(names) => names.contains(&tool.name),
+                Selection::Except(names) => !names.contains(&tool.name),
+            })
+            .collect())
+    }
+
+    /// Returns the tools [`ProfileSpec::select`] does, for a profile that's
+    /// to be implemented. Fails too if the binding doesn't conform to the
+    /// interface's binding schema, or if the profile's text can't be
+    /// rendered. The configuration isn't checked: it's the runner's, so
+    /// [`ProfileSpec::check_config`] checks it at link.
+    pub fn check(&self) -> Result<Vec<&ToolSpec>, ProfileError> {
+        let selected = self.select()?;
         if let Some(schema) = &self.interface.binding {
             schema
                 .validate(&self.binding)
@@ -131,16 +148,6 @@ impl ProfileSpec {
                     source,
                 })?;
         }
-        let selected: Vec<&ToolSpec> = self
-            .interface
-            .tools
-            .iter()
-            .filter(|tool| match &self.selection {
-                Selection::All => true,
-                Selection::Only(names) => names.contains(&tool.name),
-                Selection::Except(names) => !names.contains(&tool.name),
-            })
-            .collect();
         let renderer = Renderer::new(self, &selected);
         for (text, what) in texts(&self.interface, &selected) {
             for template in text.values() {
@@ -627,9 +634,62 @@ impl Linked {
     /// Returns the selected tool named `tool` in the interface, before any
     /// renaming, with its implementation.
     pub fn tool(&self, tool: &str) -> Option<(&ToolSpec, &Arc<dyn ToolImpl>)> {
-        let selected = self.profile.check().ok()?;
+        let selected = self.profile.select().ok()?;
         let index = selected.iter().position(|spec| spec.name == tool)?;
         Some((selected[index], &self.implementations[index]))
+    }
+
+    /// Links `profile` to what `implement` makes of each tool it selects,
+    /// for each caller. It's not checked against anything: what it calls was
+    /// linked, and checked, elsewhere.
+    pub(crate) fn dispatch(
+        profile: &ProfileSpec,
+        implement: impl Fn(&str, Caller) -> Arc<dyn ToolImpl>,
+    ) -> Result<Self, ProfileError> {
+        let selected = profile.select()?;
+        let tools = |caller| {
+            selected
+                .iter()
+                .map(|tool| implement(&tool.name, caller))
+                .collect()
+        };
+        Ok(Self {
+            profile: profile.clone(),
+            implementations: tools(Caller::Patch),
+            for_agents: tools(Caller::Agent),
+            attachment: None,
+        })
+    }
+
+    /// Returns the profile as `declared`, a type it fits, shows it: with the
+    /// tools the type selects, under the names the type gives them, and this
+    /// profile's text and implementations.
+    pub(crate) fn narrowed(&self, declared: &ProfileSpec) -> Result<Self, ProfileError> {
+        let wanted: Vec<String> = declared
+            .select()?
+            .iter()
+            .map(|tool| tool.name.clone())
+            .collect();
+        let selected = self.profile.select()?;
+        let pick = |tools: &[Arc<dyn ToolImpl>]| {
+            selected
+                .iter()
+                .zip(tools)
+                .filter(|(tool, _)| wanted.contains(&tool.name))
+                .map(|(_, implementation)| implementation.clone())
+                .collect()
+        };
+        Ok(Self {
+            implementations: pick(&self.implementations),
+            for_agents: pick(&self.for_agents),
+            attachment: self.attachment.clone(),
+            profile: ProfileSpec {
+                name: declared.name.clone(),
+                selection: Selection::Only(wanted),
+                rename: declared.rename.clone(),
+                ..self.profile.clone()
+            },
+        })
     }
 
     /// Returns the profile as configured.
@@ -643,7 +703,7 @@ impl Linked {
         &mut self,
         resolve: impl Fn(&str, Caller, Arc<dyn ToolImpl>) -> Arc<dyn ToolImpl>,
     ) {
-        let Ok(selected) = self.profile.check() else {
+        let Ok(selected) = self.profile.select() else {
             return;
         };
         let names: Vec<String> = selected.iter().map(|spec| spec.name.clone()).collect();
@@ -656,7 +716,7 @@ impl Linked {
 
     /// Returns tool `tool`'s implementation for `caller`.
     pub(crate) fn tool_for(&self, tool: &str, caller: Caller) -> Option<&Arc<dyn ToolImpl>> {
-        let selected = self.profile.check().ok()?;
+        let selected = self.profile.select().ok()?;
         let index = selected.iter().position(|spec| spec.name == tool)?;
         Some(match caller {
             Caller::Agent => &self.for_agents[index],
@@ -667,7 +727,7 @@ impl Linked {
     /// Returns the names of the tools the profile selects, before renaming.
     pub fn selected(&self) -> Vec<&str> {
         self.profile
-            .check()
+            .select()
             .map(|selected| selected.iter().map(|spec| spec.name.as_str()).collect())
             .unwrap_or_default()
     }
@@ -687,7 +747,7 @@ impl Linked {
         instance: &str,
         minted: Option<InstanceId>,
     ) {
-        let Ok(selected) = self.profile.check() else {
+        let Ok(selected) = self.profile.select() else {
             return;
         };
         for (index, spec) in selected.iter().enumerate() {

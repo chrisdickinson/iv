@@ -93,9 +93,9 @@ the answer follows the arrow.
 - [x] Recursion → an intercept skips calls from inside a call it started
 - [x] Typing `next` → runtime only: `next.success` is `any`; the tool's `returns` is checked when the patch reaches `success`. Typed per-tool linking was rejected: only a patch pinned to very specific tools could use it
 - [x] Let a `script` continue the call → `import { next } from "iv:middleware"`: `next(args)`, or `next()` for the original arguments; a script's `world=`/`profile=` are optional
-- [x] Classify calls against the session → an intercept whose agent holds `history` (`read`/`search` the intercepted call's transcript); `shell`'s `bash` and `js`'s `run_js` have no allowlist of their own
+- [x] Classify calls against the session → an intercept whose agent holds `History` (`read`/`search` the intercepted call's transcript); `Shell`'s `bash` and `JavaScript`'s `run_js` have no allowlist of their own
   - [ ] A rules pre-filter (a `script` node ahead of the agent) for calls that are plainly fine, so not every `ls` costs a model turn
-  - [ ] `history` reads a whole transcript per call; page in the store if sessions get long
+  - [ ] `History` reads a whole transcript per call; page in the store if sessions get long
 - [ ] Tracing: spans from the **Activation Log** (intercepts are root frames) and an OTLP exporter in ivcli, not a patch
   - [ ] Propagate `traceparent` to MCP servers in `_meta`
   - [ ] Provider spans (gen_ai conventions) around `complete`
@@ -141,7 +141,12 @@ the answer follows the arrow.
 - [x] Attach a minted instance's profiles to the servers `ready` returns (`{url}`, `{command}`), or run them on the host with `{config}`
   - [ ] Attach with `Scope::Instance(id)`, and OAuth grants per instance; built-in profiles run in the box as `iv serve <interface>`
   - [ ] Interface text rendered from config (e.g. a root) still shows the host's
-- [ ] Pass an instance to a patch it calls, explicitly (#32's binding values): a patch's instances are its own today
+- [x] Pass an instance to a patch, explicitly (#42): `input <name> "<world>"` declares it, and `passing <name> "<instance>"` fills it where a profile names the patch, or at a `call`. Nothing is ambient: a top-level instance is only a name to pass
+- [x] Prepare an instance from the file (#42): `instance { with "<world>/<profile>" <input> }` attaches a `Lifecycle`, run after the factory's `ready` and before its `dispose`; `with <world> <input>` attaches an extension, whose profiles are merged
+  - [ ] What fits is strict: the same interface, at least the type's tools, an equal binding if the type gives one. Consider an interface whose tools are a superset
+  - [ ] Split `with` into `extend` and `prepare`? (#45)
+  - [ ] Configure an attachment, by a `binding` on its `with` node
+  - [ ] Nested minting: an attachment's own containers inside its instance aren't tracked
 - [ ] Persist instances (Postgres): minted id, world, handle, owner, state; sweep with `dispose` at startup, as abandoned records are
 - [x] `caller="factory"` for middleware, so an approval can gate `request` and never `dispose`
 - [ ] An instance's end (out of memory, a wall-clock limit) posts to its conversation's **Inbox**
@@ -166,6 +171,7 @@ the answer follows the arrow.
   - [x] It mints the file's top-level instances, and takes its `input`s from the instantiator
   - [ ] `list_modules` lists `iv:./<profile>`
 - [x] Another file imports a module's world and instantiates it, `<instance>/<profile>/<hook>`: `import <world> "<path>"`; an instance of it is an `ExportInstance` of the module, minted where it's declared, passed its `input`s
+  - [x] a module attached to each instance of a world (#42)
   - [ ] Map a module's provider slots (today they're filled by name)
   - [x] The importer's intercepts cover a module's calls to instances it was passed: those calls go through the importer's stack, pinned to the passed instance
   - [ ] Middleware over a module's own instances: today they're opaque to the importer

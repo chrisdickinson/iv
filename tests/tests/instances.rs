@@ -21,14 +21,14 @@ use tokio::sync::broadcast;
 
 const HARNESS: &str = r#"
 world box {
-    profile files "fs"
+    profile files "Filesystem"
 }
 instance shared "box"
 input given "box"
 export {
     profile mine "patch:mine"
-    profile shared "patch:shared"
-    profile given "patch:given"
+    profile shared "patch:shared" { passing box "shared" }
+    profile given "patch:given" { passing box "given" }
     profile deny "patch:deny"
 }
 
@@ -73,11 +73,12 @@ patch mine {
     }
 }
 patch shared {
+    input box "box"
     hook start {
         param path "string"
         out "read"
     }
-    call read "shared/files/read_file" {
+    call read "box/files/read_file" {
         success "done"
         error "failed"
     }
@@ -89,11 +90,12 @@ patch shared {
     }
 }
 patch given {
+    input box "box"
     hook start {
         param path "string"
         out "read"
     }
-    call read "given/files/read_file" {
+    call read "box/files/read_file" {
         success "done"
         error "failed"
     }

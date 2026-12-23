@@ -488,11 +488,11 @@ async fn test_import_writes_an_interface_the_server_satisfies() {
         .unwrap();
     let path = Path::new("iv.kdl");
     let source = "world w {\n    profile echoer\n}\n";
-    let imported = ivconfig::import(source, path, "echoer", "mock", &offers).unwrap();
+    let imported = ivconfig::import(source, path, "Echoer", "mock", &offers).unwrap();
     assert_eq!(
         imported.interface,
-        r#"// The tools of mock, from `ivcli import echoer`; run it again to update them.
-interface echoer {
+        r#"// The tools of mock, from `ivcli import Echoer`; run it again to update them.
+interface Echoer {
     tool echo {
         description "Echoes its arguments."
         param text "string" description="What to echo."

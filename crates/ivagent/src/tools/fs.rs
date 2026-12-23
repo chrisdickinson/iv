@@ -1,4 +1,4 @@
-//! The `fs` interface's implementation: a file system confined to one
+//! The `Filesystem` interface's implementation: a file system confined to one
 //! directory, the profile's substrate. It lists, reads, searches, writes,
 //! edits, and deletes files; a profile gets only the tools it selects.
 
@@ -23,7 +23,7 @@ const MATCH_LIMIT: usize = 200;
 /// The longest matching line `search` returns, in characters.
 const LINE_LIMIT: usize = 240;
 
-/// The `fs` interface's binding and configuration.
+/// The `Filesystem` interface's binding and configuration.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Settings {

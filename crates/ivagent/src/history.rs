@@ -1,4 +1,4 @@
-//! The `history` interface: reads and searches the transcript a tool call
+//! The `History` interface: reads and searches the transcript a tool call
 //! was made in.
 //!
 //! Inside a patch an intercept calls, that's the transcript of the
@@ -27,7 +27,7 @@ use crate::tools::patch::Agents;
 use crate::world::ToolImpl;
 
 /// The interface's name.
-pub const HISTORY_INTERFACE: &str = "history";
+pub const HISTORY_INTERFACE: &str = "History";
 
 /// The most characters of one entry's text a result holds.
 const ENTRY_LIMIT: usize = 4000;
@@ -97,7 +97,7 @@ fn clip(text: &str, limit: usize) -> String {
     }
 }
 
-/// Implements `history` against a runtime's agents and conversation store.
+/// Implements `History` against a runtime's agents and conversation store.
 pub(crate) fn provide(
     request: &Request<'_>,
     runtime: WorldContext<'_>,

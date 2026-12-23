@@ -17,7 +17,7 @@
 // what it allows. An MCP tool without an `outputSchema` returns an open
 // object.
 
-interface time {
+interface Time {
     binding
     config
     tool now {
@@ -28,7 +28,7 @@ interface time {
     }
 }
 
-interface fs {
+interface Filesystem {
     binding
     config {
         param root "string" optional=#true description="The directory the tools are confined to; the runner's root by default."
@@ -91,7 +91,7 @@ interface fs {
     }
 }
 
-interface command {
+interface Command {
     binding {
         param allow "array" items="string" description="The prefixes a command must start with, e.g. `cargo check`."
         param timeout_secs "integer" optional=#true description="How long a command may run; 300 by default."
@@ -112,8 +112,8 @@ interface command {
 }
 
 // A shell, unrestricted: gate `bash` with an intercept, e.g. a classifier
-// patch whose agent reads the session's `history`.
-interface shell {
+// patch whose agent reads the session's `History`.
+interface Shell {
     binding
     config {
         param root "string" optional=#true description="The directory scripts run in; the runner's root by default."
@@ -133,7 +133,7 @@ interface shell {
 
 // JavaScript a model writes, compiled to Wasm and sandboxed like a `script`
 // node, which imports an instance's tools. Its implementation is ivscript's.
-interface js {
+interface JavaScript {
     binding {
         param instance "string" description="The world instance whose tools scripts may import."
     }
@@ -163,7 +163,7 @@ interface js {
 
 // The Neovim the harness runs in, over its RPC socket. Windows are named by
 // their ids, which stay the same while they're open, and tabs by number.
-interface nvim {
+interface Neovim {
     binding
     config {
         param root "string" optional=#true description="The directory relative paths resolve against; the runner's root by default."
@@ -231,7 +231,7 @@ interface nvim {
 
 // Inside a patch an `intercept` calls, `call` continues the intercepted call:
 // to the next intercept, and finally the tool. Other callers get an error.
-interface middleware {
+interface Middleware {
     binding
     config
     instructions "`{{tool.call}}` continues the tool call you're handling, with the arguments you give it, and returns its result."
@@ -246,7 +246,7 @@ interface middleware {
 // calls, the intercepted call's; elsewhere, the caller's own. It's the
 // session's, if the call has one, or else the calling agent's conversation.
 // Entries are numbered from 0, oldest first.
-interface history {
+interface History {
     binding
     config
     instructions """
@@ -294,7 +294,9 @@ interface history {
 // crash between the two leaves something `dispose` can find): an
 // implementation should label what it makes with it. `dispose` must accept an instance it
 // doesn't know, and one already gone.
-interface factory {
+//
+// A lifecycle (below) decorates what a factory makes.
+interface Factory {
     binding
     tool request {
         description "Starts making an instance of a world. Returns quickly; `ready` waits for it."
@@ -317,5 +319,26 @@ interface factory {
         param instance "string"
         param handle "any"
         returns "object" open=#true
+    }
+}
+
+// A role a patch fills, rather than tools anyone is given: it prepares each
+// instance of the world it's attached to, and cleans up after it. A world
+// attaches one with `with "<world>/<profile>" <input>`, naming a profile
+// whose patch has these as hooks. It's a factory without `request`: it gets
+// the instance, as that input, once the factory's `ready` returns and
+// before anything else does, and again before the factory's `dispose`.
+//
+// `ready` ending in `error` fails the mint, and the instance is disposed.
+// `dispose` failing is logged, and the instance is disposed anyway.
+interface Lifecycle {
+    binding
+    tool ready {
+        description "Prepares an instance before its owner gets it."
+        param instance "string" description="The instance's id."
+    }
+    tool dispose {
+        description "Cleans up an instance before it's disposed."
+        param instance "string"
     }
 }

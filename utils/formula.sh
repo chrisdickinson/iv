@@ -40,7 +40,7 @@ class Iv < Formula
     on_macos do
       <<~EOS
         iv-voice (dictation) needs macOS 26 or later. Point runner.kdl at it:
-          implement voice { command "iv-voice" }
+          implement Voice { command "iv-voice" }
         Apple's on-device model uses macOS's own \`fm\`; see docs/apple.md.
       EOS
     end

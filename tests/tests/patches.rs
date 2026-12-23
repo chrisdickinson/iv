@@ -17,14 +17,14 @@ use tokio::sync::broadcast;
 const HARNESS: &str = r#"
 provider main
 world code {
-    profile files "fs" {
+    profile files "Filesystem" {
         except "write_file" "edit_file" "delete_file"
     }
 }
 instance code "code"
 export {
     profile reviewer "patch:reviewer"
-    profile review "patch:review"
+    profile review "patch:review" { passing code "code" }
 }
 
 patch reviewer {
@@ -46,6 +46,7 @@ patch reviewer {
     }
 }
 patch review {
+    input code "code"
     hook start {
         param path "string"
         out "read"
@@ -108,13 +109,9 @@ fn link(root: &Path, provider: Arc<ScriptedProvider>) -> Runtime {
 }
 
 async fn run(runtime: &Runtime, input: Value) -> CallOutcome {
-    ivcore::spawn(None)
-        .call(
-            &runtime.exports.profiles()["review"],
-            "start",
-            input,
-            CallOptions::default(),
-        )
+    let export = runtime.instantiate(&ivcore::spawn(None));
+    export
+        .call("review", "start", input, CallOptions::default())
         .unwrap()
         .outcome()
         .await

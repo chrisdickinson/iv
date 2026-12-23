@@ -8,7 +8,7 @@
 //! cancels everything still running under it and refuses new calls.
 
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use indexmap::{IndexMap, IndexSet};
 use ivcore::{
@@ -18,7 +18,7 @@ use ivcore::{
 use serde_json::Value;
 
 use crate::image::{Capability, InstanceOwner};
-use crate::mint::{Mint, Mints};
+use crate::mint::{Handle, Live, Mint, Mints, Slots};
 use crate::tools::patch::{self, Agents, Frame, HeldFrame};
 
 /// The image's exported world, linked: each profile's patch.
@@ -70,7 +70,18 @@ impl ExportWorld {
     /// Returns a new instance for input `name`, minted when first used, to
     /// pass to [`ExportWorld::instantiate_with`]; whoever holds it owns it.
     pub fn mint(&self, name: &str) -> anyhow::Result<Arc<Mint>> {
-        Mint::new(self.agents.minting()?, name)
+        Mint::unowned(self.agents.minting()?, name)
+    }
+
+    /// Whether it's the exported world of the image `agents` belong to.
+    pub(crate) fn is_of(&self, agents: &Agents) -> bool {
+        std::ptr::eq(&*self.agents, agents)
+    }
+
+    /// Lets go of the instances calls outside an export instance use, and
+    /// waits until every instance whose owner is gone is disposed.
+    pub(crate) async fn close(&self) {
+        self.agents.close().await;
     }
 
     /// Mints an instance of the world, whose calls `harness` runs, passing
@@ -90,20 +101,31 @@ impl ExportWorld {
     }
 
     /// Mints an instance of the world, as an importer's instance of it,
-    /// passing it `inputs`, which the image's build checked.
+    /// passing it `inputs`, which the image's build checked. `importer` is
+    /// the export instance it's made in.
     pub(crate) fn instantiate_passing(
         self: &Arc<Self>,
         id: InstanceId,
         harness: &HarnessHandle,
-        inputs: IndexMap<String, Arc<Mint>>,
+        inputs: Slots,
+        importer: Option<Arc<ExportInstance>>,
     ) -> Arc<ExportInstance> {
-        Arc::new(ExportInstance {
-            id,
-            world: self.clone(),
-            harness: harness.clone(),
-            mints: Mutex::new(self.agents.locals()),
-            inputs,
-            state: Mutex::default(),
+        Arc::new_cyclic(|this| {
+            let live = Live::default();
+            let mints = self.agents.minting().ok().map(|minting| {
+                let home = Some(this.clone());
+                Mints::new(minting.clone(), home, Slots::new(), live.clone())
+            });
+            ExportInstance {
+                id,
+                world: self.clone(),
+                harness: harness.clone(),
+                mints: Mutex::new(mints),
+                live,
+                inputs,
+                importer: importer.as_ref().map(Arc::downgrade),
+                state: Mutex::default(),
+            }
         })
     }
 
@@ -134,14 +156,11 @@ impl ExportWorld {
         {
             return Err(ExportError::UnknownInput(name.clone()));
         }
-        let instance = Arc::new(ExportInstance {
-            id: InstanceId::generate(),
-            world: self.clone(),
-            harness: harness.clone(),
-            mints: Mutex::new(self.agents.locals()),
-            inputs,
-            state: Mutex::default(),
-        });
+        let inputs = inputs
+            .into_iter()
+            .map(|(name, mint)| (name, mint.into()))
+            .collect();
+        let instance = self.instantiate_passing(InstanceId::generate(), harness, inputs, None);
         tracing::debug!(instance = %instance.id, "instantiated the exported world");
         Ok(instance)
     }
@@ -155,6 +174,8 @@ pub enum ExportError {
     Disposed(InstanceId),
     #[error(transparent)]
     Call(#[from] ivcore::CallError),
+    #[error("binding the profile's instances: {0:#}")]
+    Slots(anyhow::Error),
     #[error("the image takes input `{0}`, but it wasn't passed")]
     MissingInput(String),
     #[error("the image takes no input `{0}`")]
@@ -174,8 +195,12 @@ pub struct ExportInstance {
     harness: HarnessHandle,
     /// The image's own instances, minted on first use; gone once disposed.
     mints: Mutex<Option<Arc<Mints>>>,
-    /// The instances passed in.
-    inputs: IndexMap<String, Arc<Mint>>,
+    /// Counts the instances minted in it until they're disposed.
+    live: Live,
+    /// The instances passed in; what it's attached to among them, if anything.
+    inputs: Slots,
+    /// The export instance it was made in, if it's one of a module.
+    importer: Option<Weak<ExportInstance>>,
     state: Mutex<State>,
 }
 
@@ -224,23 +249,23 @@ impl ExportInstance {
             .profiles
             .get(profile)
             .ok_or_else(|| ExportError::UnknownProfile(profile.to_owned()))?;
-        let call = {
-            let mut state = self.state();
-            if state.disposed {
-                return Err(ExportError::Disposed(self.id));
-            }
-            let call = self.harness.call(patch, hook, input, options)?;
-            // Tracked before the lock is released, so a dispose racing the
-            // call cancels it.
-            state.running.insert(call.root);
-            call
-        };
-        let frame = Frame {
-            export: Some(self.clone()),
-            locals: self.world.agents.locals(),
-            ..Frame::default()
-        };
-        let frame = self.world.agents.hold(call.root, frame);
+        if self.disposed() {
+            return Err(ExportError::Disposed(self.id));
+        }
+        let slots = self
+            .world
+            .agents
+            .slots(Some(self), profile)
+            .map_err(ExportError::Slots)?;
+        let agents = &self.world.agents;
+        let frame = Frame::default().entering(agents, Some(self.clone()), slots);
+        let hold = |root| agents.hold(root, frame);
+        let (call, frame) = self.harness.call_with(patch, hook, input, options, hold)?;
+        // Disposed since it was checked, it may have cancelled the call
+        // before there was one.
+        if self.disposed() {
+            self.harness.cancel(call.root);
+        }
         Ok(ExportCall {
             root: call.root,
             call,
@@ -248,16 +273,14 @@ impl ExportInstance {
         })
     }
 
-    /// Calls `hook` of profile `profile`'s patch from the tool call `ctx`,
-    /// `depth` patches deep: an importer's call into its instance of the
-    /// module.
+    /// Calls `hook` of profile `profile`'s patch from the tool call `ctx`, a
+    /// frame deeper: an importer's call into its instance of the module.
     pub(crate) async fn call_nested(
         self: &Arc<Self>,
         ctx: &ActionContext,
         profile: &str,
         hook: NodeId,
         input: Value,
-        depth: usize,
     ) -> anyhow::Result<Value> {
         let patch = self
             .world
@@ -267,13 +290,41 @@ impl ExportInstance {
         if self.disposed() {
             anyhow::bail!(ExportError::Disposed(self.id));
         }
-        let frame = Frame {
-            depth: depth + 1,
-            export: Some(self.clone()),
-            locals: self.world.agents.locals(),
-            ..Frame::default()
-        };
-        patch::call_framed(ctx, patch, hook, input, Some((&self.world.agents, frame))).await
+        let agents = &self.world.agents;
+        let frame = agents.frame(ctx.root).deeper();
+        let slots = agents.slots(Some(self), profile)?;
+        let frame = frame.entering(agents, Some(self.clone()), slots);
+        patch::call_framed(ctx, patch, hook, input, Some((agents, frame))).await
+    }
+
+    /// Returns the instance the image calls `name`: one passed in, or its
+    /// own.
+    pub(crate) fn instance(&self, name: &str) -> anyhow::Result<Handle> {
+        if let Some(passed) = self.inputs.get(name) {
+            return Ok(passed.clone());
+        }
+        let spec = self.world.agents.minting()?.instances.get(name);
+        if spec.is_some_and(|spec| spec.owner == InstanceOwner::Input) {
+            anyhow::bail!(ExportError::MissingInput(name.to_owned()));
+        }
+        Ok(self.mints()?.get(name)?.into())
+    }
+
+    /// The export instance it was made in, if it's one of a module, while
+    /// that lasts.
+    pub(crate) fn importer(&self) -> Option<Arc<ExportInstance>> {
+        self.importer.as_ref()?.upgrade()
+    }
+
+    pub(crate) fn live(&self) -> &Live {
+        &self.live
+    }
+
+    /// Disposes the instance and waits until every instance minted in it is
+    /// disposed too.
+    pub async fn close(&self) {
+        self.dispose();
+        self.live.ended().await;
     }
 
     /// Cancels everything running under the instance and refuses new
@@ -319,20 +370,12 @@ impl ExportInstance {
     }
 
     /// The image's own instances, until it's disposed.
-    pub(crate) fn mints(&self) -> anyhow::Result<Arc<Mints>> {
+    fn mints(&self) -> anyhow::Result<Arc<Mints>> {
         self.mints
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
             .ok_or_else(|| anyhow::anyhow!(ExportError::Disposed(self.id)))
-    }
-
-    /// The instance passed in as input `name`.
-    pub(crate) fn input(&self, name: &str) -> anyhow::Result<Arc<Mint>> {
-        self.inputs
-            .get(name)
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!(ExportError::MissingInput(name.to_owned())))
     }
 
     pub(crate) fn untrack(&self, root: RecordId) {
@@ -379,7 +422,10 @@ pub async fn call_incoming(
         anyhow::bail!(ExportError::Disposed(export.id));
     }
     let patch = agents.exported(profile)?;
-    patch::call(ctx, &patch, hook.into(), arguments, Some(agents)).await
+    let slots = agents.slots(Some(&export), profile)?;
+    let frame = agents.frame(ctx.root).deeper();
+    let frame = frame.entering(agents, Some(export), slots);
+    patch::call_framed(ctx, &patch, hook.into(), arguments, Some((agents, frame))).await
 }
 
 #[cfg(test)]
@@ -390,6 +436,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::image::PatchBinding;
 
     /// A patch `start → run → done` running `run`.
     fn patch(name: &str, run: Arc<dyn ivcore::Intrinsic>) -> Arc<Patch> {
@@ -417,7 +464,7 @@ mod tests {
             .collect();
         let exports = names
             .iter()
-            .map(|name| (name.to_string(), name.to_string()))
+            .map(|name| (name.to_string(), PatchBinding::from(*name)))
             .collect();
         let agents = Arc::new(Agents::new(hooks).exporting(exports));
         let any = || Signature::direct(Schema::any(), Schema::any());

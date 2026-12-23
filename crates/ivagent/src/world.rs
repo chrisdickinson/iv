@@ -19,6 +19,12 @@ pub trait ToolImpl: Send + Sync {
     /// against the tool's parameter schema. Errors are reported to the model.
     async fn invoke(&self, ctx: &ActionContext, arguments: Value) -> anyhow::Result<Value>;
 
+    /// Attaches the tool, if whatever it calls is remote: a Call Action
+    /// does before invoking it, so failing to attach fails the call.
+    async fn attach(&self, _ctx: &ActionContext) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     /// How long an agent's Facilitator waits on an invocation before
     /// detaching it as a job (see [`crate::jobs`]), or `None` to wait until
     /// it ends. The runner's `background` middleware sets this.

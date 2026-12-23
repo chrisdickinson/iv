@@ -1,5 +1,5 @@
 //! A classifier: an intercept on `bash` and `run_js` whose agent judges the
-//! call against the transcript that led to it, through `history`.
+//! call against the transcript that led to it, through `History`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -20,8 +20,8 @@ const HARNESS: &str = r##"
 provider main
 provider small
 world w {
-    profile sh "shell"
-    profile code "js" {
+    profile sh "Shell"
+    profile code "JavaScript" {
         binding {
             instance "w"
         }
@@ -29,17 +29,18 @@ world w {
 }
 instance w "w"
 world judge {
-    profile log "history"
+    profile log "History"
 }
 instance judge "judge"
 
 export {
-    profile coder "patch:coder"
-    profile judge "patch:judge"
-    profile classify "patch:classify"
+    profile coder "patch:coder" { passing w "w" }
+    profile judge "patch:judge" { passing judge "judge" }
+    profile classify "patch:classify" { passing judge "judge" }
 }
 
 patch coder {
+    input w "w"
     hook start {
         param message "string"
         out "coder"
@@ -55,6 +56,7 @@ patch coder {
     }
 }
 patch judge {
+    input judge "judge"
     hook start {
         param tool "string"
         out "judge"
@@ -79,6 +81,7 @@ patch judge {
     }
 }
 patch classify {
+    input judge "judge"
     hook start {
         param world "string"
         param interface "string"
@@ -219,9 +222,10 @@ async fn run(
     message: &str,
     session: Option<SessionId>,
 ) -> String {
-    let outcome = ivcore::spawn(None)
+    let export = linked.runtime.instantiate(&ivcore::spawn(None));
+    let outcome = export
         .call(
-            &linked.runtime.exports.profiles()["coder"],
+            "coder",
             START,
             json!({"message": message}),
             CallOptions {

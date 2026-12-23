@@ -22,11 +22,12 @@ use serde_json::{Value, json};
 use crate::Services;
 use crate::facilitator::{Facilitator, FacilitatorParts, IMAGES, REPLY};
 use crate::image::{Capability, Reason, Requirement};
-use crate::interface::{Interface, ProfileError, ToolSpec};
-use crate::link::LinkContext;
+use crate::interface::{Interface, Linked, ProfileError, ProfileSpec, ToolSpec};
+use crate::link::{LinkContext, LinkedWorld};
 use crate::template::Template;
 use crate::text::{Parameters, ProviderPath, Text};
-use crate::world::{DuplicateTool, ToolProfile, World};
+use crate::tools::patch::Agents;
+use crate::world::{DuplicateTool, World};
 
 /// The hook every agent is entered through.
 pub const START: &str = "start";
@@ -403,28 +404,114 @@ pub(crate) fn facilitator(
             })?,
         });
     }
-    let mut profiles: Vec<ToolProfile> = Vec::new();
-    if let Some(name) = &args.instance {
-        let world = ctx
+    let linked = match &args.instance {
+        Some(name) => ctx
             .instances
             .get(name)
-            .ok_or_else(|| AgentError::UnknownInstance(name.clone()))?;
-        for linked in world.profiles.values() {
-            profiles.push(linked.instantiate(path)?);
-        }
+            .cloned()
+            .ok_or_else(|| AgentError::UnknownInstance(name.clone()))?,
+        None => LinkedWorld::default(),
+    };
+    let unbound = Unbound {
+        agent: args.agent,
+        provider: binding.provider.clone(),
+        path: path.clone(),
+        system: system.clone(),
+        exits,
+        max_turns: args.max_turns,
+        images: binding.capabilities.contains(&Capability::Image),
+        services: ctx.services.clone(),
+    };
+    if !linked.slot {
+        return Ok(Arc::new(unbound.bind(linked.profiles.values())?));
     }
-    let world = World { profiles };
-    let facilitator = Facilitator::new(
-        FacilitatorParts {
-            agent: &args.agent,
-            provider: binding.provider.clone(),
-            system,
-            world: &world,
-            exits,
-            max_turns: args.max_turns,
-            images: binding.capabilities.contains(&Capability::Image),
-        },
-        ctx.services.clone(),
-    )?;
-    Ok(Arc::new(facilitator))
+    // Whatever it's passed fits the slot's type, so binding the type finds
+    // what's wrong now, but for a profile it leaves without a binding.
+    let complete = |linked: &&Linked| linked.spec().check().is_ok();
+    let declared = unbound.bind(linked.profiles.values().filter(complete))?;
+    Ok(Arc::new(SlotFacilitator {
+        signature: declared.signature(),
+        unbound,
+        slot: args.instance.expect("only a named instance is a slot"),
+        profiles: linked
+            .profiles
+            .values()
+            .map(|linked| linked.spec().clone())
+            .collect(),
+        agents: ctx.agents.clone(),
+    }))
+}
+
+/// A facilitator but its world, its text resolved for its provider.
+struct Unbound {
+    agent: String,
+    provider: Arc<dyn Provider>,
+    path: ProviderPath,
+    system: String,
+    exits: Vec<ToolDefinition>,
+    max_turns: Option<usize>,
+    images: bool,
+    services: Services,
+}
+
+impl Unbound {
+    fn bind<'l>(
+        &self,
+        profiles: impl Iterator<Item = &'l Linked>,
+    ) -> Result<Facilitator, AgentError> {
+        let world = World {
+            profiles: profiles
+                .map(|linked| linked.instantiate(&self.path))
+                .collect::<Result<_, _>>()?,
+        };
+        Facilitator::new(
+            FacilitatorParts {
+                agent: &self.agent,
+                provider: self.provider.clone(),
+                system: &self.system,
+                world: &world,
+                exits: self.exits.clone(),
+                max_turns: self.max_turns,
+                images: self.images,
+            },
+            self.services.clone(),
+        )
+    }
+}
+
+/// A facilitator whose world is whatever instance its patch is passed as
+/// `slot`, seen as the slot's type declares it.
+struct SlotFacilitator {
+    signature: Signature,
+    unbound: Unbound,
+    slot: String,
+    /// The type's profiles.
+    profiles: Vec<ProfileSpec>,
+    agents: Arc<Agents>,
+}
+
+#[async_trait]
+impl Intrinsic for SlotFacilitator {
+    fn signature(&self) -> Signature {
+        self.signature.clone()
+    }
+
+    async fn run(&self, ctx: ActionContext, input: Value) -> anyhow::Result<Vec<Emission>> {
+        // Held while the agent runs.
+        let passed = self.agents.slot(ctx.root, &self.slot)?;
+        let pinned = passed.pinned()?;
+        let mut profiles = Vec::with_capacity(self.profiles.len());
+        for declared in &self.profiles {
+            let linked = pinned.profiles.get(&declared.name).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "the instance passed as `{}` has no profile `{}`",
+                    self.slot,
+                    declared.name
+                )
+            })?;
+            profiles.push(linked.narrowed(declared)?);
+        }
+        let facilitator = self.unbound.bind(profiles.iter())?;
+        facilitator.run(ctx, input).await
+    }
 }

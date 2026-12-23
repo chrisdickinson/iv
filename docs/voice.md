@@ -13,7 +13,7 @@ just voice
 ```
 
 That builds `utils/iv-voice`, a small Swift MCP server, into
-`target/iv-voice`, where runner.kdl's `implement voice` finds it. The first
+`target/iv-voice`, where runner.kdl's `implement Voice` finds it. The first
 time it listens, macOS asks to let your terminal use the microphone; allow it
 in System Settings → Privacy & Security → Microphone if you missed the prompt.
 The first transcription in a language may download its speech model.
@@ -26,11 +26,11 @@ The first transcription in a language may download its speech model.
   other tool, `stop`, is called. A `transcribe` that's cancelled
   (`notifications/cancelled`, which iv sends when a call is cancelled) stops
   recording and answers nothing.
-- iv.kdl's `voice` interface (from `ivcli import voice`) and world expose
-  them. The `voice` patch calls `transcribe`; `voice_stop` calls `stop`.
+- iv.kdl's `Voice` interface (from `ivcli import Voice`) and world expose
+  them. The `voice` patch calls `transcribe`; `voice-stop` calls `stop`.
 - runner.kdl's `trigger voice` binds `voice` to Alt+V and `/voice`, `into
-  "input"`, with `finish "voice_stop"`: firing the trigger while its call
-  runs calls `voice_stop` instead. Esc cancels the call. A failure
+  "input"`, with `finish "voice-stop"`: firing the trigger while its call
+  runs calls `voice-stop` instead. Esc cancels the call. A failure
   (`failed`) shows in the transcript.
 
 `iv-voice listen` records and prints once; `iv-voice file <path>` transcribes
@@ -42,7 +42,7 @@ say -o /tmp/hello.aiff "hello from iv"
 ```
 
 ```kdl
-implement voice {
+implement Voice {
     command "target/iv-voice"
     env IV_VOICE_FILE="/tmp/hello.aiff"
 }
