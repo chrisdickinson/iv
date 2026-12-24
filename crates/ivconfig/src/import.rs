@@ -11,9 +11,11 @@
 //! Updating keeps what iv adds to a tool: its leading comments, its
 //! `instructions`, and its description's provider variants. The server's
 //! text replaces the description's fallback, and its schemas replace the
-//! params and `returns`. Tools the server no longer offers are removed, and
-//! the interface's other children (`binding`, `config`, `instructions`) are
-//! left alone.
+//! params and `returns`. Only the tools the interface lists are updated: the
+//! others the server offers are noted, and added when asked for by name, so
+//! deleting a tool from the interface is how iv does without it. Tools the
+//! server no longer offers are removed, and the interface's other children
+//! (`binding`, `config`, `instructions`) are left alone.
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -46,24 +48,28 @@ pub struct Import {
 }
 
 /// Writes interface `name`, for `offers`, into `text`, the iv.kdl at
-/// `path`. `origin` describes the server, for a new interface's comment.
+/// `path`. `origin` describes the server, for a new interface's comment. The
+/// interface gets the tools it already lists and those in `add`; with
+/// neither, every tool offered. Fails if the server doesn't offer one of
+/// `add`.
 pub fn import(
     text: &str,
     path: &Path,
     name: &str,
     origin: &str,
     offers: &[Offer],
+    add: &[String],
 ) -> Result<Import, ConfigError> {
-    let mut doc = parse::document(text, path)?;
-    let mut notes = Vec::new();
-    let mut tools = Vec::new();
-    for offer in offers {
-        match tool(offer, &mut notes) {
-            Some(tool) => tools.push((offer, tool)),
-            None => continue,
-        }
+    if let Some(unknown) = add
+        .iter()
+        .find(|tool| !offers.iter().any(|offer| offer.name == **tool))
+    {
+        return Err(ConfigError::Parse {
+            path: path.to_owned(),
+            message: format!("{origin} offers no tool `{unknown}`"),
+        });
     }
-
+    let mut doc = parse::document(text, path)?;
     let existing = doc.nodes().iter().position(|node| {
         node.name().value() == "interface"
             && node
@@ -73,6 +79,36 @@ pub fn import(
                 == Some(name)
     });
     let created = existing.is_none();
+    let listed: Vec<&str> = existing
+        .and_then(|index| doc.nodes()[index].children())
+        .into_iter()
+        .flat_map(KdlDocument::nodes)
+        .filter(|child| child.name().value() == "tool")
+        .filter_map(tool_name)
+        .collect();
+    let every = listed.is_empty() && add.is_empty();
+    let (wanted, others): (Vec<&Offer>, Vec<&Offer>) = offers.iter().partition(|offer| {
+        every || listed.contains(&offer.name.as_str()) || add.contains(&offer.name)
+    });
+    let mut notes = Vec::new();
+    let mut tools = Vec::new();
+    for offer in wanted {
+        match tool(offer, &mut notes) {
+            Some(tool) => tools.push((offer, tool)),
+            None => continue,
+        }
+    }
+    if !others.is_empty() {
+        notes.push(format!(
+            "not imported: {}; add one with `--tool <name>`",
+            others
+                .iter()
+                .map(|offer| format!("`{}`", offer.name))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+
     let interface = match existing {
         Some(index) => {
             let node = &mut doc.nodes_mut()[index];
@@ -128,6 +164,15 @@ pub fn import(
 /// it already had.
 fn update(node: &mut KdlNode, tools: &[(&Offer, String)], notes: &mut Vec<String>) {
     let children = node.ensure_children();
+    // The line break after `{` belongs to the first child, whichever that is.
+    if let Some(format) = children
+        .nodes_mut()
+        .first_mut()
+        .and_then(KdlNode::format_mut)
+        && let Some(rest) = format.leading.strip_prefix('\n')
+    {
+        format.leading = rest.to_owned();
+    }
     let mut old: Vec<KdlNode> = Vec::new();
     children.nodes_mut().retain(|child| {
         if child.name().value() == "tool" {
@@ -150,6 +195,13 @@ fn update(node: &mut KdlNode, tools: &[(&Offer, String)], notes: &mut Vec<String
             keep_additions(previous, &mut tool);
         }
         children.nodes_mut().push(tool);
+    }
+    if let Some(format) = children
+        .nodes_mut()
+        .first_mut()
+        .and_then(KdlNode::format_mut)
+    {
+        format.leading.insert(0, '\n');
     }
     for previous in &old {
         if let Some(name) = tool_name(previous)
@@ -220,8 +272,7 @@ fn verify(rendered: &str, path: &Path, name: &str, offers: &[Offer]) -> Result<(
             })
         })
         .collect();
-    let spec: Vec<_> = interface.tools.iter().collect();
-    satisfies(&spec, &provided).map_err(|mismatches| ConfigError::Parse {
+    satisfies(&interface.tools, &provided).map_err(|mismatches| ConfigError::Parse {
         path: path.to_owned(),
         message: format!(
             "the server doesn't satisfy the imported interface `{name}`: {}",
@@ -699,7 +750,7 @@ mod tests {
     fn test_import_appends_new_interface() {
         let path = Path::new("iv.kdl");
         let before = "provider main\n\n// Agents.\npatch a {\n    hook start\n    agent a {\n        provider \"main\"\n    }\n}\n";
-        let imported = import(before, path, "issues", "mcp `x`", &offers()).unwrap();
+        let imported = import(before, path, "issues", "mcp `x`", &offers(), &[]).unwrap();
         assert!(imported.created);
         assert_eq!(imported.tools, 3);
         assert_eq!(
@@ -801,7 +852,7 @@ patch a {
     }
 }
 "#;
-        let imported = import(before, path, "issues", "mcp `x`", &offers()).unwrap();
+        let imported = import(before, path, "issues", "mcp `x`", &offers(), &[]).unwrap();
         assert!(!imported.created);
         assert!(
             imported
@@ -842,7 +893,60 @@ patch a {
         Config::parse(after, path).unwrap();
 
         // Importing again changes nothing.
-        let again = import(after, path, "issues", "mcp `x`", &offers()).unwrap();
+        let again = import(after, path, "issues", "mcp `x`", &offers(), &[]).unwrap();
         assert_eq!(&again.text, after);
+    }
+
+    #[test]
+    fn test_import_keeps_to_the_tools_listed() {
+        let path = Path::new("iv.kdl");
+        let import = |text: &str, add: &[&str]| {
+            let add: Vec<String> = add.iter().map(|&tool| tool.to_owned()).collect();
+            super::import(text, path, "issues", "mcp `x`", &offers(), &add)
+        };
+        let tools = |text: &str| -> Vec<String> {
+            Config::parse(text, path).unwrap().interfaces["issues"]
+                .tools
+                .iter()
+                .map(|tool| tool.name.clone())
+                .collect()
+        };
+
+        // A new interface may start with only some.
+        let one = import("", &["search"]).unwrap();
+        assert_eq!(tools(&one.text), ["search"]);
+        assert_eq!(
+            one.notes,
+            ["not imported: `get-issue`, `close`, `raw`; add one with `--tool <name>`"]
+        );
+
+        // What it doesn't list stays out, until it's asked for.
+        let again = import(&one.text, &[]).unwrap();
+        assert_eq!(again.text, one.text);
+        assert_eq!(again.notes, one.notes);
+        let two = import(&one.text, &["close"]).unwrap();
+        assert_eq!(tools(&two.text), ["search", "close"]);
+
+        // One the server lists before those already there goes first.
+        let first = import(&one.text, &["get-issue"]).unwrap();
+        assert_eq!(tools(&first.text), ["get-issue", "search"]);
+        assert!(
+            first
+                .text
+                .contains("interface issues {\n    tool get-issue {"),
+            "{}",
+            first.text
+        );
+        assert!(
+            first.text.contains("    }\n    tool search {"),
+            "{}",
+            first.text
+        );
+
+        let error = import(&one.text, &["nope"]).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "parsing `iv.kdl`: mcp `x` offers no tool `nope`"
+        );
     }
 }

@@ -43,8 +43,7 @@ pub use image::{
     Reason, Requirement, Runtime, Slot,
 };
 pub use interface::{
-    Factory, Interface, Linked, Mismatch, ProfileError, ProfileSpec, Provided, Rename, Selection,
-    ToolSpec,
+    Factory, Interface, Linked, Mismatch, ProfileError, ProfileSpec, Provided, Rename, ToolSpec,
 };
 pub use link::{
     IntrinsicFactory, LinkContext, LinkedWorld, ProviderBinding, Registry, WorldContext,

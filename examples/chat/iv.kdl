@@ -9,9 +9,7 @@ provider main
 
 world Garden {
     profile time
-    profile notes "Filesystem" {
-        only "list_dir" "read_file" "search"
-    }
+    profile notes "ReadFs"
 }
 
 input garden "Garden"

@@ -104,6 +104,11 @@ enum Command {
         /// default.
         #[arg(long)]
         interface: Option<String>,
+        /// Adds this tool; may be given more than once. Otherwise an
+        /// interface that lists tools keeps to those, and one that doesn't
+        /// gets every tool the server offers.
+        #[arg(long = "tool")]
+        tools: Vec<String>,
         /// Prints the interface instead of writing it.
         #[arg(long)]
         dry_run: bool,
@@ -139,6 +144,7 @@ async fn main() -> anyhow::Result<()> {
     if let Command::Import {
         name,
         interface,
+        tools,
         dry_run,
     } = &command
     {
@@ -147,7 +153,7 @@ async fn main() -> anyhow::Result<()> {
         let interface = interface
             .as_deref()
             .unwrap_or_else(|| name.rsplit('/').next().unwrap_or(name));
-        return import(&runner, &cli.config, name, interface, *dry_run).await;
+        return import(&runner, &cli.config, name, interface, tools, *dry_run).await;
     }
     let image = match &cli.image {
         Some(path) => {
@@ -371,6 +377,7 @@ async fn import(
     config: &std::path::Path,
     name: &str,
     interface: &str,
+    tools: &[String],
     dry_run: bool,
 ) -> anyhow::Result<()> {
     let transport = runner
@@ -387,7 +394,7 @@ async fn import(
         .with_context(|| format!("listing the tools of {origin}"))?;
     let text = std::fs::read_to_string(config)
         .with_context(|| format!("reading `{}`", config.display()))?;
-    let imported = ivconfig::import(&text, config, interface, &origin, &offers)?;
+    let imported = ivconfig::import(&text, config, interface, &origin, &offers, tools)?;
     for note in &imported.notes {
         eprintln!("{note}");
     }

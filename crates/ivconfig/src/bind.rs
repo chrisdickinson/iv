@@ -3,13 +3,12 @@
 //!
 //! A slot's type is a world, taken structurally: any instance whose world
 //! has the type's profiles fits it. Fitting is strict for now: a profile's
-//! interface must be the same one, it must select every tool the type's
-//! does, and it must have the type's binding if the type gives one. Its
-//! tools' names don't matter, as whoever is passed the instance sees the
-//! type's.
+//! interface must be the same one, and it must have the type's binding if the
+//! type gives one. Its tools' names don't matter, as whoever is passed the
+//! instance sees the type's.
 
 use indexmap::IndexMap;
-use ivagent::{ImageInstance, InstanceOwner, Interface, PATCH_INTERFACE, ProfileSpec};
+use ivagent::{ImageInstance, InstanceOwner, Interface, PATCH_INTERFACE};
 use serde_json::{Value, json};
 
 use crate::{Config, World};
@@ -157,10 +156,6 @@ pub(crate) fn fits(passed: &World, declared: &World) -> Result<(), String> {
                 "its profile `{name}` is `{wants}`, but defined differently"
             ));
         }
-        let selected = names(has);
-        if let Some(tool) = names(wanted).iter().find(|tool| !selected.contains(tool)) {
-            return Err(format!("its profile `{name}` doesn't select `{tool}`"));
-        }
         if !is_empty(&wanted.binding) && has.binding != wanted.binding {
             return Err(format!(
                 "its profile `{name}` is bound to {}, not {}",
@@ -169,13 +164,6 @@ pub(crate) fn fits(passed: &World, declared: &World) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-fn names(profile: &ProfileSpec) -> Vec<&str> {
-    profile
-        .select()
-        .map(|tools| tools.iter().map(|tool| tool.name.as_str()).collect())
-        .unwrap_or_default()
 }
 
 fn is_empty(binding: &Value) -> bool {

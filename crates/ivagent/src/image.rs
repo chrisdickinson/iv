@@ -24,7 +24,7 @@ use crate::agent::embedded;
 use crate::attach::Remote;
 use crate::call::{ERROR, SUCCESS};
 use crate::export::{ExportInstance, ExportWorld};
-use crate::interface::{Interface, Linked, ProfileError, ProfileSpec, Rename, Selection};
+use crate::interface::{Interface, Linked, ProfileError, ProfileSpec, Rename};
 use crate::link::{LinkContext, LinkedWorld, ProviderBinding, Registry};
 use crate::middleware::{Layer, LayerKind, Site, Stack, fit, intercept_input};
 use crate::mint::{
@@ -35,7 +35,7 @@ use crate::tools::patch::{Agents, Shared};
 use crate::world::ToolImpl;
 
 /// The image format this build writes and reads.
-pub const FORMAT: u32 = 10;
+pub const FORMAT: u32 = 11;
 
 // MARK: Provider slots
 
@@ -298,14 +298,12 @@ impl InstanceOwner {
     }
 }
 
-/// A profile in an image: its interface, by name, what it selects, its
-/// binding, and how its world renames its tools. Its configuration is the
-/// runner's, supplied at link.
+/// A profile in an image: its interface, by name, its binding, and how
+/// its world renames its tools. Its configuration is the runner's, supplied
+/// at link.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ImageProfile {
     pub interface: String,
-    #[serde(default)]
-    pub selection: Selection,
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub binding: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -339,7 +337,6 @@ impl ImageProfile {
     pub fn new(spec: &ProfileSpec, by: Implementer) -> Self {
         Self {
             interface: spec.interface.name.clone(),
-            selection: spec.selection.clone(),
             binding: spec.binding.clone(),
             rename: spec.rename.clone(),
             by,
@@ -351,7 +348,6 @@ impl ImageProfile {
         ProfileSpec {
             name: name.to_owned(),
             interface: interface.clone(),
-            selection: self.selection.clone(),
             binding: self.binding.clone(),
             config,
             rename: self.rename.clone(),
@@ -1114,7 +1110,7 @@ impl InstanceLinker<'_> {
         };
         let linked = match linked {
             Some(linked) => linked,
-            None => Linked::dispatch(&spec, |tool, _| resolve(tool)).map_err(failed)?,
+            None => Linked::dispatch(&spec, |tool, _| resolve(tool)),
         };
         let mut resolved = linked.clone();
         resolved.resolve_with(|tool, _, _| resolve(tool));
@@ -1152,7 +1148,7 @@ impl InstanceLinker<'_> {
         };
         let mut profiles = IndexMap::new();
         for (name, profile) in &definition.profiles {
-            let linked = self.interface(world, name, profile).and_then(|interface| {
+            let linked = self.interface(world, name, profile).map(|interface| {
                 let spec = profile.spec(name, interface, json!({}));
                 Linked::dispatch(&spec, |tool, caller| {
                     Arc::new(SlotTool {
@@ -1162,10 +1158,6 @@ impl InstanceLinker<'_> {
                         caller,
                         agents: self.agents.clone(),
                     })
-                })
-                .map_err(|source| LinkProblem::Profile {
-                    instance: slot.to_owned(),
-                    source: Box::new(source),
                 })
             });
             match linked {

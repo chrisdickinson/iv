@@ -273,7 +273,7 @@ The link-time half of a **Tool Profile**'s parameters: values a **Runner**
 supplies in `runner.kdl` (`instance <name> { profile <name> { } }`), per
 **Instance**, checked against the
 **Interface**'s config schema when it **Link**s the **Image**. They describe
-where the harness runs, such as the directory a `Filesystem` profile is confined to.
+where the harness runs, such as the directory a `ReadFs` profile is confined to.
 Text can't substitute them. An interface declares each key as either
 **Binding** or configuration, never both, and its implementation receives
 the two as one object.
@@ -891,11 +891,11 @@ declined it, or the tool implementation may have failed.
 
 A set of tools provided as a bundle, usually sharing a single **Substrate**. A
 profile belongs to a **World**. It names an **Interface** (by default, the
-interface named like the profile), selects some or all of its tools, gives its
-**Binding**, and may rename its tools (`as "deps_*"`, or `as "ask"` for a
+interface named like the profile), has all of its tools, gives its
+**Binding**, and may rename them (`as "deps_*"`, or `as "ask"` for a
 single tool); the **Runner** supplies its **Configuration** for each
-**Instance** of its world. Its
-implementation builds only the selected tools. A profile of a patch's
+**Instance** of its world. Tools to be granted apart belong in **Interface**s
+of their own, as `ReadFs` and `WriteFs` do. A profile of a patch's
 interface (`profile researcher "patch:researcher"`) makes the patch's
 agents subagents.
 

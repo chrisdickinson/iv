@@ -56,7 +56,7 @@ pub struct Interface {
 pub struct ToolSpec {
     pub name: String,
     pub description: Text<Template>,
-    /// Instructions included only when a profile selects the tool.
+    /// Instructions for the tool, which follow the interface's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<Text<Template>>,
     pub parameters: Parameters,
@@ -70,23 +70,12 @@ fn is_any(schema: &Schema) -> bool {
     *schema == Schema::any()
 }
 
-/// Which of an interface's tools a profile uses.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Selection {
-    #[default]
-    All,
-    Only(Vec<String>),
-    Except(Vec<String>),
-}
-
-/// An interface, a selection of its tools, its binding, and the runner's
-/// configuration for it.
+/// An interface, its binding, and the runner's configuration for it. A
+/// profile has every tool of its interface.
 #[derive(Clone, Debug)]
 pub struct ProfileSpec {
     pub name: String,
     pub interface: Arc<Interface>,
-    pub selection: Selection,
     /// Given by the harness and baked into the image.
     pub binding: Value,
     /// Supplied by the runner at link time; an empty object until then.
@@ -102,43 +91,17 @@ impl Interface {
 }
 
 impl ProfileSpec {
-    /// Returns the interface's tools the profile selects, in the interface's
-    /// order. Fails if the selection names a tool the interface lacks. The
-    /// binding isn't checked: a world that's only a type may leave it out.
-    pub fn select(&self) -> Result<Vec<&ToolSpec>, ProfileError> {
-        let names = match &self.selection {
-            Selection::All => &[][..],
-            Selection::Only(names) | Selection::Except(names) => names.as_slice(),
-        };
-        if let Some(unknown) = names
-            .iter()
-            .find(|name| self.interface.tool(name).is_none())
-        {
-            return Err(ProfileError::UnknownTool {
-                profile: self.name.clone(),
-                interface: self.interface.name.clone(),
-                tool: unknown.clone(),
-            });
-        }
-        Ok(self
-            .interface
-            .tools
-            .iter()
-            .filter(|tool| match &self.selection {
-                Selection::All => true,
-                Selection::Only(names) => names.contains(&tool.name),
-                Selection::Except(names) => !names.contains(&tool.name),
-            })
-            .collect())
+    /// Returns the profile's tools: its interface's, in order.
+    pub fn tools(&self) -> &[ToolSpec] {
+        &self.interface.tools
     }
 
-    /// Returns the tools [`ProfileSpec::select`] does, for a profile that's
-    /// to be implemented. Fails too if the binding doesn't conform to the
-    /// interface's binding schema, or if the profile's text can't be
-    /// rendered. The configuration isn't checked: it's the runner's, so
+    /// Checks a profile that's to be implemented: that the binding conforms
+    /// to the interface's binding schema, and that the profile's text
+    /// renders. A world that's only a type may leave the binding out. The
+    /// configuration isn't checked: it's the runner's, so
     /// [`ProfileSpec::check_config`] checks it at link.
-    pub fn check(&self) -> Result<Vec<&ToolSpec>, ProfileError> {
-        let selected = self.select()?;
+    pub fn check(&self) -> Result<(), ProfileError> {
         if let Some(schema) = &self.interface.binding {
             schema
                 .validate(&self.binding)
@@ -148,13 +111,13 @@ impl ProfileSpec {
                     source,
                 })?;
         }
-        let renderer = Renderer::new(self, &selected);
-        for (text, what) in texts(&self.interface, &selected) {
+        let renderer = Renderer::new(self);
+        for (text, what) in texts(&self.interface) {
             for template in text.values() {
                 renderer.render(template, &what)?;
             }
         }
-        Ok(selected)
+        Ok(())
     }
 
     /// Checks the runner's configuration against the interface's config
@@ -253,7 +216,7 @@ impl<'de> Deserialize<'de> for Rename {
 /// What a factory is asked to build.
 #[derive(Clone, Copy, Debug)]
 pub struct Request<'a> {
-    /// The selected tools, by their names in the interface.
+    /// The interface's tools, by name.
     pub tools: &'a [&'a str],
     /// The profile's binding and the runner's configuration, as one object.
     pub config: &'a Value,
@@ -326,10 +289,14 @@ impl Linked {
         profile: &ProfileSpec,
         base: &Path,
     ) -> Result<Self, ProfileError> {
-        let selected = profile.check()?;
+        profile.check()?;
         profile.check_config()?;
         let interface = &profile.interface;
-        let names: Vec<&str> = selected.iter().map(|tool| tool.name.as_str()).collect();
+        let names: Vec<&str> = profile
+            .tools()
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect();
         let settings = profile.settings();
         let provided = factory
             .provide(&Request {
@@ -350,7 +317,7 @@ impl Linked {
                 returns: &tool.returns,
             })
             .collect();
-        satisfies(&selected, &accepted).map_err(|mismatches| ProfileError::Unsatisfied {
+        satisfies(profile.tools(), &accepted).map_err(|mismatches| ProfileError::Unsatisfied {
             profile: profile.name.clone(),
             interface: interface.name.clone(),
             mismatches,
@@ -364,7 +331,7 @@ impl Linked {
             .map(|name| {
                 implementations
                     .shift_remove(*name)
-                    .expect("satisfaction checks every selected tool is provided")
+                    .expect("satisfaction checks every tool is provided")
             })
             .collect();
         Ok(Self {
@@ -378,15 +345,16 @@ impl Linked {
     /// Links `profile` to `remote`, whose tools are checked against the
     /// interface when attached rather than now.
     pub fn remote(remote: Arc<dyn Remote>, profile: &ProfileSpec) -> Result<Self, ProfileError> {
-        let selected = profile.check()?;
+        profile.check()?;
         profile.check_config()?;
         let attachment = Arc::new(Attachment::new(
             profile.name.clone(),
             profile.interface.name.clone(),
-            selected.iter().copied().cloned().collect(),
+            profile.tools().to_vec(),
             remote,
         ));
-        let implementations: Vec<_> = selected
+        let implementations: Vec<_> = profile
+            .tools()
             .iter()
             .map(|tool| {
                 Arc::new(RemoteTool {
@@ -409,7 +377,7 @@ impl Linked {
 /// A way a factory's tools fall short of the tools they implement.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Mismatch {
-    /// A selected tool the factory didn't provide.
+    /// A tool the factory didn't provide.
     Missing { tool: String },
     /// A parameter whose spec allows arguments the implementation rejects.
     Parameter {
@@ -529,7 +497,10 @@ pub struct Implemented<'a> {
 /// Checks that `provided` implements every tool in `spec`, each accepting
 /// every argument its spec allows and returning only what its spec returns.
 /// Returns every mismatch found.
-pub fn satisfies(spec: &[&ToolSpec], provided: &[Implemented<'_>]) -> Result<(), Vec<Mismatch>> {
+pub fn satisfies<'s>(
+    spec: impl IntoIterator<Item = &'s ToolSpec>,
+    provided: &[Implemented<'_>],
+) -> Result<(), Vec<Mismatch>> {
     let mut mismatches = Vec::new();
     for tool in spec {
         match provided.iter().find(|offer| offer.name == tool.name) {
@@ -613,7 +584,7 @@ fn diagnose(tool: &str, spec: &Schema, accepted: &Schema) -> Vec<Mismatch> {
 #[derive(Clone)]
 pub struct Linked {
     profile: ProfileSpec,
-    /// One per selected tool, in the interface's order.
+    /// One per tool, in the interface's order.
     implementations: Vec<Arc<dyn ToolImpl>>,
     /// The same tools as agents' models call them: middleware may differ by
     /// caller.
@@ -631,65 +602,54 @@ impl fmt::Debug for Linked {
 }
 
 impl Linked {
-    /// Returns the selected tool named `tool` in the interface, before any
-    /// renaming, with its implementation.
+    /// Returns the tool named `tool` in the interface, before any renaming,
+    /// with its implementation.
     pub fn tool(&self, tool: &str) -> Option<(&ToolSpec, &Arc<dyn ToolImpl>)> {
-        let selected = self.profile.select().ok()?;
-        let index = selected.iter().position(|spec| spec.name == tool)?;
-        Some((selected[index], &self.implementations[index]))
+        let index = self.index(tool)?;
+        Some((&self.profile.tools()[index], &self.implementations[index]))
     }
 
-    /// Links `profile` to what `implement` makes of each tool it selects,
-    /// for each caller. It's not checked against anything: what it calls was
+    fn index(&self, tool: &str) -> Option<usize> {
+        self.profile
+            .tools()
+            .iter()
+            .position(|spec| spec.name == tool)
+    }
+
+    /// Links `profile` to what `implement` makes of each of its tools, for
+    /// each caller. It's not checked against anything: what it calls was
     /// linked, and checked, elsewhere.
     pub(crate) fn dispatch(
         profile: &ProfileSpec,
         implement: impl Fn(&str, Caller) -> Arc<dyn ToolImpl>,
-    ) -> Result<Self, ProfileError> {
-        let selected = profile.select()?;
+    ) -> Self {
         let tools = |caller| {
-            selected
+            profile
+                .tools()
                 .iter()
                 .map(|tool| implement(&tool.name, caller))
                 .collect()
         };
-        Ok(Self {
+        Self {
             profile: profile.clone(),
             implementations: tools(Caller::Patch),
             for_agents: tools(Caller::Agent),
             attachment: None,
-        })
+        }
     }
 
-    /// Returns the profile as `declared`, a type it fits, shows it: with the
-    /// tools the type selects, under the names the type gives them, and this
-    /// profile's text and implementations.
-    pub(crate) fn narrowed(&self, declared: &ProfileSpec) -> Result<Self, ProfileError> {
-        let wanted: Vec<String> = declared
-            .select()?
-            .iter()
-            .map(|tool| tool.name.clone())
-            .collect();
-        let selected = self.profile.select()?;
-        let pick = |tools: &[Arc<dyn ToolImpl>]| {
-            selected
-                .iter()
-                .zip(tools)
-                .filter(|(tool, _)| wanted.contains(&tool.name))
-                .map(|(_, implementation)| implementation.clone())
-                .collect()
-        };
-        Ok(Self {
-            implementations: pick(&self.implementations),
-            for_agents: pick(&self.for_agents),
-            attachment: self.attachment.clone(),
+    /// Returns the profile as `declared`, a type it fits, shows it: under the
+    /// names the type gives its tools, with this profile's text and
+    /// implementations.
+    pub(crate) fn declared_as(&self, declared: &ProfileSpec) -> Self {
+        Self {
             profile: ProfileSpec {
                 name: declared.name.clone(),
-                selection: Selection::Only(wanted),
                 rename: declared.rename.clone(),
                 ..self.profile.clone()
             },
-        })
+            ..self.clone()
+        }
     }
 
     /// Returns the profile as configured.
@@ -703,11 +663,8 @@ impl Linked {
         &mut self,
         resolve: impl Fn(&str, Caller, Arc<dyn ToolImpl>) -> Arc<dyn ToolImpl>,
     ) {
-        let Ok(selected) = self.profile.select() else {
-            return;
-        };
-        let names: Vec<String> = selected.iter().map(|spec| spec.name.clone()).collect();
-        for (index, name) in names.iter().enumerate() {
+        for (index, spec) in self.profile.interface.tools.iter().enumerate() {
+            let name = &spec.name;
             let implementation = self.implementations[index].clone();
             self.implementations[index] = resolve(name, Caller::Patch, implementation.clone());
             self.for_agents[index] = resolve(name, Caller::Agent, implementation);
@@ -716,20 +673,16 @@ impl Linked {
 
     /// Returns tool `tool`'s implementation for `caller`.
     pub(crate) fn tool_for(&self, tool: &str, caller: Caller) -> Option<&Arc<dyn ToolImpl>> {
-        let selected = self.profile.select().ok()?;
-        let index = selected.iter().position(|spec| spec.name == tool)?;
+        let index = self.index(tool)?;
         Some(match caller {
             Caller::Agent => &self.for_agents[index],
             Caller::Patch | Caller::Factory => &self.implementations[index],
         })
     }
 
-    /// Returns the names of the tools the profile selects, before renaming.
-    pub fn selected(&self) -> Vec<&str> {
-        self.profile
-            .select()
-            .map(|selected| selected.iter().map(|spec| spec.name.as_str()).collect())
-            .unwrap_or_default()
+    /// Returns the names of the profile's tools, before renaming.
+    pub fn tool_names(&self) -> impl Iterator<Item = &str> {
+        self.profile.tools().iter().map(|spec| spec.name.as_str())
     }
 
     /// Wraps each of the profile's tools, a profile of `world` linked into
@@ -747,10 +700,7 @@ impl Linked {
         instance: &str,
         minted: Option<InstanceId>,
     ) {
-        let Ok(selected) = self.profile.select() else {
-            return;
-        };
-        for (index, spec) in selected.iter().enumerate() {
+        for (index, spec) in self.profile.interface.tools.iter().enumerate() {
             let site = Site {
                 world: world.to_owned(),
                 instance: instance.to_owned(),
@@ -776,8 +726,9 @@ impl Linked {
     /// with its tools renamed and the interface's text resolved for `path`
     /// and rendered for those names.
     pub fn instantiate(&self, path: &ProviderPath) -> Result<ToolProfile, ProfileError> {
-        let selected = self.profile.check()?;
-        let renderer = Renderer::new(&self.profile, &selected);
+        self.profile.check()?;
+        let specs = self.profile.tools();
+        let renderer = Renderer::new(&self.profile);
         let resolve = |text: &Text<Template>, what: &str| {
             let template = text.resolve(path).ok_or_else(|| ProfileError::NoVariant {
                 profile: self.profile.name.clone(),
@@ -791,7 +742,7 @@ impl Linked {
         if let Some(instructions) = &self.profile.interface.instructions {
             sections.push(resolve(instructions, "instructions")?);
         }
-        for tool in &selected {
+        for tool in specs {
             if let Some(instructions) = &tool.instructions {
                 sections.push(resolve(
                     instructions,
@@ -805,8 +756,8 @@ impl Linked {
             .filter(|section| !section.is_empty())
             .collect::<Vec<_>>()
             .join(" ");
-        let mut tools = Vec::with_capacity(selected.len());
-        for (spec, implementation) in selected.iter().zip(&self.for_agents) {
+        let mut tools = Vec::with_capacity(specs.len());
+        for (spec, implementation) in specs.iter().zip(&self.for_agents) {
             let parameters =
                 spec.parameters
                     .resolve(path)
@@ -836,17 +787,13 @@ impl Linked {
     }
 }
 
-/// Returns each text of `interface` that `selected` tools contribute, with
-/// what it is, for diagnostics.
-fn texts<'i>(
-    interface: &'i Interface,
-    selected: &[&'i ToolSpec],
-) -> Vec<(&'i Text<Template>, String)> {
+/// Returns each text of `interface`, with what it is, for diagnostics.
+fn texts(interface: &Interface) -> Vec<(&Text<Template>, String)> {
     let mut texts = Vec::new();
     if let Some(instructions) = &interface.instructions {
         texts.push((instructions, "instructions".to_owned()));
     }
-    for tool in selected {
+    for tool in &interface.tools {
         texts.push((
             &tool.description,
             format!("tool `{}` description", tool.name),
@@ -865,12 +812,13 @@ struct Renderer<'p> {
 }
 
 impl<'p> Renderer<'p> {
-    fn new(profile: &'p ProfileSpec, selected: &[&ToolSpec]) -> Self {
+    fn new(profile: &'p ProfileSpec) -> Self {
         let mut renderer = Self {
             profile,
             input: Value::Null,
         };
-        let names: serde_json::Map<String, Value> = selected
+        let names: serde_json::Map<String, Value> = profile
+            .tools()
             .iter()
             .map(|tool| (tool.name.clone(), Value::String(renderer.name(&tool.name))))
             .collect();
@@ -901,12 +849,6 @@ impl<'p> Renderer<'p> {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProfileError {
-    #[error("profile `{profile}` selects `{tool}`, which interface `{interface}` doesn't define")]
-    UnknownTool {
-        profile: String,
-        interface: String,
-        tool: String,
-    },
     #[error("profile `{profile}` has an invalid binding for interface `{interface}` {source}")]
     Binding {
         profile: String,
@@ -1004,7 +946,7 @@ mod tests {
             returns: Schema::any(),
             implementation: Arc::new(Noop),
         };
-        let mismatches = satisfies(&[&spec], &[implemented(&provided)]).unwrap_err();
+        let mismatches = satisfies([&spec], &[implemented(&provided)]).unwrap_err();
         let shown: Vec<String> = mismatches.iter().map(ToString::to_string).collect();
         assert_eq!(
             shown,
@@ -1029,7 +971,7 @@ mod tests {
             returns: Schema::any(),
         };
         assert_eq!(
-            satisfies(&[&spec], &[]),
+            satisfies([&spec], &[]),
             Err(vec![Mismatch::Missing {
                 tool: "now".to_owned()
             }])
@@ -1051,9 +993,9 @@ mod tests {
             returns: Schema::object([("now", Schema::string())]),
             implementation: Arc::new(Noop),
         };
-        assert_eq!(satisfies(&[&spec], &[implemented(&provided)]), Ok(()));
+        assert_eq!(satisfies([&spec], &[implemented(&provided)]), Ok(()));
         provided.returns = Schema::try_from(json!({"type": "object"})).unwrap();
-        let mismatches = satisfies(&[&spec], &[implemented(&provided)]).unwrap_err();
+        let mismatches = satisfies([&spec], &[implemented(&provided)]).unwrap_err();
         let shown: Vec<String> = mismatches.iter().map(ToString::to_string).collect();
         assert_eq!(shown.len(), 1);
         assert!(

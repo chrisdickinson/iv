@@ -143,7 +143,7 @@ the answer follows the arrow.
   - [ ] Interface text rendered from config (e.g. a root) still shows the host's
 - [x] Pass an instance to a patch, explicitly (#42): `input <name> "<world>"` declares it, and `passing <name> "<instance>"` fills it where a profile names the patch, or at a `call`. Nothing is ambient: a top-level instance is only a name to pass
 - [x] Prepare an instance from the file (#42): `instance { with "<world>/<profile>" <input> }` attaches a `Lifecycle`, run after the factory's `ready` and before its `dispose`; `with <world> <input>` attaches an extension, whose profiles are merged
-  - [ ] What fits is strict: the same interface, at least the type's tools, an equal binding if the type gives one. Consider an interface whose tools are a superset
+  - [ ] What fits is strict: the same interface, and an equal binding if the type gives one. Consider an interface whose tools are a superset
   - [ ] Split `with` into `extend` and `prepare`? (#45)
   - [ ] Configure an attachment, by a `binding` on its `with` node
   - [ ] Nested minting: an attachment's own containers inside its instance aren't tracked

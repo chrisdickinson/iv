@@ -95,8 +95,8 @@ pub struct Offer {
 pub struct Attachment {
     profile: String,
     interface: String,
-    /// The tools the profile selects, under their interface names.
-    selected: Vec<ToolSpec>,
+    /// The profile's tools, under their interface names.
+    tools: Vec<ToolSpec>,
     remote: Arc<dyn Remote>,
     scopes: Mutex<HashMap<Scope, Attached>>,
 }
@@ -113,7 +113,7 @@ impl fmt::Debug for Attachment {
 /// An attachment in one scope.
 struct Attached {
     connection: Arc<dyn Connection>,
-    /// Selected tools that no longer satisfy their spec, by name.
+    /// Tools that no longer satisfy their spec, by name.
     unsatisfied: HashMap<String, Vec<Mismatch>>,
 }
 
@@ -176,20 +176,20 @@ impl Attachment {
     pub(crate) fn new(
         profile: String,
         interface: String,
-        selected: Vec<ToolSpec>,
+        tools: Vec<ToolSpec>,
         remote: Arc<dyn Remote>,
     ) -> Self {
         Self {
             profile,
             interface,
-            selected,
+            tools,
             remote,
             scopes: Mutex::new(HashMap::new()),
         }
     }
 
     /// Attaches in `scope` unless already attached. A first attach fails if
-    /// any selected tool doesn't satisfy its spec. Once attached, changes are
+    /// any of the profile's tools doesn't satisfy its spec. Once attached, changes are
     /// checked again but fail only the affected tools' calls.
     pub async fn attach(&self, scope: &Scope) -> Result<(), AttachProblem> {
         let mut scopes = self.scopes.lock().await;
@@ -284,12 +284,12 @@ impl Attachment {
         Ok(&scopes[scope])
     }
 
-    /// Checks the selected tools against what the remote offers.
+    /// Checks the profile's tools against what the remote offers.
     fn check(&self, offers: &[Offer]) -> Vec<Mismatch> {
         let mut mismatches = Vec::new();
         let mut readable = Vec::new();
         let mut accepted = Vec::new();
-        for tool in &self.selected {
+        for tool in &self.tools {
             match offers.iter().find(|offer| offer.name == tool.name) {
                 Some(Offer {
                     parameters: Err(error),
@@ -318,7 +318,7 @@ impl Attachment {
                 None => readable.push(tool),
             }
         }
-        if let Err(found) = satisfies(&readable, &accepted) {
+        if let Err(found) = satisfies(readable, &accepted) {
             mismatches.extend(found);
         }
         mismatches

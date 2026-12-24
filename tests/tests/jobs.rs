@@ -204,7 +204,7 @@ fn test_background_applies_to_agents_only() {
         Some(Duration::from_secs(10))
     );
     assert_eq!(wrap(&site("Command"), Caller::Patch).yield_after(), None);
-    assert_eq!(wrap(&site("Filesystem"), Caller::Agent).yield_after(), None);
+    assert_eq!(wrap(&site("ReadFs"), Caller::Agent).yield_after(), None);
 }
 
 /// A tool that never yields on its own.

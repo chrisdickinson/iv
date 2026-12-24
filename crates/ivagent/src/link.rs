@@ -179,14 +179,15 @@ impl fmt::Debug for Registry {
 }
 
 impl Registry {
-    /// Returns a registry of the built-ins: the `Filesystem`, `Command`, `Shell`,
+    /// Returns a registry of the built-ins: the `ReadFs`, `WriteFs`, `Command`, `Shell`,
     /// `Neovim`, and `Time` profile factories, the `Middleware` and `History`
     /// world factories, and the [`RENDER`], [`FACILITATOR`],
     /// [`CALL`], and [`OBJECT`] intrinsics.
     pub fn builtin() -> Self {
         let mut registry = Self::default();
         registry
-            .register("Filesystem", tools::fs::provide)
+            .register("ReadFs", tools::fs::provide)
+            .register("WriteFs", tools::fs::provide)
             .register("Command", tools::command::provide)
             .register("Shell", tools::shell::provide)
             .register("Neovim", tools::nvim::provide)

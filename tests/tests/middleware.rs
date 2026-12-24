@@ -81,7 +81,7 @@ patch redirect {
             import { invocation, next } from "iv:middleware";
             export default () => {
                 const { world, interface: iface, tool, arguments: args } = invocation();
-                if (world !== "w" || iface !== "Filesystem" || tool !== "w/files/read_file") {
+                if (world !== "w" || iface !== "ReadFs" || tool !== "w/files/read_file") {
                     throw new Error(`intercepted ${world}/${iface}/${tool}`);
                 }
                 return next({ ...args, path: "other.txt" });
@@ -113,15 +113,11 @@ fn harness(exports: &[&str]) -> String {
 provider main
 provider small
 world w {{
-    profile files "Filesystem" {{
-        except "write_file" "edit_file" "delete_file"
-    }}
+    profile files "ReadFs"
 }}
 instance w "w"
 world approver {{
-    profile files "Filesystem" {{
-        except "write_file" "edit_file" "delete_file"
-    }}
+    profile files "ReadFs"
 }}
 instance approver "approver"
 
@@ -588,7 +584,7 @@ async fn test_a_script_truncates_what_agents_see() {
     let for_agents = Layer {
         only: Selector {
             caller: Some(Caller::Agent),
-            interface: Some("Filesystem".into()),
+            interface: Some("ReadFs".into()),
             ..Selector::default()
         },
         ..Layer::patch("truncate")

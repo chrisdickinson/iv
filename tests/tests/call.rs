@@ -16,15 +16,13 @@ use ivcore::{CallOptions, CallOutcome, Edge, IntrinsicRef, NodeSpec, PatchSpec, 
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
-/// Returns world `w` with a profile `files` of the `Filesystem` interface, rooted at
+/// Returns world `w` with a profile `files` of the `ReadFs` interface, rooted at
 /// `root` and read-only.
 fn world(root: &Path) -> IndexMap<String, LinkedWorld> {
     let config = Config::parse(
         r#"
 world w {
-    profile files "Filesystem" {
-        except "write_file" "edit_file" "delete_file"
-    }
+    profile files "ReadFs"
 }
 "#,
         Path::new("iv.kdl"),
@@ -158,11 +156,11 @@ async fn test_call_routes_failure_to_error() {
 }
 
 #[test]
-fn test_call_rejects_unselected_tool() {
+fn test_call_rejects_unknown_tool() {
     let error = link(&spec("write_file"), &world(Path::new("."))).unwrap_err();
     assert_eq!(
         error.to_string(),
-        "node `call` (`iv:call`): profile `files` doesn't select a tool `write_file`; it selects \
+        "node `call` (`iv:call`): profile `files` has no tool `write_file`; it has \
          `list_dir`, `read_file`, `search`"
     );
 }

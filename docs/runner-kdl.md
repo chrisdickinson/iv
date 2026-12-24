@@ -43,8 +43,10 @@ or reached over streamable HTTP:
 
 Its tools are checked against the interface when they
 [**Attach**](../taxonomy.md#attach). `ivcli import <interface>` writes an
-interface for the server's tools into iv.kdl; `ivcli login` authorizes ahead
-of a run.
+interface for the server's tools into iv.kdl. Run again, it updates the tools
+the interface lists and names the others the server offers, so a tool deleted
+from the interface stays out; `--tool <name>` adds one. `ivcli login`
+authorizes ahead of a run.
 
 ```kdl
 implement Voice {
@@ -126,7 +128,7 @@ of a world) and `interface=`, unset matching anything.
 ```kdl
 middleware {
     intercept "code/cargo" invoke="./approve"
-    intercept caller="agent" interface="Filesystem" invoke="./truncate"
+    intercept caller="agent" interface="ReadFs" invoke="./truncate"
     background interface="Shell" yield_secs=10
 }
 ```

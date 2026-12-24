@@ -10,9 +10,7 @@ export {
 provider main
 
 world Desk {
-    profile logs "Filesystem" {
-        only "list_dir" "read_file" "search"
-    }
+    profile logs "ReadFs"
     profile js "JavaScript" {
         binding { instance "desk" }
     }

@@ -1,6 +1,7 @@
-//! The `Filesystem` interface's implementation: a file system confined to one
-//! directory, the profile's substrate. It lists, reads, searches, writes,
-//! edits, and deletes files; a profile gets only the tools it selects.
+//! The `ReadFs` and `WriteFs` interfaces' implementation: a file system
+//! confined to one directory, the profile's substrate. `ReadFs` lists, reads
+//! and searches files; `WriteFs` writes, edits, and deletes them. Profiles of
+//! each with the same root share its files.
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -23,7 +24,7 @@ const MATCH_LIMIT: usize = 200;
 /// The longest matching line `search` returns, in characters.
 const LINE_LIMIT: usize = 240;
 
-/// The `Filesystem` interface's binding and configuration.
+/// Either interface's binding and configuration.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Settings {
