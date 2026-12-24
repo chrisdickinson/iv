@@ -509,7 +509,7 @@ impl Intrinsic for SlotFacilitator {
                     declared.name
                 )
             })?;
-            profiles.push(linked.narrowed(declared)?);
+            profiles.push(linked.declared_as(declared));
         }
         let facilitator = self.unbound.bind(profiles.iter())?;
         facilitator.run(ctx, input).await

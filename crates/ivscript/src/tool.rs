@@ -81,8 +81,7 @@ impl ToolImpl for ListModules {
         for (name, linked) in &world.profiles {
             let profile = linked.instantiate(&ProviderPath::default())?;
             let tools: Vec<Value> = linked
-                .selected()
-                .into_iter()
+                .tool_names()
                 .zip(&profile.tools)
                 .map(|(name, tool)| {
                     let mut entry = json!({

@@ -26,23 +26,24 @@ use tokio::sync::broadcast;
 const HARNESS: &str = r#"
 provider main
 world files {
-    profile files "Filesystem" {
-        except "edit_file" "delete_file"
-    }
+    profile files "ReadFs"
+}
+world writable {
+    profile files "ReadFs"
+    profile edits "WriteFs"
 }
 world notes {
     input fs "files"
     profile notes "patch:notes" { passing fs "fs" }
 }
 world setup {
-    input fs "files"
+    input fs "writable"
     profile prep "patch:prep" { passing fs "fs" }
     profile label "patch:label" { passing fs "fs" }
 }
 world box {
-    profile files "Filesystem" {
-        except "edit_file" "delete_file"
-    }
+    profile files "ReadFs"
+    profile edits "WriteFs"
     instance {
         with notes fs
         with "setup/prep" fs
@@ -50,7 +51,7 @@ world box {
     }
 }
 world plain {
-    profile files "Filesystem"
+    profile files "ReadFs"
 }
 world tools {
     profile read "patch:read"
@@ -67,7 +68,7 @@ export {
 }
 
 patch prep {
-    input fs "files"
+    input fs "writable"
     hook ready {
         param instance "string"
         out "text"
@@ -77,7 +78,7 @@ patch prep {
         field content "ready {{instance}}"
         out "write"
     }
-    call write "fs/files/write_file" {
+    call write "fs/edits/write_file" {
         success "ok"
         error "error"
     }
@@ -90,7 +91,7 @@ patch prep {
         field content "bye {{instance}}"
         out "write_bye"
     }
-    call write_bye "fs/files/write_file" {
+    call write_bye "fs/edits/write_file" {
         success "ok"
         error "error"
     }
@@ -104,7 +105,7 @@ patch prep {
 
 // Hooks without params: a lifecycle needn't take the instance's id.
 patch label {
-    input fs "files"
+    input fs "writable"
     hook ready {
         out "path"
     }
@@ -121,7 +122,7 @@ patch label {
         field content "labeled: {{.}}"
         out "write"
     }
-    call write "fs/files/write_file" {
+    call write "fs/edits/write_file" {
         success "ok"
         error "error"
     }
@@ -488,7 +489,15 @@ async fn test_an_agent_sees_an_extensions_tools_beside_its_worlds() {
     // A lifecycle's hooks aren't tools.
     assert_eq!(
         seen[0].tools,
-        ["list_dir", "read_file", "search", "write_file", "notes"]
+        [
+            "list_dir",
+            "read_file",
+            "search",
+            "write_file",
+            "edit_file",
+            "delete_file",
+            "notes"
+        ]
     );
     close(&export, &runtime).await;
 }
@@ -538,13 +547,13 @@ async fn test_closing_disposes_the_inputs_the_runtime_passes() {
 const IMPORTER: &str = r#"
 import lib "./lib.kdl"
 world box {
-    profile files "Filesystem"
+    profile files "ReadFs"
     instance {
         with lib fs as="lib_*"
     }
 }
 world plain {
-    profile files "Filesystem"
+    profile files "ReadFs"
     instance {
         with lib fs
     }
@@ -599,7 +608,7 @@ patch two {
 
 const MODULE: &str = r#"
 world files {
-    profile files "Filesystem"
+    profile files "ReadFs"
 }
 input fs "files"
 instance own "files"
@@ -664,7 +673,7 @@ async fn test_an_attached_module_is_passed_its_importers_instances() {
         .replace("instance two", "instance fs \"plain_files\"\ninstance two")
         .replace(
             "instance one",
-            "world plain_files {\n    profile files \"Filesystem\"\n}\ninstance one",
+            "world plain_files {\n    profile files \"ReadFs\"\n}\ninstance one",
         );
     let module = MODULE.replace("instance own", "input own");
     let (_, _, runtime) = link("attach-passing", &importer, &module, idle());
@@ -687,10 +696,10 @@ async fn test_a_call_fills_the_inputs_left_open() {
         format!(
             r#"
 world plain {{
-    profile files "Filesystem"
+    profile files "ReadFs"
 }}
 world box {{
-    profile files "Filesystem"
+    profile files "ReadFs"
 }}
 world tools {{
     profile pair "patch:pair"
@@ -782,10 +791,10 @@ patch pair {{
 async fn test_an_attached_world_is_passed_its_other_inputs() {
     let source = r#"
 world files {
-    profile files "Filesystem"
+    profile files "ReadFs"
 }
 world plain {
-    profile files "Filesystem"
+    profile files "ReadFs"
 }
 world both {
     input here "files"
@@ -793,7 +802,7 @@ world both {
     profile keep "patch:keep" { passing theirs "here"; passing own "there"; }
 }
 world box {
-    profile files "Filesystem"
+    profile files "ReadFs"
     instance {
         with both here { passing there "two"; }
     }

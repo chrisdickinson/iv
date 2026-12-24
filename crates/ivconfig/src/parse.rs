@@ -14,8 +14,7 @@ use ivagent::{
     Address, AgentSpec, CallArgs, Caller, Capability, Depth, ERROR, ExitSpec, ExportAddress, Image,
     ImageAttachment, ImageInstance, InstanceConfig, InstanceOwner, Interface, LIFECYCLE, Layer,
     LayerKind, ObjectArgs, PATCH_INTERFACE, Parameters, Pattern, ProfileSpec, ProviderPath, Reason,
-    Remote, Rename, Requirement, SUCCESS, ScriptArgs, Selection, Selector, Slot, Template, Text,
-    ToolSpec,
+    Remote, Rename, Requirement, SUCCESS, ScriptArgs, Selector, Slot, Template, Text, ToolSpec,
 };
 use ivagent::{Delivery, TriggerSpec};
 use ivcore::schema::{Kind, Object};
@@ -33,18 +32,19 @@ use crate::{
 /// The interfaces of the built-in tools.
 const PRELUDE: &str = include_str!("std.kdl");
 
-/// What the prelude's interfaces used to be called.
-const RENAMED: [(&str, &str); 10] = [
-    ("time", "Time"),
-    ("fs", "Filesystem"),
-    ("command", "Command"),
-    ("shell", "Shell"),
-    ("js", "JavaScript"),
-    ("nvim", "Neovim"),
-    ("middleware", "Middleware"),
-    ("history", "History"),
-    ("factory", "Factory"),
-    ("lifecycle", "Lifecycle"),
+/// What the prelude's interfaces used to be called, and what each is now.
+const RENAMED: [(&str, &[&str]); 11] = [
+    ("time", &["Time"]),
+    ("fs", &["ReadFs", "WriteFs"]),
+    ("Filesystem", &["ReadFs", "WriteFs"]),
+    ("command", &["Command"]),
+    ("shell", &["Shell"]),
+    ("js", &["JavaScript"]),
+    ("nvim", &["Neovim"]),
+    ("middleware", &["Middleware"]),
+    ("history", &["History"]),
+    ("factory", &["Factory"]),
+    ("lifecycle", &["Lifecycle"]),
 ];
 
 const DEFAULT_PROMPT: &str = "{{message}}";
@@ -1977,12 +1977,17 @@ impl Source<'_> {
 
 // MARK: Profiles
 
-/// Returns what the prelude's interface that was called `name` is now.
-fn renamed(name: &str) -> Option<&'static str> {
+/// Returns what the prelude's interface that was called `name` is now, quoted.
+fn renamed(name: &str) -> Option<String> {
     RENAMED
         .iter()
         .find(|(was, _)| *was == name)
-        .map(|(_, now)| *now)
+        .map(|(_, now)| {
+            now.iter()
+                .map(|name| format!("`{name}`"))
+                .collect::<Vec<_>>()
+                .join(" and ")
+        })
 }
 
 /// Returns the interface a profile called `name` has by default: `shell` is
@@ -2002,7 +2007,7 @@ impl Source<'_> {
     /// prelude used to be called: an intercept on it would cover nothing.
     fn refuse_renamed(&self, node: &KdlNode, interface: &str) -> Result<(), ConfigError> {
         match renamed(interface) {
-            Some(now) => Err(self.error(node, format!("interface `{interface}` is `{now}` now"))),
+            Some(now) => Err(self.error(node, format!("interface `{interface}` is {now} now"))),
             None => Ok(()),
         }
     }
@@ -2042,7 +2047,7 @@ impl Source<'_> {
         let configured = keys(|interface| interface.config.as_ref());
         for child in node.iter_children() {
             let retired = match child.name().value() {
-                "only" | "except" | "binding" | "as" => continue,
+                "binding" | "as" => continue,
                 "passing" if interface_name.starts_with(PATCH_INTERFACE) => continue,
                 "input" => "`input` declares what a patch takes; a profile passes it with \
                             `passing <input> \"<instance>\"`"
@@ -2071,8 +2076,12 @@ impl Source<'_> {
                         )
                     }
                 ),
-                "kind" => "`kind` is now `interface`, e.g. `interface \"Filesystem\"`".to_owned(),
-                "write" => "`write` is retired; select tools with `only` or `except`".to_owned(),
+                "kind" => "`kind` is now `interface`, e.g. `interface \"ReadFs\"`".to_owned(),
+                key @ ("only" | "except" | "write") => format!(
+                    "`{key}` is retired: a profile has every tool of its interface. Files are read \
+                     through `ReadFs` and changed through `WriteFs`; an interface iv.kdl defines \
+                     may list fewer tools"
+                ),
                 "prefix" => {
                     "`prefix` is retired; rename tools with `as`, e.g. `as \"deps_*\"`".to_owned()
                 }
@@ -2093,7 +2102,7 @@ impl Source<'_> {
         }
         let interface = interfaces.get(interface_name).ok_or_else(|| {
             let renamed = match renamed(interface_name).or_else(|| renamed(name)) {
-                Some(now) => format!("; it's `{now}` now"),
+                Some(now) => format!("; it's {now} now"),
                 None => String::new(),
             };
             self.error(
@@ -2101,14 +2110,6 @@ impl Source<'_> {
                 format!("{owner} uses unknown interface `{interface_name}`{renamed}"),
             )
         })?;
-        let selection = match (self.child(node, "only")?, self.child(node, "except")?) {
-            (None, None) => Selection::All,
-            (Some(only), None) => Selection::Only(self.strings(only)?),
-            (None, Some(except)) => Selection::Except(self.strings(except)?),
-            (Some(_), Some(except)) => {
-                return Err(self.error(except, format!("{owner} has both `only` and `except`")));
-            }
-        };
         let binding = match self.child(node, "binding")? {
             None => Value::Object(Map::new()),
             Some(binding) => {
@@ -2134,7 +2135,6 @@ impl Source<'_> {
         let profile = ProfileSpec {
             name: name.to_owned(),
             interface: interface.clone(),
-            selection,
             binding,
             config: Value::Object(Map::new()),
             rename,
@@ -2143,8 +2143,6 @@ impl Source<'_> {
         // more than a type.
         if self.child(node, "binding")?.is_some() {
             profile.check().map_err(|error| self.error(node, error))?;
-        } else {
-            profile.select().map_err(|error| self.error(node, error))?;
         }
         Ok(profile)
     }
@@ -3286,14 +3284,13 @@ impl Source<'_> {
                     ),
                 ));
             };
-            let selected = spec.select()?;
-            let missing = |tool: &&&str| !selected.iter().any(|spec| spec.name == **tool);
+            let missing = |tool: &&&str| spec.interface.tool(tool).is_none();
             if let Some(tool) = import.tools.iter().find(missing) {
                 return Err(self.error(
                     node,
                     format!(
-                        "{owner} imports `{tool}` from `iv:{instance}/{profile}`, which doesn't \
-                         select it"
+                        "{owner} imports `{tool}` from `iv:{instance}/{profile}`, which has no \
+                         such tool"
                     ),
                 ));
             }
@@ -3457,11 +3454,10 @@ impl Source<'_> {
                             ),
                         )
                     })?;
-                    let selected = spec.select()?;
-                    if !selected.iter().any(|selected| selected.name == tool) {
+                    if spec.interface.tool(tool).is_none() {
                         return Err(self.error(
                             child,
-                            format!("{owner}: profile `{profile}` doesn't select a tool `{tool}`"),
+                            format!("{owner}: profile `{profile}` has no tool `{tool}`"),
                         ));
                     }
                     let args = CallArgs {

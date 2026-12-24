@@ -889,13 +889,12 @@ pub fn build(config: &Config) -> Result<Image, ConfigError> {
     })
 }
 
-/// Returns the names of world `name`'s tools, checking that each profile
-/// selects tools its interface has and that their names are distinct after
-/// renaming.
+/// Returns the names of world `name`'s tools, checking that they're distinct
+/// after renaming.
 fn world_tools(name: &str, world: &World) -> Result<HashSet<String>, ConfigError> {
     let mut names = HashSet::new();
     for profile in world.profiles.values() {
-        for tool in profile.select()? {
+        for tool in profile.tools() {
             let tool = profile
                 .rename
                 .as_ref()
@@ -1051,7 +1050,7 @@ mod tests {
 
     use ivagent::{
         Caller, Capability, ExportAddress, Image, ImageError, LayerKind, LinkProblem, MemoryStore,
-        Pattern, ProviderPath, Registry, SCRIPT, ScriptArgs, Selector, Services, World, tools,
+        Pattern, ProviderPath, Registry, SCRIPT, ScriptArgs, Selector, Services, tools,
     };
     use serde_json::{Value, json};
 
@@ -1231,34 +1230,33 @@ provider local {
         );
     }
 
+    /// Reading and writing are granted apart: a profile has its whole
+    /// interface.
     #[test]
-    fn test_except_removes_tools_from_spec_and_binding() {
+    fn test_read_fs_offers_no_way_to_write() {
         let config = Config::parse(
-            r#"
-world w {
-    profile reader "Filesystem" {
-        except "write_file" "edit_file" "delete_file"
-    }
-}
-"#,
+            "world w {\n    profile reader \"ReadFs\"\n    profile writer \"WriteFs\"\n}\n",
             Path::new("iv.kdl"),
         )
         .unwrap();
-        let linked = Registry::builtin()
-            .link_profile(&config.worlds["w"]["reader"], Path::new("."))
-            .unwrap();
-        let profile = linked.instantiate(&ProviderPath::default()).unwrap();
-        let instructions = profile.instructions.clone().unwrap();
-        let (spec, binding) = World {
-            profiles: vec![profile],
-        }
-        .bind()
-        .unwrap();
-        let names: Vec<&str> = spec.tools.iter().map(|tool| tool.name.as_str()).collect();
+        let offered = |profile: &str| {
+            let linked = Registry::builtin()
+                .link_profile(&config.worlds["w"][profile], Path::new("."))
+                .unwrap();
+            let profile = linked.instantiate(&ProviderPath::default()).unwrap();
+            let instructions = profile.instructions.clone().unwrap();
+            let names: Vec<String> = profile
+                .tools
+                .iter()
+                .map(|tool| tool.definition.name.clone())
+                .collect();
+            (names, instructions)
+        };
+        let (names, instructions) = offered("reader");
         assert_eq!(names, ["list_dir", "read_file", "search"]);
-        assert!(binding.get("read_file").is_some());
-        assert!(binding.get("write_file").is_none());
         assert!(!instructions.contains("write_file"), "{instructions}");
+        let (names, _) = offered("writer");
+        assert_eq!(names, ["write_file", "edit_file", "delete_file"]);
     }
 
     #[test]
@@ -1266,8 +1264,7 @@ world w {
         let config = Config::parse(
             r#"
 world w {
-    profile deps "Filesystem" {
-        only "list_dir" "read_file" "search"
+    profile deps "ReadFs" {
         as "deps_*"
     }
 }
@@ -1296,11 +1293,11 @@ world w {
     }
 
     #[test]
-    fn test_selected_tools_contribute_their_instructions() {
+    fn test_tools_contribute_their_instructions() {
         let config = Config::parse(
             r#"
 world w {
-    profile workspace "Filesystem"
+    profile workspace "WriteFs"
 }
 "#,
             Path::new("iv.kdl"),
@@ -1314,13 +1311,10 @@ world w {
             .unwrap()
             .instructions
             .unwrap();
-        assert!(
-            instructions.ends_with(
-                "one by one. `write_file` creates or overwrites a file. `edit_file` replaces \
-                 exact text in a file; read the file before editing it. `delete_file` removes \
-                 a file."
-            ),
-            "{instructions}"
+        assert_eq!(
+            instructions,
+            "`write_file` creates or overwrites a file. `edit_file` replaces exact text in a \
+             file; read the file before editing it. `delete_file` removes a file."
         );
     }
 
@@ -1362,7 +1356,7 @@ world w {
         let error = Config::parse(
             r#"
 world a {
-    profile deps "Filesystem" {
+    profile deps "ReadFs" {
         as "*_*"
     }
 }
@@ -1403,8 +1397,7 @@ patch a {
         let config = Config::parse(
             r#"
 world a {
-    profile deps "Filesystem" {
-        only "read_file" "list_dir" "search"
+    profile deps "ReadFs" {
         as "deps_*"
     }
     profile b "patch:b" { as "ask" }
@@ -1493,14 +1486,14 @@ patch b {
              nope \"patch:nope\"`"
         );
         let error = Config::parse(
-            "world a {\n    profile w {\n        interface \"Filesystem\"\n    }\n}\n",
+            "world a {\n    profile w {\n        interface \"ReadFs\"\n    }\n}\n",
             Path::new("iv.kdl"),
         )
         .unwrap_err();
         assert_eq!(
             error.to_string(),
             "parsing `iv.kdl`: line 3: world `a` profile `w`: the interface is the profile's \
-             argument: `profile w \"Filesystem\"`"
+             argument: `profile w \"ReadFs\"`"
         );
     }
 
@@ -1547,26 +1540,6 @@ patch b {
     }
 
     #[test]
-    fn test_selection_must_name_interface_tools() {
-        let error = Config::parse(
-            r#"
-world w {
-    profile reader "Filesystem" {
-        only "read_file" "cat"
-    }
-}
-"#,
-            Path::new("iv.kdl"),
-        )
-        .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "parsing `iv.kdl`: line 3: profile `reader` selects `cat`, which interface `Filesystem` \
-             doesn't define"
-        );
-    }
-
-    #[test]
     fn test_binding_must_conform_to_interface_schema() {
         let error = Config::parse(
             r#"
@@ -1585,23 +1558,22 @@ world w {
     }
 
     #[test]
-    fn test_text_must_render_for_the_selection() {
-        let error = Config::parse(
-            r#"
-world w {
-    profile one "Filesystem" {
-        only "read_file"
-    }
-}
-"#,
-            Path::new("iv.kdl"),
-        )
-        .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "parsing `iv.kdl`: line 3: profile `one`: instructions: input has no value at \
-             `tool.list_dir`"
-        );
+    fn test_selecting_tools_is_retired() {
+        for key in ["only", "except"] {
+            let text = format!(
+                "world w {{\n    profile f \"ReadFs\" {{\n        {key} \"search\"\n    }}\n}}\n"
+            );
+            let error = Config::parse(&text, Path::new("iv.kdl"))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.starts_with(&format!(
+                    "parsing `iv.kdl`: line 3: world `w` profile `f`: `{key}` is retired"
+                )),
+                "{error}"
+            );
+            assert!(error.contains("`WriteFs`"), "{error}");
+        }
     }
 
     #[test]
@@ -1874,7 +1846,7 @@ patch p {{
             ),
             (
                 r#"patch p { input code "code"; hook a; call c "code/time/later" }"#,
-                "line 7: patch `p` call `c`: profile `time` doesn't select a tool `later`",
+                "line 7: patch `p` call `c`: profile `time` has no tool `later`",
             ),
             (
                 r#"patch p { hook a; call c "nope/time/now" }"#,
@@ -1944,10 +1916,10 @@ patch p {{
 
     #[test]
     fn test_redefining_a_prelude_interface_is_an_error() {
-        let error = Config::parse("interface Filesystem {\n}\n", Path::new("iv.kdl")).unwrap_err();
+        let error = Config::parse("interface ReadFs {\n}\n", Path::new("iv.kdl")).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "parsing `iv.kdl`: line 1: interface `Filesystem` is already defined by the prelude \
+            "parsing `iv.kdl`: line 1: interface `ReadFs` is already defined by the prelude \
              (std.kdl)"
         );
     }
@@ -2041,7 +2013,7 @@ interface modes {
         assert_eq!(
             error.to_string(),
             "parsing `iv.kdl`: line 3: world `w` profile `workspace`: `kind` is now `interface`, e.g. \
-             `interface \"Filesystem\"`"
+             `interface \"ReadFs\"`"
         );
     }
 
@@ -2453,7 +2425,7 @@ provider local {
         assert_eq!(read, image);
         assert_eq!(read.hash(), image.hash());
         let file: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(file["format"], 10);
+        assert_eq!(file["format"], 11);
         assert_eq!(file["hash"], image.hash().to_string());
     }
 
@@ -2474,7 +2446,7 @@ provider local {
             Image::from_json(r#"{"format": 1, "hash": "?", "image": {"old": true}}"#).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "the image is format 1; this runner reads format 10"
+            "the image is format 1; this runner reads format 11"
         );
     }
 
@@ -2883,11 +2855,17 @@ patch a {
     /// An intercept on a name that's gone would cover nothing, in silence.
     #[test]
     fn test_renamed_interfaces_are_refused() {
-        for profile in ["profile files \"fs\"", "profile fs"] {
+        for profile in [
+            "profile files \"fs\"",
+            "profile fs",
+            "profile files \"Filesystem\"",
+        ] {
             let text = format!("world a {{\n    {profile}\n}}\n");
             let error = Config::parse(&text, Path::new("iv.kdl")).unwrap_err();
             assert!(
-                error.to_string().ends_with("; it's `Filesystem` now"),
+                error
+                    .to_string()
+                    .ends_with("; it's `ReadFs` and `WriteFs` now"),
                 "{error}"
             );
         }
@@ -3661,7 +3639,7 @@ provider main {{
              profile's `binding { }` block"
         );
         assert_eq!(
-            parse_error("world w {\nprofile files \"Filesystem\" {\n    root \".\"\n}\n}\n"),
+            parse_error("world w {\nprofile files \"ReadFs\" {\n    root \".\"\n}\n}\n"),
             "parsing `iv.kdl`: line 3: world `w` profile `files`: `root` is config, which the \
              runner supplies: give it in runner.kdl as `instance \"<name>\" { profile \"files\" { root \
              … } }`"
@@ -3797,15 +3775,11 @@ provider main {{
     const WORLDS: &str = r#"
 provider main
 world shared {
-    profile files "Filesystem" {
-        except "write_file" "edit_file" "delete_file"
-    }
+    profile files "ReadFs"
 }
 instance shared "shared"
 world z {
-    profile files "Filesystem" {
-        except "write_file" "edit_file" "delete_file"
-    }
+    profile files "ReadFs"
     profile z "patch:z" { passing z "z" }
 }
 instance z "z"
@@ -4099,7 +4073,7 @@ patch b {
         let capture = seen.clone();
         let mut registry = Registry::builtin();
         registry.register(
-            "Filesystem",
+            "ReadFs",
             move |request: &ivagent::interface::Request<'_>| {
                 capture.lock().unwrap().push(request.config["root"].clone());
                 tools::fs::provide(request)
@@ -4956,7 +4930,7 @@ patch report {{
         let runner = intercepted_runner(
             r#"
 middleware {
-    intercept "code/*/read_file" world="code" interface="Filesystem" invoke="./approve"
+    intercept "code/*/read_file" world="code" interface="ReadFs" invoke="./approve"
     intercept caller="agent" invoke="./truncate"
     intercept invoke="./pass"
     intercept "*/factory/request" caller="factory" invoke="./approve"
@@ -4982,7 +4956,7 @@ middleware {
                     tool: Some("read_file".into()),
                 },
                 world: Some("code".into()),
-                interface: Some("Filesystem".into()),
+                interface: Some("ReadFs".into()),
                 ..Selector::default()
             }
         );

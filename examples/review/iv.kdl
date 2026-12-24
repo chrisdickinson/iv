@@ -11,9 +11,7 @@ export {
 provider main
 
 world Code {
-    profile files "Filesystem" {
-        only "list_dir" "read_file" "search"
-    }
+    profile files "ReadFs"
 }
 
 input code "Code"

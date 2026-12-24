@@ -21,7 +21,7 @@ use tokio::sync::broadcast;
 
 const HARNESS: &str = r#"
 world box {
-    profile files "Filesystem"
+    profile files "ReadFs"
 }
 instance shared "box"
 input given "box"

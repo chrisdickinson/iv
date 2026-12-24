@@ -13,9 +13,7 @@ world Team {
 }
 
 world Library {
-    profile docs "Filesystem" {
-        only "list_dir" "read_file" "search"
-    }
+    profile docs "ReadFs"
 }
 
 instance team "Team"

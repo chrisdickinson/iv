@@ -5,8 +5,9 @@ database_url "postgres://iv:iv@localhost:54329/iv"
 
 // Configures the profiles of iv.kdl's world instances by name, with keys
 // from their interface's `config` (its `binding` is the image's).
-// Unconfigured profiles get their defaults: `Filesystem` and `Command` profiles
-// default `root` to the runner's root. Each instance is configured apart, so
+// Unconfigured profiles get their defaults: `ReadFs`, `WriteFs` and `Command`
+// profiles default `root` to the runner's root, each on its own, so moving
+// `workspace` means moving `edits` too. Each instance is configured apart, so
 // two instances of one world can have different roots. An instance's
 // `implement <profile>` implements one of its profiles with an MCP server
 // (see below), patches' `patch:<name>` profiles included.
@@ -181,6 +182,6 @@ trigger voice {
 //
 // middleware {
 //     intercept "code/cargo" invoke="./approve"
-//     intercept caller="agent" interface="Filesystem" invoke="./truncate"
+//     intercept caller="agent" interface="ReadFs" invoke="./truncate"
 //     background interface="Shell" yield_secs=10
 // }

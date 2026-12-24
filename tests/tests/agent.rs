@@ -764,9 +764,7 @@ async fn test_repeated_call_with_same_result_is_flagged() {
     let config = Config::parse(
         r#"
 world w {
-profile files "Filesystem" {
-    except "write_file" "edit_file" "delete_file"
-}
+profile files "ReadFs"
 }
 "#,
         Path::new("iv.kdl"),

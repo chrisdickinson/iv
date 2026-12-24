@@ -3,10 +3,14 @@
 //
 // A profile gives its `binding` in iv.kdl, and it's baked into the image; the
 // runner supplies its `config` in runner.kdl when it links the image. Text
-// may substitute `{{tool.<name>}}`, a selected tool's name after renaming,
+// may substitute `{{tool.<name>}}`, a tool's name after renaming,
 // and `{{binding.<key>}}`, a value from the profile's binding, but not its
 // config, so an image's text doesn't depend on where it runs. A tool's own
-// `instructions` are included only when a profile selects it.
+// `instructions` follow its interface's.
+//
+// A profile has every tool of its interface, so tools that are granted apart
+// belong in interfaces of their own, as `ReadFs` and `WriteFs` do.
+//
 // Any text may also have children keyed by provider path, e.g.
 // `description "…" { anthropic "…" }`; the argument is the fallback.
 // A param of type `"enum"` lists its values as children, `value "fast"`
@@ -28,7 +32,9 @@ interface Time {
     }
 }
 
-interface Filesystem {
+// Reads files. `WriteFs` changes them; an agent that does both holds a profile
+// of each, whose roots are configured apart.
+interface ReadFs {
     binding
     config {
         param root "string" optional=#true description="The directory the tools are confined to; the runner's root by default."
@@ -63,6 +69,13 @@ interface Filesystem {
         param path "string" optional=#true description="A file or directory to search; defaults to the root."
         param limit "integer" optional=#true description="The most matches to return; at most 200."
         returns "string"
+    }
+}
+
+interface WriteFs {
+    binding
+    config {
+        param root "string" optional=#true description="The directory the tools are confined to; the runner's root by default."
     }
     tool write_file {
         description "Creates or overwrites a workspace file, creating parent directories as needed."

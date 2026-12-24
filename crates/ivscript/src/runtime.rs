@@ -117,7 +117,7 @@ impl Script {
             imports.name = name;
             for (profile, linked) in &linked.profiles {
                 let mut names = Vec::new();
-                for name in linked.selected() {
+                for name in linked.tool_names() {
                     if let Some((spec, implementation)) = linked.tool(name) {
                         names.push(name);
                         tools.insert(

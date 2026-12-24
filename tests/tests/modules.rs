@@ -23,7 +23,7 @@ use tokio::sync::broadcast;
 /// `own`, minted once per instance of the module.
 const MODULE: &str = r#"
 world files {
-    profile files "Filesystem"
+    profile files "ReadFs"
 }
 input code "files"
 instance own "files"
@@ -72,7 +72,7 @@ patch mine {
 const HARNESS: &str = r#"
 import lib "./lib.kdl"
 world files {
-    profile files "Filesystem"
+    profile files "ReadFs"
 }
 instance box "files"
 instance shared "lib" {
@@ -320,14 +320,14 @@ fn test_an_import_must_be_passed_its_inputs() {
 #[test]
 fn test_an_input_must_have_the_modules_profiles() {
     let harness = HARNESS.replace(
-        "world files {\n    profile files \"Filesystem\"\n}\n",
-        "world files {\n    profile docs \"Filesystem\"\n}\n",
+        "world files {\n    profile files \"ReadFs\"\n}\n",
+        "world files {\n    profile docs \"ReadFs\"\n}\n",
     );
     let error = build_error("modules-shape", &harness);
     assert!(
         error.contains(
             "input `code`: `box`, a `files`, doesn't fit module `lib`'s `files`: it has no \
-             profile `files` (`Filesystem`)"
+             profile `files` (`ReadFs`)"
         ),
         "{error}"
     );

@@ -22,8 +22,8 @@ provider main
 // MARK: Worlds
 // A world is a type, named in PascalCase; instances, profiles and patches
 // are named in kebab-case. It's made of profiles, each `profile <name>
-// "<interface>"`. `Filesystem`, `Command`, `Time` and `Neovim` come from the prelude
-// (crates/ivconfig/src/std.kdl); each patch also gets one, `patch:<name>`,
+// "<interface>"`. `ReadFs`, `WriteFs`, `Command`, `Time` and `Neovim` come
+// from the prelude (crates/ivconfig/src/std.kdl); each patch also gets one, `patch:<name>`,
 // with a tool per hook, named after it. A profile's `binding` is baked into
 // the image, and model-facing text may use it; its config (e.g. `root`,
 // which defaults to the runner's root) is the runner's, per instance.
@@ -35,12 +35,14 @@ world Code {
     // A profile's interface defaults to its name, in PascalCase.
     profile time
 
-    profile workspace "Filesystem"
+    // The same files twice: a profile has every tool of its interface, so
+    // reading and changing them are granted apart.
+    profile workspace "ReadFs"
+    profile edits "WriteFs"
 
     // Dependency sources, read-only, so agents can check a crate's actual
     // API. Where they live is the runner's say.
-    profile deps "Filesystem" {
-        only "list_dir" "read_file" "search"
+    profile deps "ReadFs" {
         as "deps_*"
     }
 
@@ -93,12 +95,9 @@ world Voice {
     profile mic "Voice"
 }
 
-// The workspace, read-only, for the researcher. The fs implementation isn't
-// asked for the excluded tools, so it never builds them.
+// The workspace, read-only, for the researcher.
 world Research {
-    profile reader "Filesystem" {
-        except "write_file" "edit_file" "delete_file"
-    }
+    profile reader "ReadFs"
 }
 
 // MARK: Instances
@@ -322,7 +321,7 @@ patch researcher {
 //
 // A script can continue the call too, with `next` from `iv:middleware`:
 // `next(args)` calls the intercepted tool with `args`, `next()` with the
-// original arguments, and `invocation()` returns the call as `start` got it. This one shortens long results; runner.kdl's `intercept caller="agent" interface="Filesystem"
+// original arguments, and `invocation()` returns the call as `start` got it. This one shortens long results; runner.kdl's `intercept caller="agent" interface="ReadFs"
 // invoke="./truncate"` would apply it to what models read, while patches still
 // get whole files.
 //

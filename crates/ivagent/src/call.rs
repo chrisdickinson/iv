@@ -50,11 +50,11 @@ pub enum CallError {
     UnknownInstance(String),
     #[error("instance `{instance}` has no profile `{profile}`")]
     UnknownProfile { instance: String, profile: String },
-    #[error("profile `{profile}` doesn't select a tool `{tool}`; it selects {selected}")]
+    #[error("profile `{profile}` has no tool `{tool}`; it has {tools}")]
     UnknownTool {
         profile: String,
         tool: String,
-        selected: String,
+        tools: String,
     },
 }
 
@@ -141,18 +141,17 @@ pub(crate) fn call(args: &Value, ctx: &LinkContext<'_>) -> anyhow::Result<Arc<dy
             profile: profile.to_owned(),
         })?;
     let (spec, implementation) = linked.tool(tool).ok_or_else(|| {
-        let selected = linked
-            .selected()
-            .iter()
+        let tools = linked
+            .tool_names()
             .map(|tool| format!("`{tool}`"))
             .collect::<Vec<_>>();
         CallError::UnknownTool {
             profile: profile.to_owned(),
             tool: tool.to_owned(),
-            selected: if selected.is_empty() {
+            tools: if tools.is_empty() {
                 "none".to_owned()
             } else {
-                selected.join(", ")
+                tools.join(", ")
             },
         }
     })?;

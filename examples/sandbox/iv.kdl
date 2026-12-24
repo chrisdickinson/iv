@@ -11,7 +11,8 @@ export {
 provider main
 
 world Sandbox {
-    profile files "Filesystem"
+    profile files "ReadFs"
+    profile edits "WriteFs"
     profile shell
     instance {
         with Git sh            // adds vcs_status and vcs_diff
