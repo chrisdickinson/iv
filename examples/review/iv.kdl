@@ -1,7 +1,8 @@
 // A patch with a fixed order: no model decides what runs next. It reads a
-// file, has two reviewers look at it at once, and waits for both.
+// file, has two reviewers look at it at once, waits for both, and has a third
+// agent merge their reports.
 //
-//   start -> read -+-> bugs ----+-> both -> done
+//   start -> read -+-> bugs ----+-> both -> merge -> done
 //                  +-> clarity -+
 
 export {
@@ -47,12 +48,23 @@ patch review {
         found "both"
     }
 
+    // Emits what arrived as `{results: [{edge, data}, …]}`.
     wait both {
-        out "done"
+        out "merge"
     }
-    // Everything that arrived, as a list of `{edge, data}`.
+    agent merge {
+        provider "main"
+        system "You merge code reviews into one. Keep every distinct point, combine duplicates, and add none of your own."
+        prompt "Reports, as JSON:\n\n{{results | json}}"
+        exit merged {
+            param summary "string" description="One sentence: is it ready, and if not, why?"
+            param changes "array" items="string" description="What to change, most important first. One sentence each."
+        }
+        merged "done"
+    }
     terminal done {
-        returns "any"
+        param summary "string"
+        param changes "array" items="string"
     }
     terminal failed {
         param error "string"
