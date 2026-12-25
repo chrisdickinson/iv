@@ -2,9 +2,11 @@
 
 use std::borrow::Borrow;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
+use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
+use sha2::Sha256;
 use uuid::Uuid;
 
 /// The conventional name of an action's single output.
@@ -119,12 +121,6 @@ id!(
 );
 
 id!(
-    /// Identifies an instance of a world, minted when a consumer
-    /// instantiates one, e.g. an image's exported world.
-    InstanceId
-);
-
-id!(
     /// Correlates calls made on behalf of one external conversation, such as
     /// a TUI chat. The harness carries it on Root Frames but never interprets
     /// it.
@@ -136,6 +132,120 @@ impl From<&NodeId> for OutputName {
         Self(value.0.clone())
     }
 }
+
+// MARK: Instance ids
+
+/// The version of [`InstanceId`]'s written form.
+const INSTANCE_VERSION: u8 = 1;
+
+/// How many bytes of the MAC an [`InstanceId`] keeps.
+const INSTANCE_MAC: usize = 16;
+
+/// Identifies an instance of a world, minted when a consumer instantiates
+/// one, e.g. an image's exported world.
+///
+/// It's written `<version>-<uuid>-<mac>`, the MAC covering the other two
+/// under a key this process holds, so an id that parses is one this process
+/// generated. That catches an id altered on its way through middleware or a
+/// server; the id isn't a secret, and holding one grants nothing. To anything
+/// but the harness it's an opaque string.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct InstanceId {
+    uuid: Uuid,
+    mac: [u8; INSTANCE_MAC],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum InstanceIdError {
+    #[error("`{0}` is not an instance id")]
+    Malformed(String),
+    #[error("`{0}` is not an instance id this harness generated")]
+    Unsigned(String),
+}
+
+impl InstanceId {
+    /// Returns a new, time-ordered identifier.
+    pub fn generate() -> Self {
+        let uuid = Uuid::now_v7();
+        Self {
+            uuid,
+            mac: Self::sign(uuid),
+        }
+    }
+
+    #[inline]
+    pub fn as_uuid(&self) -> Uuid {
+        self.uuid
+    }
+
+    fn sign(uuid: Uuid) -> [u8; INSTANCE_MAC] {
+        // Nothing outlives the process that generated its id, so neither
+        // does the key.
+        static KEY: OnceLock<[u8; 32]> = OnceLock::new();
+        let key = KEY.get_or_init(|| {
+            let mut key = [0; 32];
+            getrandom::fill(&mut key).expect("the system has randomness");
+            key
+        });
+        let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC takes a key of any length");
+        mac.update(&[INSTANCE_VERSION]);
+        mac.update(uuid.as_bytes());
+        let digest = mac.finalize().into_bytes();
+        std::array::from_fn(|index| digest[index])
+    }
+}
+
+impl fmt::Display for InstanceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{INSTANCE_VERSION}-{}-", self.uuid)?;
+        self.mac.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+    }
+}
+
+impl fmt::Debug for InstanceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "InstanceId({self})")
+    }
+}
+
+impl std::str::FromStr for InstanceId {
+    type Err = InstanceIdError;
+
+    fn from_str(source: &str) -> Result<Self, Self::Err> {
+        let malformed = || InstanceIdError::Malformed(source.to_owned());
+        let (version, rest) = source.split_once('-').ok_or_else(malformed)?;
+        if version != INSTANCE_VERSION.to_string() {
+            return Err(malformed());
+        }
+        let (uuid, _) = rest.rsplit_once('-').ok_or_else(malformed)?;
+        let uuid: Uuid = uuid.parse().map_err(|_| malformed())?;
+        let id = Self {
+            uuid,
+            mac: Self::sign(uuid),
+        };
+        // Compared as text, so there's one way to write each id.
+        if id.to_string() != source {
+            return Err(InstanceIdError::Unsigned(source.to_owned()));
+        }
+        Ok(id)
+    }
+}
+
+impl Serialize for InstanceId {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for InstanceId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+// MARK: Image hashes
 
 /// Identifies a harness image by the SHA-256 of its content, written
 /// `sha256:<hex>`.
@@ -211,6 +321,38 @@ impl<'de> Deserialize<'de> for ImageHash {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_instance_id_round_trips_through_its_text() {
+        let id = InstanceId::generate();
+        assert_eq!(id.to_string().parse(), Ok(id));
+        let json = serde_json::to_value(id).unwrap();
+        assert_eq!(serde_json::from_value::<InstanceId>(json).unwrap(), id);
+    }
+
+    #[test]
+    fn test_instance_id_rejects_text_it_didnt_sign() {
+        let (ours, other) = (InstanceId::generate(), InstanceId::generate());
+        let swapped = ours
+            .to_string()
+            .replace(&ours.as_uuid().to_string(), &other.as_uuid().to_string());
+        assert_eq!(
+            swapped.parse::<InstanceId>(),
+            Err(InstanceIdError::Unsigned(swapped.clone()))
+        );
+        for malformed in [
+            ours.as_uuid().to_string(),
+            ours.to_string().replacen('1', "2", 1),
+            String::new(),
+        ] {
+            assert_eq!(
+                malformed.parse::<InstanceId>(),
+                Err(InstanceIdError::Malformed(malformed.clone()))
+            );
+        }
+        let upper = ours.to_string().to_uppercase();
+        assert!(upper == ours.to_string() || upper.parse::<InstanceId>().is_err());
+    }
 
     #[test]
     fn test_image_hash_round_trips_through_its_text() {

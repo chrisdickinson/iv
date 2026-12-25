@@ -138,8 +138,14 @@ the answer follows the arrow.
   - [x] The factory's world is the runner's
   - [ ] A factory written as a patch the image exports (`factory "./<profile>"`), kept out of what consumers see
   - [ ] Link refuses a factory that's itself instanced by a factory, and a non-deterministic `dispose` (an agent)
-- [x] Attach a minted instance's profiles to the servers `ready` returns (`{url}`, `{command}`), or run them on the host with `{config}`
-  - [ ] Attach with `Scope::Instance(id)`, and OAuth grants per instance; built-in profiles run in the box as `iv serve <interface>`
+- [x] Route a minted instance's calls through its factory's connection, by signed instance id (#49), replacing the servers `ready` returned; built-in profiles run in the box under `ivcli serve`
+  - [ ] Attach with `Scope::Instance(id)`, and OAuth grants per instance
+  - [ ] Stream a routed call's output, so a background job's progress shows before it ends
+- [ ] Back instances with AWS Lambda MicroVMs (#49): `apps/iv-microvm`, `examples/microvm`
+  - [ ] Run it on AWS, and compare a clean and an incremental build with the laptop's
+  - [ ] Getting work out of a VM: it returns a diff, and the host pushes, so no VM holds git credentials
+  - [ ] Authenticate `iv-microvm`'s HTTP clients, so it can run somewhere but loopback
+  - [ ] Release binaries of it
   - [ ] Interface text rendered from config (e.g. a root) still shows the host's
 - [x] Pass an instance to a patch, explicitly (#42): `input <name> "<world>"` declares it, and `passing <name> "<instance>"` fills it where a profile names the patch, or at a `call`. Nothing is ambient: a top-level instance is only a name to pass
 - [x] Prepare an instance from the file (#42): `instance { with "<world>/<profile>" <input> }` attaches a `Lifecycle`, run after the factory's `ready` and before its `dispose`; `with <world> <input>` attaches an extension, whose profiles are merged

@@ -8,8 +8,9 @@
 //! reconnects. A server may require OAuth; see [`oauth`].
 
 pub mod oauth;
+pub mod server;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::process::Stdio as Piped;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -23,9 +24,9 @@ use ivcore::Schema;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{Mutex, oneshot, watch};
 
-use crate::attach::{Connection, Offer, Remote, Scope};
+use crate::attach::{Connection, Offer, Remote, Route, Scope};
 
 use self::oauth::{Browser, Challenge, Credential, MAX_CHALLENGES, OAuth, SystemBrowser};
 
@@ -33,9 +34,12 @@ use self::oauth::{Browser, Challenge, Credential, MAX_CHALLENGES, OAuth, SystemB
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
 
 /// How long initializing and listing may take.
-const LIST_TIMEOUT: Duration = Duration::from_secs(30);
+pub const LIST_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a tool call may take.
 const CALL_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long a tool call on a factory's instance may take: long enough for a
+/// clean build of a large workspace.
+pub const INSTANCE_CALL_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
 /// Schema keywords that annotate rather than constrain, and are dropped
 /// before an implementation's schema is checked. `format` is an annotation
@@ -81,11 +85,20 @@ pub enum Auth {
     OAuth(OAuth),
 }
 
+/// Headers a streamable HTTP server needs beyond [`Auth`]'s, such as a
+/// gateway's expiring token.
+#[async_trait]
+pub trait Headers: std::fmt::Debug + Send + Sync {
+    /// Returns the headers for one request, by name.
+    async fn headers(&self) -> anyhow::Result<Vec<(String, String)>>;
+}
+
 /// An MCP server implementing an interface's tools.
 #[derive(Clone, Debug)]
 pub struct McpServer {
     transport: Transport,
     browser: Arc<dyn Browser>,
+    headers: Option<Arc<dyn Headers>>,
 }
 
 impl McpServer {
@@ -93,7 +106,15 @@ impl McpServer {
         Self {
             transport,
             browser: Arc::new(SystemBrowser::default()),
+            headers: None,
         }
+    }
+
+    /// Sends `headers` with each HTTP request.
+    #[must_use]
+    pub fn with_headers(mut self, headers: Arc<dyn Headers>) -> Self {
+        self.headers = Some(headers);
+        self
     }
 
     /// Shows OAuth authorization URLs with `browser` instead of the
@@ -103,18 +124,9 @@ impl McpServer {
         self.browser = browser;
         self
     }
-}
 
-#[async_trait]
-impl Remote for McpServer {
-    fn describe(&self) -> String {
-        match &self.transport {
-            Transport::Stdio { command, .. } => format!("mcp `{command}`"),
-            Transport::Http { url, .. } => format!("mcp {url}"),
-        }
-    }
-
-    async fn connect(&self, _scope: &Scope) -> anyhow::Result<Arc<dyn Connection>> {
+    /// Connects to the server and initializes a session.
+    pub async fn open(&self) -> anyhow::Result<Client> {
         let state = Arc::new(State::default());
         let channel = match &self.transport {
             Transport::Stdio {
@@ -142,6 +154,7 @@ impl Remote for McpServer {
                     client,
                     url: url.clone(),
                     auth,
+                    headers: self.headers.clone(),
                     session: SyncMutex::new(None),
                     version: SyncMutex::new(None),
                 })
@@ -153,7 +166,24 @@ impl Remote for McpServer {
             next_id: AtomicU64::new(1),
         };
         session.initialize().await?;
-        Ok(Arc::new(session))
+        Ok(Client {
+            session: Arc::new(session),
+            route: None,
+        })
+    }
+}
+
+#[async_trait]
+impl Remote for McpServer {
+    fn describe(&self) -> String {
+        match &self.transport {
+            Transport::Stdio { command, .. } => format!("mcp `{command}`"),
+            Transport::Http { url, .. } => format!("mcp {url}"),
+        }
+    }
+
+    async fn connect(&self, _scope: &Scope) -> anyhow::Result<Arc<dyn Connection>> {
+        Ok(Arc::new(self.open().await?))
     }
 }
 
@@ -216,7 +246,7 @@ impl Session {
             // authorizing in a browser.
             Channel::Http(http) => http.request(id, &message, &self.state, timeout).await?,
         };
-        response.map_err(|error| anyhow::anyhow!("{error}"))
+        Ok(response?)
     }
 
     async fn notify(&self, method: &str) -> anyhow::Result<()> {
@@ -231,11 +261,46 @@ impl Session {
     }
 }
 
+/// A session with a server, or one profile's share of it.
+pub struct Client {
+    session: Arc<Session>,
+    /// The profile it's narrowed to, if any.
+    route: Option<Route>,
+}
+
+impl Client {
+    /// Makes a request as it is, returning the result as the server gives
+    /// it. An error response is an [`RpcError`].
+    pub async fn request(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> anyhow::Result<Value> {
+        self.session.request(method, params, timeout).await
+    }
+
+    /// Returns whether the session ended, so another must be opened.
+    pub fn is_closed(&self) -> bool {
+        self.session.state.closed.load(Ordering::Relaxed)
+    }
+
+    /// Returns `params` with the route, if any, as `_meta`.
+    fn params(&self, mut params: Value) -> Value {
+        if let Some(route) = &self.route {
+            params["_meta"] = Value::Object(route.meta());
+        }
+        params
+    }
+}
+
 #[async_trait]
-impl Connection for Session {
+impl Connection for Client {
     async fn tools(&self) -> anyhow::Result<Vec<Offer>> {
-        // Cleared first, so a change announced while listing isn't lost.
-        self.state.stale.store(false, Ordering::Relaxed);
+        if self.route.is_none() {
+            // Cleared first, so a change announced while listing isn't lost.
+            self.session.state.stale.store(false, Ordering::Relaxed);
+        }
         let mut offers = Vec::new();
         let mut cursor: Option<String> = None;
         loop {
@@ -243,7 +308,9 @@ impl Connection for Session {
                 Some(cursor) => json!({"cursor": cursor}),
                 None => json!({}),
             };
-            let result = self.request("tools/list", params, LIST_TIMEOUT).await?;
+            let result = self
+                .request("tools/list", self.params(params), LIST_TIMEOUT)
+                .await?;
             let tools = result
                 .get("tools")
                 .and_then(Value::as_array)
@@ -287,28 +354,39 @@ impl Connection for Session {
         let result = self
             .request(
                 "tools/call",
-                json!({"name": tool, "arguments": arguments}),
-                CALL_TIMEOUT,
+                self.params(json!({"name": tool, "arguments": arguments})),
+                match &self.route {
+                    Some(_) => INSTANCE_CALL_TIMEOUT,
+                    None => CALL_TIMEOUT,
+                },
             )
             .await?;
         call_result(result)
     }
 
     fn stale(&self) -> bool {
-        self.state.stale.load(Ordering::Relaxed)
+        // What the server announces is its own list, not an instance's.
+        self.route.is_none() && self.session.state.stale.load(Ordering::Relaxed)
     }
 
     fn closed(&self) -> bool {
-        self.state.closed.load(Ordering::Relaxed)
+        self.is_closed()
+    }
+
+    fn routed(&self, route: Route) -> Arc<dyn Connection> {
+        Arc::new(Self {
+            session: self.session.clone(),
+            route: Some(route),
+        })
     }
 }
 
 /// A JSON-RPC error response.
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 #[error("{message} (code {code})")]
-struct RpcError {
-    code: i64,
-    message: String,
+pub struct RpcError {
+    pub code: i64,
+    pub message: String,
 }
 
 type Response = Result<Value, RpcError>;
@@ -457,10 +535,15 @@ fn strip_annotations(schema: &mut Value) {
 
 type Pending = Arc<SyncMutex<HashMap<u64, oneshot::Sender<Response>>>>;
 
+/// How many of the last lines a server wrote to stderr explain its exit.
+const LAST_WORDS: usize = 8;
+
 /// A server spawned as a child process, killed when the session drops.
 struct Stdio {
     stdin: Arc<Mutex<ChildStdin>>,
     pending: Pending,
+    /// The last lines it wrote to stderr, once that's closed.
+    last_words: watch::Receiver<Option<String>>,
     _child: Child,
 }
 
@@ -488,11 +571,18 @@ impl Stdio {
         let pending: Pending = Arc::default();
 
         let name = command.to_owned();
+        let (said, last_words) = watch::channel(None);
         tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
+            let mut last = VecDeque::with_capacity(LAST_WORDS);
             while let Ok(Some(line)) = lines.next_line().await {
                 tracing::debug!(server = %name, "{line}");
+                if last.len() == LAST_WORDS {
+                    last.pop_front();
+                }
+                last.push_back(line);
             }
+            said.send_replace(Some(Vec::from(last).join("\n")));
         });
         let (writer, waiting) = (stdin.clone(), pending.clone());
         tokio::spawn(async move {
@@ -523,6 +613,7 @@ impl Stdio {
         Ok(Self {
             stdin,
             pending,
+            last_words,
             _child: child,
         })
     }
@@ -550,15 +641,32 @@ impl Stdio {
         }
         match response {
             Ok(Ok(response)) => Ok(response),
-            Ok(Err(_)) => anyhow::bail!("the server exited"),
+            Ok(Err(_)) => Err(self.exited().await),
             Err(_) => anyhow::bail!("no response within {}s", timeout.as_secs()),
         }
     }
 
     async fn send(&self, message: &Value) -> anyhow::Result<()> {
-        write(&self.stdin, message)
-            .await
-            .context("writing to the server")
+        match write(&self.stdin, message).await {
+            Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {
+                Err(self.exited().await)
+            }
+            result => result.context("writing to the server"),
+        }
+    }
+
+    /// Returns the error for a server that exited, with what it said last.
+    async fn exited(&self) -> anyhow::Error {
+        let mut last_words = self.last_words.clone();
+        // A process it left behind may still hold its stderr.
+        let said =
+            tokio::time::timeout(Duration::from_secs(1), last_words.wait_for(Option::is_some));
+        match said.await.ok().and_then(Result::ok).as_deref() {
+            Some(Some(said)) if !said.trim().is_empty() => {
+                anyhow::anyhow!("the server exited:\n{}", said.trim())
+            }
+            _ => anyhow::anyhow!("the server exited"),
+        }
     }
 }
 
@@ -619,6 +727,7 @@ struct Http {
     client: reqwest::Client,
     url: String,
     auth: Authorizer,
+    headers: Option<Arc<dyn Headers>>,
     /// The `Mcp-Session-Id` the server assigned when initialized.
     session: SyncMutex<Option<String>>,
     /// The protocol version negotiated, sent on every later request.
@@ -665,6 +774,11 @@ impl Http {
                 .json(message);
             if let Some(token) = &token {
                 request = request.bearer_auth(token);
+            }
+            if let Some(headers) = &self.headers {
+                for (name, value) in headers.headers().await? {
+                    request = request.header(name, value);
+                }
             }
             let session = self.session.lock().expect("unpoisoned").clone();
             if let Some(session) = &session {

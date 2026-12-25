@@ -20,6 +20,7 @@ took almost six minutes, and most others one or two.
 | [research](#research) | a lead that calls researchers | LM Studio |
 | [review](#review) | two at once, then one that merges their reports | LM Studio |
 | [sandbox](#sandbox) | a coding agent | a fresh copy of a project per run |
+| [microvm](#microvm) | a coding agent | an AWS Lambda MicroVM per run |
 | [approvals](#approvals) | an operator, and a judge of its commands | middleware |
 | [codemode](#codemode) | one that writes scripts | LM Studio |
 
@@ -83,6 +84,49 @@ lifecycle commits the seed before the agent sees it, and the imported
 fresh directory, not isolation: `bash` runs on your machine, as you.
 
 ![sandbox](sandbox/demo.gif)
+
+## microvm
+
+The agent of `sandbox`, on a VM instead of a directory: a checkout of iv, built.
+`iv.kdl` doesn't know; `runner.kdl` names `iv-microvm` as the factory. **It hasn't
+been run on AWS yet**: iv and `iv-microvm` are tested against a stand-in, and the
+Terraform validates, but the image hasn't been built.
+
+Everything on AWS is made ahead of time, by [`terraform/`](microvm/terraform). It
+costs money, mostly while VMs run. In `examples/microvm`:
+
+```sh
+export AWS_PROFILE=… AWS_REGION=us-east-1
+export TF_VAR_region=$AWS_REGION TF_VAR_base_image_version=…
+
+# 1. The repository, then the image in it, built for arm64.
+terraform -chdir=terraform init
+terraform -chdir=terraform apply -target=aws_ecr_repository.workspace
+repository=$(terraform -chdir=terraform output -raw repository)
+aws ecr get-login-password | docker login --username AWS --password-stdin "${repository%%/*}"
+docker build --platform linux/arm64 --provenance=false \
+    --build-arg REV=$(git rev-parse HEAD) -t "$repository:latest" image
+docker push "$repository:latest"
+
+# 2. The MicroVM image made from it.
+terraform -chdir=terraform apply
+
+# 3. A script on a VM of its own, then the TUI.
+export IV_MICROVM_IMAGE=$(terraform -chdir=terraform output -raw image)
+cargo install --path ../../apps/iv-microvm
+ivcli --memory call build '{"command":"nproc; cargo test -p ivcore"}'
+ivcli --memory
+
+# 4. All of it, gone.
+terraform -chdir=terraform destroy
+```
+
+`REV` has to be pushed. `aws lambda-microvms list-managed-microvm-image-versions`
+lists base image versions. A new `latest` is picked up by the next `apply`.
+
+A VM ends when its instance does. `iv-microvm` also ends its VMs when ivcli goes
+away, and AWS ends any left after `IV_MICROVM_MAX_LIFETIME` seconds (8 hours by
+default). To look for strays: `aws lambda-microvms list-microvms`.
 
 ## approvals
 

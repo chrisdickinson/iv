@@ -31,21 +31,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
+use anyhow::Context;
 use async_trait::async_trait;
 use indexmap::IndexMap;
-use ivcore::schema::Kind;
 use ivcore::{ActionContext, InstanceId, RecordId, Schema};
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore, watch};
 
 use crate::Services;
-use crate::attach::{self, Remote};
+use crate::attach::{self, Connection, Remote, Route};
 use crate::export::{ExportInstance, ExportWorld};
 use crate::image::{InstanceOwner, PatchBinding};
 use crate::interface::{Linked, ProfileSpec};
 use crate::link::{LinkedWorld, Registry};
-use crate::mcp::{Auth, McpServer, Transport};
 use crate::middleware::{Caller, Layer, Site, Stack, fit};
 use crate::tools;
 use crate::tools::patch::{Agents, Frame, HeldFrame};
@@ -63,14 +61,28 @@ pub trait InstanceFactory: Send + Sync {
     /// harness passes back.
     async fn request(&self, instance: InstanceId, world: &str) -> anyhow::Result<Value>;
 
-    /// Waits until the instance can be reached, returning how to reach each
-    /// profile, by profile name or `*` for every one: `{url}` or `{command}`
-    /// for an MCP server, or `{config}` to run the profile's built-in
-    /// implementation on the host with that config.
-    async fn ready(&self, instance: InstanceId, handle: &Value) -> anyhow::Result<Value>;
+    /// Waits until the instance can be reached.
+    async fn ready(&self, instance: InstanceId, handle: &Value) -> anyhow::Result<()>;
+
+    /// Returns what implements `profile` on a ready instance.
+    fn reach(&self, instance: InstanceId, handle: &Value, profile: &ProfileSpec) -> Reach;
 
     /// Releases the instance. Disposing twice is harmless.
     async fn dispose(&self, instance: InstanceId, handle: &Value) -> anyhow::Result<()>;
+
+    /// Checks that it's able to make instances, before any is needed.
+    async fn check(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// What implements a profile on a factory's instance.
+pub enum Reach {
+    /// Its built-in implementation, on the harness's host, with these keys
+    /// of its configuration set where its interface takes them.
+    Host(Map<String, Value>),
+    /// The instance's own tools.
+    Remote(Arc<dyn Remote>),
 }
 
 /// A runner's factory for a world, and how many instances it may hold at
@@ -103,22 +115,70 @@ impl std::fmt::Debug for FactoryBinding {
     }
 }
 
-/// A factory an MCP server implements.
+/// A factory an MCP server implements. The harness holds one connection to
+/// the server, and calls the instances' tools through it: each request names
+/// its instance and profile (see [`Route`]), and the server passes it on.
 pub struct RemoteFactory {
-    pub remote: Arc<dyn Remote>,
+    shared: Arc<Shared>,
 }
 
 impl RemoteFactory {
+    pub fn new(remote: Arc<dyn Remote>) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                remote,
+                connection: tokio::sync::Mutex::default(),
+            }),
+        }
+    }
+
     async fn call(&self, tool: &str, arguments: Value) -> anyhow::Result<Value> {
-        let connection = self.remote.connect(&attach::Scope::Runner).await?;
+        let connection = self.shared.connection().await?;
         connection.call(tool, arguments).await
+    }
+}
+
+/// A factory's server, and the connection to it that everything shares.
+struct Shared {
+    remote: Arc<dyn Remote>,
+    connection: tokio::sync::Mutex<Option<Arc<dyn Connection>>>,
+}
+
+impl Shared {
+    /// Returns the connection, connecting if there's none or it closed.
+    async fn connection(&self) -> anyhow::Result<Arc<dyn Connection>> {
+        // Held while connecting, so there's only ever one.
+        let mut held = self.connection.lock().await;
+        if let Some(connection) = held.as_ref().filter(|connection| !connection.closed()) {
+            return Ok(connection.clone());
+        }
+        let connection = self.remote.connect(&attach::Scope::Runner).await?;
+        *held = Some(connection.clone());
+        Ok(connection)
+    }
+}
+
+/// A profile of an instance, through its factory's connection.
+struct Routed {
+    shared: Arc<Shared>,
+    route: Route,
+}
+
+#[async_trait]
+impl Remote for Routed {
+    fn describe(&self) -> String {
+        self.shared.remote.describe()
+    }
+
+    async fn connect(&self, _scope: &attach::Scope) -> anyhow::Result<Arc<dyn Connection>> {
+        Ok(self.shared.connection().await?.routed(self.route.clone()))
     }
 }
 
 #[async_trait]
 impl InstanceFactory for RemoteFactory {
     fn describe(&self) -> String {
-        self.remote.describe()
+        self.shared.remote.describe()
     }
 
     async fn request(&self, instance: InstanceId, world: &str) -> anyhow::Result<Value> {
@@ -128,16 +188,46 @@ impl InstanceFactory for RemoteFactory {
         Ok(result.get("handle").cloned().unwrap_or(Value::Null))
     }
 
-    async fn ready(&self, instance: InstanceId, handle: &Value) -> anyhow::Result<Value> {
-        let result = self
-            .call("ready", json!({"instance": instance, "handle": handle}))
+    async fn ready(&self, instance: InstanceId, handle: &Value) -> anyhow::Result<()> {
+        self.call("ready", json!({"instance": instance, "handle": handle}))
             .await?;
-        Ok(result.get("servers").cloned().unwrap_or(Value::Null))
+        Ok(())
+    }
+
+    fn reach(&self, instance: InstanceId, handle: &Value, profile: &ProfileSpec) -> Reach {
+        Reach::Remote(Arc::new(Routed {
+            shared: self.shared.clone(),
+            route: Route {
+                instance,
+                handle: handle.clone(),
+                profile: profile.name.clone(),
+                interface: profile.interface.name.clone(),
+                binding: profile.binding.clone(),
+            },
+        }))
     }
 
     async fn dispose(&self, instance: InstanceId, handle: &Value) -> anyhow::Result<()> {
         self.call("dispose", json!({"instance": instance, "handle": handle}))
             .await?;
+        Ok(())
+    }
+
+    /// Connects, which a server refuses if it's misconfigured, and checks
+    /// that it has a factory's tools.
+    async fn check(&self) -> anyhow::Result<()> {
+        let offers = self.shared.connection().await?.tools().await?;
+        for tool in [
+            FactoryTool::Request,
+            FactoryTool::Ready,
+            FactoryTool::Dispose,
+        ] {
+            anyhow::ensure!(
+                offers.iter().any(|offer| offer.name == tool.name()),
+                "it isn't a factory: it has no tool `{}`",
+                tool.name()
+            );
+        }
         Ok(())
     }
 }
@@ -183,8 +273,15 @@ impl InstanceFactory for LocalFactory {
         Ok(json!({"dir": path}))
     }
 
-    async fn ready(&self, _instance: InstanceId, handle: &Value) -> anyhow::Result<Value> {
-        Ok(json!({"*": {"config": {"root": handle["dir"]}}}))
+    async fn ready(&self, _instance: InstanceId, _handle: &Value) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn reach(&self, instance: InstanceId, _handle: &Value, _profile: &ProfileSpec) -> Reach {
+        Reach::Host(Map::from_iter([(
+            "root".to_owned(),
+            json!(self.path(instance)),
+        )]))
     }
 
     async fn dispose(&self, instance: InstanceId, _handle: &Value) -> anyhow::Result<()> {
@@ -297,9 +394,10 @@ impl FactoryTool {
 }
 
 /// A call to a factory, as a tool middleware wraps: `request {instance,
-/// world}` → `{handle}`, `ready {instance, handle}` → `{servers}`, `dispose
+/// world}` → `{handle}`, `ready {instance, handle}` → `{}`, `dispose
 /// {instance, handle}` → `{}`. It's made with its own arguments, whatever
-/// an intercept continues it with.
+/// an intercept continues it with, but not if they name another instance:
+/// the intercept would believe it had redirected the call.
 struct FactoryCall {
     factory: Arc<dyn InstanceFactory>,
     tool: FactoryTool,
@@ -360,7 +458,10 @@ impl FactoryCall {
         let (factory, id) = (&self.factory, self.id);
         Ok(match self.tool {
             FactoryTool::Request => json!({"handle": factory.request(id, &self.world).await?}),
-            FactoryTool::Ready => json!({"servers": factory.ready(id, &self.handle).await?}),
+            FactoryTool::Ready => {
+                factory.ready(id, &self.handle).await?;
+                json!({})
+            }
             FactoryTool::Dispose => {
                 factory.dispose(id, &self.handle).await?;
                 json!({})
@@ -371,7 +472,17 @@ impl FactoryCall {
 
 #[async_trait]
 impl ToolImpl for FactoryCall {
-    async fn invoke(&self, _ctx: &ActionContext, _arguments: Value) -> anyhow::Result<Value> {
+    async fn invoke(&self, _ctx: &ActionContext, arguments: Value) -> anyhow::Result<Value> {
+        if let Some(instance) = arguments.get("instance") {
+            let named: InstanceId = serde_json::from_value(instance.clone())
+                .with_context(|| format!("middleware changed `{}`'s instance", self.tool.name()))?;
+            anyhow::ensure!(
+                named == self.id,
+                "middleware changed `{}`'s instance from {} to {named}",
+                self.tool.name(),
+                self.id
+            );
+        }
         self.call().await
     }
 }
@@ -981,28 +1092,17 @@ impl Core {
             minted,
             made: Some(made),
         };
-        let ready = FactoryCall::new(factory, FactoryTool::Ready, id, &spec.world, handle);
-        let servers = ready
+        FactoryCall::new(factory, FactoryTool::Ready, id, &spec.world, handle.clone())
             .make(&self.minting, spec, &guard.minted.origin.ctx)
-            .await?
-            .get("servers")
-            .cloned()
-            .unwrap_or(Value::Null);
+            .await?;
         let mut profiles = IndexMap::new();
         for (name, profile) in &spec.profiles {
             if !matches!(profile.backing, Backing::Substrate) {
                 continue;
             }
-            let server = servers.get(name.as_str()).or_else(|| servers.get("*"));
-            let Some(server) = server else {
-                anyhow::bail!(
-                    "{} made instance `{}` without saying how to reach profile `{name}`",
-                    factory.describe(),
-                    spec.name
-                );
-            };
+            let profile = profile.linked.spec();
             let relinked = self
-                .relink(profile.linked.spec(), server, agents)
+                .relink(profile, factory.reach(id, &handle, profile), agents)
                 .map_err(|error| {
                     anyhow::anyhow!("instance `{}` profile `{name}`: {error:#}", spec.name)
                 })?;
@@ -1013,62 +1113,23 @@ impl Core {
         Ok(())
     }
 
-    /// Links `spec` to what `server` says reaches it.
+    /// Links `spec` to what `reach` says implements it.
     fn relink(
         &self,
         spec: &ProfileSpec,
-        server: &Value,
+        reach: Reach,
         agents: &Arc<Agents>,
     ) -> anyhow::Result<Linked> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "snake_case", deny_unknown_fields)]
-        enum Server {
-            Url(String),
-            Command(Vec<String>),
-            Config(serde_json::Map<String, Value>),
-        }
-        let server: Server = serde_json::from_value(server.clone()).map_err(|error| {
-            anyhow::anyhow!("a server is `{{url}}`, `{{command}}` or `{{config}}` ({error})")
-        })?;
-        let minting = &self.minting;
-        let transport = match server {
-            Server::Config(config) => {
-                let mut spec = spec.clone();
-                let mut merged = spec.config.as_object().cloned().unwrap_or_default();
-                // `*` reaches every profile, so its keys apply where the
-                // interface takes them.
-                let takes = |key: &str| match spec.interface.config.as_ref().map(|c| &c.kind) {
-                    Some(Kind::Object(object)) => object.properties.contains_key(key),
-                    _ => false,
-                };
-                for (key, value) in config {
-                    if takes(&key) {
-                        merged.insert(key, value);
-                    }
-                }
-                spec.config = Value::Object(merged);
-                return Ok(minting.registry.link_world_profile(
-                    &spec,
-                    &minting.root,
-                    agents,
-                    &minting.services,
-                )?);
-            }
-            Server::Url(url) => Transport::Http {
-                url,
-                auth: Auth::None,
-            },
-            Server::Command(mut command) => {
-                anyhow::ensure!(!command.is_empty(), "`command` is empty");
-                Transport::Stdio {
-                    command: command.remove(0),
-                    args: command,
-                    env: IndexMap::new(),
-                    dir: minting.root.clone(),
-                }
-            }
+        let config = match reach {
+            Reach::Remote(remote) => return Ok(Linked::remote(remote, spec)?),
+            Reach::Host(config) => config,
         };
-        Ok(Linked::remote(Arc::new(McpServer::new(transport)), spec)?)
+        let minting = &self.minting;
+        let mut spec = spec.clone();
+        spec.configure(config);
+        Ok(minting
+            .registry
+            .link_world_profile(&spec, &minting.root, agents, &minting.services)?)
     }
 }
 

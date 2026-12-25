@@ -22,6 +22,7 @@ pub mod middleware;
 pub mod mint;
 pub mod object;
 pub mod script;
+pub mod serve;
 pub mod store;
 pub mod template;
 pub mod text;
@@ -33,7 +34,9 @@ pub use address::{Address, AddressError, Depth, Pattern};
 pub use agent::{
     Agent, AgentError, AgentSpec, Embedded, ExitSpec, FACILITATOR, PATCH_INTERFACE, RENDER, START,
 };
-pub use attach::{AttachFailure, AttachProblem, Attachment, Connection, Offer, Remote, Scope};
+pub use attach::{
+    AttachFailure, AttachProblem, Attachment, Connection, Offer, Remote, Route, Scope,
+};
 pub use call::{CALL, CallArgs, CallError, ERROR, SUCCESS};
 pub use export::{ExportCall, ExportError, ExportInstance, ExportWorld};
 pub use facilitator::{Facilitator, FacilitatorParts, IMAGES, REPLY, image_schema};
@@ -52,7 +55,9 @@ pub use link::{
 pub use middleware::{
     Caller, Layer, LayerKind, MIDDLEWARE_INTERFACE, Middleware, NEXT, Selector, Site, Stack,
 };
-pub use mint::{FactoryBinding, InstanceFactory, LIFECYCLE, LocalFactory, Mint, RemoteFactory};
+pub use mint::{
+    FactoryBinding, InstanceFactory, LIFECYCLE, LocalFactory, Mint, Reach, RemoteFactory,
+};
 pub use object::{OBJECT, ObjectArgs};
 pub use script::{SCRIPT, ScriptArgs};
 pub use store::{AgentEvent, ConversationStore, Entry, MemoryStore, NewConversation, Session};

@@ -170,12 +170,14 @@ intercept world="Sandbox" caller="agent" invoke="./approve"
 Only `caller="factory"` sees a factory's calls, which reach it as tools of
 profile `factory` and interface `Factory`, `<instance>/factory/<tool>`: `request`
 (`arguments` `{instance, world}`, result `{handle}`), `ready`
-(`{instance, handle}`, result `{servers}`) and `dispose`
+(`{instance, handle}`) and `dispose`
 (`{instance, handle}`). They run in the frame whose call minted the
 instance, so an approval or a budget can refuse `request` or `ready`, and
 nothing is minted. A `dispose` the intercept doesn't continue is made
 anyway: it can watch a disposal, not stop it. A factory is called with its
-own arguments, whatever the intercept continues it with. It sees a
+own arguments, whatever the intercept continues it with; continuing it with
+another `instance` fails the call. Ids are signed, so one the harness didn't
+mint fails too. It sees a
 [lifecycle](iv-kdl.md#world-attachment)'s calls too, as
 `<instance>/<profile>/ready` and `/dispose`, of interface `Lifecycle`:
 refusing `ready` fails the use of the instance.
@@ -275,7 +277,21 @@ at once; past it, a use waits for one to be disposed.
 without one) under `$IV_STATE_DIR/instances` per instance, cloning on APFS,
 and runs the world's profiles on the host with `root` there. Otherwise the
 factory is an MCP server implementing the prelude's `Factory` interface,
-written as an [`implement`](#implement)'s children.
+written as an [`implement`](#implement)'s children. ivcli connects to it when
+it starts, and doesn't start if that fails: a server that can't make
+instances should refuse to initialize, saying why.
+
+iv holds one connection to a factory's server, and calls the instances' tools
+through it. Such a `tools/list` or `tools/call` has the instance in its
+`_meta`, as `iv/instance`, with the `iv/handle` that `request` returned and the
+profile's `iv/profile`, `iv/interface` and `iv/binding`; the server passes it
+on to the instance. The server never tells iv a command to run or an address
+to connect to. In a VM or container, `ivcli serve --root <dir> --listen <addr>`
+answers these for `ReadFs`, `WriteFs`, `Command`, `Shell` and `Time`; it
+authenticates no one, so the way in has to.
+
+`iv-microvm` is such a server, for AWS Lambda MicroVMs; see
+[`examples/microvm`](../examples/README.md#microvm).
 
 ```kdl
 world Sandbox {

@@ -11,13 +11,13 @@ use indexmap::IndexMap;
 use iv_tests::{ScriptedProvider, scratch};
 use ivagent::{
     Caller, Capability, Deployment, ExportInstance, FactoryBinding, InstanceFactory, Layer,
-    MemoryStore, Middleware, ProviderBinding, ProviderPath, Registry, Runtime, Selector, Services,
-    Site, ToolImpl,
+    MemoryStore, Middleware, ProfileSpec, ProviderBinding, ProviderPath, Reach, Registry, Runtime,
+    Selector, Services, Site, ToolImpl,
 };
 use ivconfig::{Config, build};
 use ivcore::{ActionContext, CallOptions, CallOutcome, InstanceId};
 use ivllm::Message;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::sync::broadcast;
 
 /// `box` is made by the runner, `prep` writes `ready.txt` in it, then
@@ -264,8 +264,12 @@ impl InstanceFactory for Recording {
         Ok(json!({"dir": dir}))
     }
 
-    async fn ready(&self, _instance: InstanceId, handle: &Value) -> anyhow::Result<Value> {
-        Ok(json!({"*": {"config": {"root": handle["dir"]}}}))
+    async fn ready(&self, _instance: InstanceId, _handle: &Value) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn reach(&self, _instance: InstanceId, handle: &Value, _profile: &ProfileSpec) -> Reach {
+        Reach::Host(Map::from_iter([("root".to_owned(), handle["dir"].clone())]))
     }
 
     async fn dispose(&self, _instance: InstanceId, handle: &Value) -> anyhow::Result<()> {
