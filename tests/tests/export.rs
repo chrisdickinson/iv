@@ -18,6 +18,7 @@ const HARNESS: &str = r##"
 export {
     profile shout "patch:shout"
     profile relay "patch:relay"
+    profile joined "patch:joined"
 }
 
 patch shout {
@@ -54,6 +55,43 @@ patch relay {
                 const { output } = await start({ text });
                 return `relayed ${output}`;
             };
+            """#
+        success "done"
+        error "failed"
+    }
+    terminal done {
+        returns "string"
+    }
+    terminal failed {
+        param error "string"
+    }
+}
+
+patch joined {
+    hook start {
+        param text "string"
+        out "left" "right"
+    }
+    render left {
+        field text "left {{text}}"
+        out "both"
+    }
+    render right {
+        field text "right {{text}}"
+        out "both"
+    }
+    wait both {
+        out "merge"
+    }
+    script merge {
+        param results "array" items="object" {
+            param edge "string"
+            param data "any"
+        }
+        returns "string"
+        source #"""
+            export default ({ results }) =>
+                results.map(({ edge, data }) => `${edge}=${data.text}`).sort().join("; ");
             """#
         success "done"
         error "failed"
@@ -122,6 +160,32 @@ async fn test_a_script_calls_into_the_instance_it_runs_under() {
         CallOutcome::Returned {
             terminal: "done".into(),
             data: json!("relayed HI!"),
+        }
+    );
+}
+
+#[tokio::test]
+async fn test_a_script_takes_what_a_wait_joined() {
+    if !toolchain() {
+        return;
+    }
+    let runtime = link();
+    let outcome = runtime
+        .instantiate(&ivcore::spawn(None))
+        .call(
+            "joined",
+            "start",
+            json!({"text": "hi"}),
+            CallOptions::default(),
+        )
+        .unwrap()
+        .outcome()
+        .await;
+    assert_eq!(
+        outcome,
+        CallOutcome::Returned {
+            terminal: "done".into(),
+            data: json!("left.out=left hi; right.out=right hi"),
         }
     );
 }

@@ -35,7 +35,7 @@ use crate::tools::patch::{Agents, Shared};
 use crate::world::ToolImpl;
 
 /// The image format this build writes and reads.
-pub const FORMAT: u32 = 11;
+pub const FORMAT: u32 = 12;
 
 // MARK: Provider slots
 

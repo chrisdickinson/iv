@@ -535,9 +535,9 @@ fn resolve(id: &NodeId, kind: &NodeKind, schema: Option<&Schema>) -> Result<Node
 }
 
 /// Returns the output schema of the join `id`. A Select emits whichever
-/// activation arrives first; a Wait emits a list of `{edge, data}` entries,
-/// tagged by the source of each incoming edge. Joins reached again through a
-/// cycle are typed as `Any`.
+/// activation arrives first; a Wait emits `{results}`, a list of `{edge, data}`
+/// entries tagged by the source of each incoming edge. Joins reached again
+/// through a cycle are typed as `Any`.
 fn join_output(
     id: &NodeId,
     nodes: &IndexMap<NodeId, Node>,
@@ -569,7 +569,7 @@ fn join_output(
     }
     visiting.remove(id);
     match nodes[id].kind {
-        NodeKind::Wait => Schema::array(Schema::any_of(variants)),
+        NodeKind::Wait => Schema::object([("results", Schema::array(Schema::any_of(variants)))]),
         _ => Schema::any_of(variants),
     }
 }

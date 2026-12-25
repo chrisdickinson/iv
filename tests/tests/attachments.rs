@@ -772,7 +772,7 @@ patch pair {{
         let (terminal, read) = read(&export, "pair", hook, "who.txt").await;
         assert_eq!(terminal, "done", "{read}");
         let text = |edge: &str| {
-            let arrived = read.as_array().unwrap();
+            let arrived = read["results"].as_array().unwrap();
             let one = arrived.iter().find(|one| one["edge"] == edge).unwrap();
             one["data"].as_str().unwrap().to_owned()
         };
