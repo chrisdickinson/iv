@@ -79,7 +79,7 @@ url = "2.5.9"
 uuid = { version = "1.29.3", features = ["serde", "v7"] }
 # Runs scripts, and the toolchain that compiles them, as Wasm. Exceptions need
 # `gc`; `cache` keeps compiled modules on disk between runs.
-wasmtime = { version = "51.0.1", default-features = false, features = [
+wasmtime = { version = "52.0.0", default-features = false, features = [
   "anyhow",
   "async",
   "cache",
