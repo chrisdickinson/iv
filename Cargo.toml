@@ -90,7 +90,7 @@ wasmtime = { version = "51.0.1", default-features = false, features = [
   "runtime",
   "std",
 ] }
-wasmtime-wasi = { version = "51.0.1", default-features = false, features = ["p1"] }
+wasmtime-wasi = { version = "52.0.0", default-features = false, features = ["p1"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
