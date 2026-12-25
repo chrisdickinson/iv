@@ -32,6 +32,8 @@ pub enum Filter {
     Code,
     /// Joins an array's items with `, `.
     Join,
+    /// Writes any value as JSON; a string is quoted.
+    Json,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -40,7 +42,7 @@ pub enum TemplateError {
     Unclosed(usize),
     #[error("empty substitution at byte {0}")]
     Empty(usize),
-    #[error("unknown filter `{name}` at byte {offset} (expected `code` or `join`)")]
+    #[error("unknown filter `{name}` at byte {offset} (expected `code`, `join` or `json`)")]
     UnknownFilter { name: String, offset: usize },
     #[error("input has no value at `{0}`")]
     Missing(String),
@@ -53,6 +55,7 @@ impl fmt::Display for Filter {
         f.write_str(match self {
             Filter::Code => "code",
             Filter::Join => "join",
+            Filter::Json => "json",
         })
     }
 }
@@ -87,6 +90,7 @@ impl FromStr for Template {
                 .map(|name| match name.trim() {
                     "code" => Ok(Filter::Code),
                     "join" => Ok(Filter::Join),
+                    "json" => Ok(Filter::Json),
                     other => Err(TemplateError::UnknownFilter {
                         name: other.to_owned(),
                         offset: offset + start,
@@ -192,10 +196,11 @@ impl Template {
     }
 
     /// Returns the input schema the template implies: an open object
-    /// requiring each substituted path. Leaves are strings, or arrays when
-    /// joined; a path used both as a leaf and as a prefix of another path, or
-    /// as leaves of different kinds, accepts any value. A template that
-    /// substitutes only `{{.}}` takes a string (or an array, joined).
+    /// requiring each substituted path. Leaves are strings, arrays when
+    /// joined, or any value when written as JSON; a path used both as a leaf
+    /// and as a prefix of another path, or both as a string and as an array,
+    /// accepts any value. A template that substitutes only `{{.}}` takes
+    /// what that leaf does.
     pub fn schema(&self) -> Schema {
         schema_of([self])
     }
@@ -208,10 +213,12 @@ pub fn schema_of<'t>(templates: impl IntoIterator<Item = &'t Template>) -> Schem
     for template in templates {
         for part in &template.parts {
             if let Part::Var { path, filters } = part {
-                let leaf = if filters.contains(&Filter::Join) {
-                    Schema::array(Schema::any())
-                } else {
-                    Schema::string()
+                // `code` keeps arrays arrays, so the first other filter
+                // decides.
+                let leaf = match filters.iter().find(|filter| **filter != Filter::Code) {
+                    Some(Filter::Join) => Schema::array(Schema::any()),
+                    Some(Filter::Json) => Schema::any(),
+                    _ => Schema::string(),
                 };
                 root.insert(path, leaf);
             }
@@ -236,6 +243,7 @@ impl Filter {
                 items.into_iter().map(text).collect::<Vec<_>>().join(", "),
             )),
             (Filter::Join, _) => None,
+            (Filter::Json, value) => Some(Value::String(value.to_string())),
         }
     }
 }
@@ -260,7 +268,7 @@ impl Shape {
         let Some((head, tail)) = path.split_first() else {
             *self = match self {
                 Shape::Branch(children) if children.is_empty() => Shape::Leaf(leaf),
-                Shape::Leaf(existing) if *existing == leaf => return,
+                Shape::Leaf(existing) => Shape::meet(existing, leaf),
                 _ => Shape::Conflict,
             };
             return;
@@ -278,9 +286,21 @@ impl Shape {
             }
         });
         match (&*child, tail.is_empty()) {
-            (Shape::Leaf(existing), true) if *existing != leaf => *child = Shape::Conflict,
+            (Shape::Leaf(existing), true) => *child = Shape::meet(existing, leaf),
             (Shape::Leaf(_), false) | (Shape::Branch(_), true) => *child = Shape::Conflict,
             _ => child.insert(tail, leaf),
+        }
+    }
+
+    /// Returns the shape of a path substituted as both `a` and `b`. A leaf
+    /// that takes any value gives way to a stricter one.
+    fn meet(a: &Schema, b: Schema) -> Self {
+        if *a == b || b == Schema::any() {
+            Shape::Leaf(a.clone())
+        } else if *a == Schema::any() {
+            Shape::Leaf(b)
+        } else {
+            Shape::Conflict
         }
     }
 
@@ -415,6 +435,16 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_json_writes_any_value() {
+        let template: Template = "{{ all | json }} {{ name | json }}".parse().unwrap();
+        let rendered = template
+            .render(&json!({"all": [{"edge": "a.out", "data": 1}], "name": "Ada"}))
+            .unwrap();
+        assert_eq!(rendered, r#"[{"edge":"a.out","data":1}] "Ada""#);
+        assert_eq!(template.to_string(), "{{all | json}} {{name | json}}");
+    }
+
     // MARK: Schema inference
 
     #[test]
@@ -448,6 +478,39 @@ mod tests {
                 "required": ["items"],
             })
         );
+    }
+
+    #[test]
+    fn test_infers_any_for_json_path() {
+        let template: Template = "{{ items | json }} {{ code | code | json }}"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(template.schema()).unwrap(),
+            json!({
+                "type": "object",
+                "properties": {"items": {}, "code": {}},
+                "required": ["items", "code"],
+            })
+        );
+        let whole: Template = "{{ . | json }}".parse().unwrap();
+        assert_eq!(whole.schema(), Schema::any());
+    }
+
+    #[test]
+    fn test_json_leaves_a_stricter_use_of_its_path() {
+        for source in ["{{a}} {{a | json}}", "{{a | json}} {{a}}"] {
+            let template: Template = source.parse().unwrap();
+            assert_eq!(
+                template.schema(),
+                "{{a}}".parse::<Template>().unwrap().schema(),
+                "{source}"
+            );
+        }
+        for source in ["{{.}} {{. | json}}", "{{. | json}} {{.}}"] {
+            let template: Template = source.parse().unwrap();
+            assert_eq!(template.schema(), Schema::string(), "{source}");
+        }
     }
 
     #[test]

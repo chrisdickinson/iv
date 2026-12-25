@@ -75,9 +75,43 @@ patch review {
 }
 "#;
 
-/// Links `HARNESS` with its workspace at `root`, on `provider`.
-fn link(root: &Path, provider: Arc<ScriptedProvider>) -> Runtime {
-    let config = Config::parse(HARNESS, Path::new("iv.kdl")).unwrap();
+/// Two renders at once, joined for an agent's prompt.
+const JOINED: &str = r#"
+provider main
+export {
+    profile review "patch:review"
+}
+patch review {
+    hook start {
+        param path "string"
+        out "bugs" "style"
+    }
+    render bugs {
+        field report "{{path}} has bugs"
+        out "both"
+    }
+    render style {
+        field report "{{path}} has style"
+        out "both"
+    }
+    wait both {
+        out "merge"
+    }
+    agent merge {
+        provider "main"
+        system "Merge the reports."
+        prompt "{{results | json}}"
+        reply "done"
+    }
+    terminal done {
+        param text "string"
+    }
+}
+"#;
+
+/// Links `source` with its workspace at `root`, on `provider`.
+fn link(source: &str, root: &Path, provider: Arc<ScriptedProvider>) -> Runtime {
+    let config = Config::parse(source, Path::new("iv.kdl")).unwrap();
     let providers = IndexMap::from([(
         "main".to_owned(),
         ProviderBinding {
@@ -124,7 +158,7 @@ async fn test_patch_calls_a_tool_then_an_agent() {
         Message::assistant("Nothing calls it."),
         Message::assistant(r#"{"verdict": {"safe": true}}"#),
     ]));
-    let runtime = link(&root, provider.clone());
+    let runtime = link(HARNESS, &root, provider.clone());
     let outcome = run(&runtime, json!({"path": "old.rs"})).await;
     assert_eq!(
         outcome,
@@ -145,7 +179,7 @@ async fn test_patch_routes_a_failed_call_to_its_error_edge() {
     let root = scratch("patch-review-missing");
     std::fs::create_dir_all(&root).unwrap();
     let provider = Arc::new(ScriptedProvider::new([]));
-    let runtime = link(&root, provider.clone());
+    let runtime = link(HARNESS, &root, provider.clone());
     let CallOutcome::Returned { terminal, data } = run(&runtime, json!({"path": "gone.rs"})).await
     else {
         panic!("the patch didn't return");
@@ -153,6 +187,33 @@ async fn test_patch_routes_a_failed_call_to_its_error_edge() {
     assert_eq!(terminal.as_str(), "failed");
     assert!(data["error"].is_string(), "{data}");
     assert!(provider.seen().is_empty());
+}
+
+#[tokio::test]
+async fn test_an_agent_takes_what_a_wait_joined() {
+    let provider = Arc::new(ScriptedProvider::new([Message::assistant("Merged.")]));
+    let runtime = link(JOINED, Path::new("."), provider.clone());
+    let outcome = run(&runtime, json!({"path": "a.rs"})).await;
+    assert_eq!(
+        outcome,
+        CallOutcome::Returned {
+            terminal: "done".into(),
+            data: json!({"text": "Merged."}),
+        }
+    );
+    let seen = provider.seen();
+    let Message::User { content, .. } = &seen[0].messages[1] else {
+        panic!("{:?}", seen[0].messages);
+    };
+    let mut results: Vec<Value> = serde_json::from_str(content).unwrap();
+    results.sort_by_key(|result| result["edge"].to_string());
+    assert_eq!(
+        json!(results),
+        json!([
+            {"edge": "bugs.out", "data": {"report": "a.rs has bugs"}},
+            {"edge": "style.out", "data": {"report": "a.rs has style"}},
+        ])
+    );
 }
 
 #[test]

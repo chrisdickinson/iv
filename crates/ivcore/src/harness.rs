@@ -606,7 +606,7 @@ impl Actor {
         }
         let id = RecordId::generate();
         let frame = Frame::Action { patch, node: wait };
-        let data = Value::Array(entries);
+        let data = json!({ "results": entries });
         self.insert(id, frame, data.clone(), Some(parent), causes, None);
         self.emit(id, vec![Emission::new(OUT, data)]);
     }

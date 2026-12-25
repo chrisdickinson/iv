@@ -223,10 +223,10 @@ async fn test_wait_joins_every_fanout_thread() {
         outcome,
         CallOutcome::Returned {
             terminal: "done".into(),
-            data: json!([
+            data: json!({"results": [
                 {"edge": "split.left", "data": 1},
                 {"edge": "split.right", "data": 2},
-            ]),
+            ]}),
         }
     );
 }

@@ -924,8 +924,8 @@ A type of action behavior that joins threads. An arriving thread parks: its
 record remains in the tree as a leaf without executing. The Wait fires once
 every live thread under the same parent is parked at it. Threads removed
 without emitting don't count. The Wait then emits a single activation whose
-data is a list of `{edge, data}` entries, one per arrived activation, in order
-of arrival. `edge` names the output the activation was emitted on, as
+data is `{results}`: a list of `{edge, data}` entries, one per arrived
+activation, in order of arrival. `edge` names the output the activation was emitted on, as
 `node.output`. The list is typed as a union of the incoming edges' schemata,
 tagged by `edge`. The resulting record replaces all parked records and
 inherits their shared parent.

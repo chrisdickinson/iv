@@ -2425,7 +2425,7 @@ provider local {
         assert_eq!(read, image);
         assert_eq!(read.hash(), image.hash());
         let file: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(file["format"], 11);
+        assert_eq!(file["format"], 12);
         assert_eq!(file["hash"], image.hash().to_string());
     }
 
@@ -2446,7 +2446,7 @@ provider local {
             Image::from_json(r#"{"format": 1, "hash": "?", "image": {"old": true}}"#).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "the image is format 1; this runner reads format 11"
+            "the image is format 1; this runner reads format 12"
         );
     }
 

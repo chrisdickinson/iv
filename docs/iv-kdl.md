@@ -385,6 +385,13 @@ The [**Prompt**](../taxonomy.md#prompt) template, rendered on every call:
 The agent's input schema is inferred from it, and every variant must infer
 the same one. `{{message}}` by default.
 
+A substituted value must be a string, unless a filter takes something else:
+
+- `{{x | join}}` takes an array, and joins its items with `, `.
+- `{{x | json}}` takes any value, and writes it as JSON.
+- `{{x | code}}` wraps a string in backticks; `{{x | code | join}}`, each item
+  of an array.
+
 ```kdl
 prompt "Fix {{issue}} in {{repo}}."
 ```
@@ -558,7 +565,8 @@ next next {
 
 ## patch render
 
-Renders a template per `field` into an object of strings. Output: `out`.
+Renders a template per `field` into an object of strings, with the same
+filters as a [`prompt`](#patch-agent-prompt). Output: `out`.
 
 ```kdl
 render ask {
@@ -629,11 +637,18 @@ terminal success {
 ## patch wait
 
 A [**Wait Action**](../taxonomy.md#wait-action): continues once every
-thread has arrived, with a list of `{edge, data}`. Output: `out`.
+thread has arrived, with `{results}`: a list of `{edge, data}` in order of
+arrival, where `edge` is the output each came from, as `node.output`. Output:
+`out`.
 
 ```kdl
 wait all {
     out "summarize"
+}
+agent summarize {
+    provider "main"
+    prompt "Summarize these reports:\n\n{{results | json}}"
+    reply "done"
 }
 ```
 
