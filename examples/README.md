@@ -18,7 +18,7 @@ took almost six minutes, and most others one or two.
 | [triggers](#triggers) | a chat, and two that work on your prompt | LM Studio and Apple's on-device model |
 | [mcp](#mcp) | one, with an MCP server's tools | spawns the server |
 | [research](#research) | a lead that calls researchers | LM Studio |
-| [review](#review) | two at once, in a fixed order | LM Studio |
+| [review](#review) | two at once, then one that merges their reports | LM Studio |
 | [sandbox](#sandbox) | a coding agent | a fresh copy of a project per run |
 | [approvals](#approvals) | an operator, and a judge of its commands | middleware |
 | [codemode](#codemode) | one that writes scripts | LM Studio |
@@ -66,7 +66,7 @@ its own conversation, and ends in a typed report. `alt-p` lists what's running.
 ## review
 
 A patch rather than a conversation: it reads a file, has two reviewers look at it
-at once, waits for both, and returns what they found as JSON.
+at once, waits for both, and has a third agent merge their reports.
 
 ```sh
 ivcli --memory -c examples/review/iv.kdl -r examples/review/runner.kdl \
