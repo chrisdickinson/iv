@@ -327,9 +327,21 @@ async fn main() -> anyhow::Result<()> {
             };
             // A fresh instance of the exported world for each call.
             let export = runtime.instantiate(&harness);
-            let outcome = export.call(&name, hook, input, options)?.outcome().await;
+            let call = export.call(&name, hook, input, options)?;
+            let root = call.root();
+            let mut outcome = std::pin::pin!(call.outcome());
+            // Tools are in process groups of their own, so ctrl-c at the
+            // terminal reaches only ivcli.
+            let (outcome, interrupted) = tokio::select! {
+                outcome = &mut outcome => (outcome, false),
+                _ = tokio::signal::ctrl_c() => {
+                    harness.cancel(root);
+                    (outcome.await, true)
+                }
+            };
             close(export, &runtime, &harness).await;
             println!("{}", serde_json::to_string_pretty(&outcome)?);
+            anyhow::ensure!(!interrupted, "interrupted");
             Ok(())
         }
         Command::Patches => {

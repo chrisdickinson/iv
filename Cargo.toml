@@ -61,6 +61,8 @@ serde_json = { version = "1.0.154", features = ["preserve_order"] }
 # Hashes harness images, which name their content by SHA-256, and signs instance
 # ids. Already in the tree through sqlx.
 sha2 = "0.11.2"
+# Kills a tool's process group. Already in the tree through tempfile and others.
+rustix = { version = "1.1.6", features = ["process"] }
 # Raises SIGTSTP safely, so the TUI can suspend on Ctrl+Z. Already in the tree
 # through crossterm.
 signal-hook = "0.4.6"

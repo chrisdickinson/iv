@@ -24,6 +24,7 @@ regex.workspace = true
 # Streamable HTTP, the MCP transport for remote servers.
 reqwest.workspace = true
 rmpv.workspace = true
+rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
