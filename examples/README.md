@@ -116,14 +116,25 @@ terraform -chdir=terraform destroy
 versions.
 
 A VM's disk loads from the image as it's read, at a few MB/s, so the first build
-in one can take longer than a clean build. The Dockerfile's `--warm` command is
+in one is slow. The Dockerfile's `--warm` command is
 what AWS has ready for new VMs. If yours differs, change it to do what your
 agents do first.
 
 A VM ends when its instance does. `iv-microvm` also ends its VMs when ivcli goes
 away, and AWS ends any left after `IV_MICROVM_MAX_LIFETIME` seconds (8 hours by
-default). To look for strays: `aws lambda-microvms list-microvms`. A new AWS
-account may only have the memory quota for one VM of this size at a time.
+default). To look for strays: `aws lambda-microvms list-microvms`.
+
+VMs have 2 GB and one vCPU, and burst to four times that. `TF_VAR_memory_mib` goes
+up to 8192, but a new AWS account may only have the memory quota for one that
+size. These are times for `cargo build --workspace --all-targets`:
+
+| | clean | first change in a new VM | later changes |
+| --- | --- | --- | --- |
+| M1 Max | 74 s | | 10 s |
+| four 2 GB VMs, at once | 131 s each | 62 s | 23 s |
+| one 8 GB VM | 108 s | 125 s | 13 s |
+
+A new VM takes about 7 s to start, run something and end.
 
 ## approvals
 

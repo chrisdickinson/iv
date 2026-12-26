@@ -44,8 +44,8 @@ variable "base_image_version" {
 
 variable "memory_mib" {
   type        = number
-  description = "Baseline memory: 512, 1024, 2048, 4096 or 8192. A vCPU comes with each 2 GiB, and a VM may burst to four times both."
-  default     = 8192
+  description = "Baseline memory: 512, 1024, 2048, 4096 or 8192. A vCPU comes with each 2 GiB, and a VM may burst to four times both. An account's quota is on the sum of this."
+  default     = 2048
 }
 
 provider "aws" {
