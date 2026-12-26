@@ -88,45 +88,42 @@ fresh directory, not isolation: `bash` runs on your machine, as you.
 ## microvm
 
 The agent of `sandbox`, on a VM instead of a directory: a checkout of iv, built.
-`iv.kdl` doesn't know; `runner.kdl` names `iv-microvm` as the factory. **It hasn't
-been run on AWS yet**: iv and `iv-microvm` are tested against a stand-in, and the
-Terraform validates, but the image hasn't been built.
+`iv.kdl` doesn't know; `runner.kdl` names `iv-microvm` as the factory.
 
 Everything on AWS is made ahead of time, by [`terraform/`](microvm/terraform). It
 costs money, mostly while VMs run. In `examples/microvm`:
 
 ```sh
-export AWS_PROFILE=… AWS_REGION=us-east-1
-export TF_VAR_region=$AWS_REGION TF_VAR_base_image_version=…
+export AWS_PROFILE=… AWS_REGION=us-west-2
+export TF_VAR_region=$AWS_REGION TF_VAR_rev=$(git rev-parse HEAD) TF_VAR_base_image_version=…
 
-# 1. The repository, then the image in it, built for arm64.
+# 1. The image, which AWS builds from image/Dockerfile.
 terraform -chdir=terraform init
-terraform -chdir=terraform apply -target=aws_ecr_repository.workspace
-repository=$(terraform -chdir=terraform output -raw repository)
-aws ecr get-login-password | docker login --username AWS --password-stdin "${repository%%/*}"
-docker build --platform linux/arm64 --provenance=false \
-    --build-arg REV=$(git rev-parse HEAD) -t "$repository:latest" image
-docker push "$repository:latest"
-
-# 2. The MicroVM image made from it.
 terraform -chdir=terraform apply
 
-# 3. A script on a VM of its own, then the TUI.
+# 2. A script on a VM of its own, then the TUI.
 export IV_MICROVM_IMAGE=$(terraform -chdir=terraform output -raw image)
 cargo install --path ../../apps/iv-microvm
 ivcli --memory call build '{"command":"nproc; cargo test -p ivcore"}'
 ivcli --memory
 
-# 4. All of it, gone.
+# 3. All of it, gone.
 terraform -chdir=terraform destroy
 ```
 
-`REV` has to be pushed. `aws lambda-microvms list-managed-microvm-image-versions`
-lists base image versions. A new `latest` is picked up by the next `apply`.
+`TF_VAR_rev` has to be pushed; applying with another makes a new image version.
+`aws lambda-microvms list-managed-microvm-image-versions` lists base image
+versions.
+
+A VM's disk loads from the image as it's read, at a few MB/s, so the first build
+in one can take longer than a clean build. The Dockerfile's `--warm` command is
+what AWS has ready for new VMs. If yours differs, change it to do what your
+agents do first.
 
 A VM ends when its instance does. `iv-microvm` also ends its VMs when ivcli goes
 away, and AWS ends any left after `IV_MICROVM_MAX_LIFETIME` seconds (8 hours by
-default). To look for strays: `aws lambda-microvms list-microvms`.
+default). To look for strays: `aws lambda-microvms list-microvms`. A new AWS
+account may only have the memory quota for one VM of this size at a time.
 
 ## approvals
 

@@ -127,6 +127,12 @@ enum Command {
         /// stdio, e.g. `0.0.0.0:8080`.
         #[arg(long)]
         listen: Option<SocketAddr>,
+        /// Runs this with `sh` in `--root` when AWS validates a new MicroVM
+        /// image, which it does in a VM of its own. AWS then has what the
+        /// command read at hand when a VM starts, rather than fetching it on
+        /// first use. The image fails to build if the command does.
+        #[arg(long, requires = "listen")]
+        warm: Option<String>,
     },
 }
 
@@ -154,8 +160,8 @@ async fn main() -> anyhow::Result<()> {
     if matches!(command, Command::Tui { .. }) && !cli.no_nvim {
         nvim::exec();
     }
-    if let Command::Serve { root, listen } = command {
-        return serve::run(root, listen).await;
+    if let Command::Serve { root, listen, warm } = command {
+        return serve::run(root, listen, warm).await;
     }
     // Before building, since the source may not build until the interface
     // is there.

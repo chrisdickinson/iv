@@ -1,5 +1,5 @@
-# What `iv-microvm` needs to exist already: a MicroVM image, made from a container
-# image in ECR. iv only runs it. See ../README.md for the order to apply it in.
+# What `iv-microvm` needs to exist already: a MicroVM image, which AWS
+# builds from ../image/Dockerfile. iv only runs it. See ../../README.md.
 
 terraform {
   required_version = ">= 1.9"
@@ -32,10 +32,9 @@ variable "name" {
   default     = "iv-workspace"
 }
 
-variable "image_tag" {
+variable "rev" {
   type        = string
-  description = "The tag pushed to the ECR repository. Its digest is what's used."
-  default     = "latest"
+  description = "The commit of iv to build. It has to be on GitHub."
 }
 
 variable "base_image_version" {
@@ -60,39 +59,15 @@ provider "awscc" {
 data "aws_caller_identity" "current" {}
 data "aws_partition" "current" {}
 
-# MARK: The container image
-
-resource "aws_ecr_repository" "workspace" {
-  name                 = var.name
-  image_tag_mutability = "MUTABLE"
-  force_delete         = true
-}
-
-resource "aws_ecr_lifecycle_policy" "workspace" {
-  repository = aws_ecr_repository.workspace.name
-  policy = jsonencode({
-    rules = [{
-      rulePriority = 1
-      description  = "These are several gigabytes each."
-      selection    = { tagStatus = "any", countType = "imageCountMoreThan", countNumber = 3 }
-      action       = { type = "expire" }
-    }]
-  })
-}
-
-data "aws_ecr_image" "workspace" {
-  repository_name = aws_ecr_repository.workspace.name
-  image_tag       = var.image_tag
-}
-
-# MARK: The build's source, a Dockerfile naming it
+# MARK: The build's source, the Dockerfile
 
 data "archive_file" "source" {
   type        = "zip"
   output_path = "${path.module}/.terraform/source.zip"
   source {
     filename = "Dockerfile"
-    content  = "FROM ${aws_ecr_repository.workspace.repository_url}@${data.aws_ecr_image.workspace.image_digest}\n"
+    # MicroVM images take no build arguments, so this sets its default.
+    content = replace(file("${path.module}/../image/Dockerfile"), "ARG REV\n", "ARG REV=${var.rev}\n")
   }
 }
 
@@ -111,7 +86,7 @@ resource "aws_s3_bucket_public_access_block" "source" {
 
 resource "aws_s3_object" "source" {
   bucket = aws_s3_bucket.source.id
-  # Named for its content, so a new digest is a new image version.
+  # Named for its content, so a change is a new image version.
   key    = "${data.archive_file.source.output_sha256}.zip"
   source = data.archive_file.source.output_path
 }
@@ -145,20 +120,6 @@ resource "aws_iam_role_policy" "build" {
       },
       {
         Effect   = "Allow"
-        Action   = "ecr:GetAuthorizationToken"
-        Resource = "*"
-      },
-      {
-        Effect = "Allow"
-        Action = [
-          "ecr:BatchCheckLayerAvailability",
-          "ecr:BatchGetImage",
-          "ecr:GetDownloadUrlForLayer",
-        ]
-        Resource = aws_ecr_repository.workspace.arn
-      },
-      {
-        Effect   = "Allow"
         Action   = ["logs:CreateLogGroup", "logs:CreateLogStream", "logs:PutLogEvents"]
         Resource = "arn:${data.aws_partition.current.partition}:logs:${var.region}:${data.aws_caller_identity.current.account_id}:log-group:/aws/lambda-microvms/${var.name}*"
       },
@@ -176,15 +137,19 @@ resource "awscc_lambda_microvm_image" "workspace" {
   base_image_version = var.base_image_version
   code_artifact      = { uri = "s3://${aws_s3_bucket.source.id}/${aws_s3_object.source.key}" }
 
-  # What `docker build` makes on an Apple silicon Mac.
   cpu_configurations = [{ architecture = "ARM_64" }]
   resources          = [{ minimum_memory_in_mi_b = var.memory_mib }]
 
   # `ivcli serve` answers `ready` once it's listening, so the snapshot has it
-  # running.
+  # running. It answers `validate` when `--warm` in the Dockerfile finishes.
   hooks = {
-    port                = 8080
-    microvm_image_hooks = { ready = "ENABLED", ready_timeout_in_seconds = 300 }
+    port = 8080
+    microvm_image_hooks = {
+      ready                       = "ENABLED"
+      ready_timeout_in_seconds    = 300
+      validate                    = "ENABLED"
+      validate_timeout_in_seconds = 1800
+    }
   }
 
   additional_os_capabilities = []
@@ -216,11 +181,6 @@ resource "aws_iam_policy" "run" {
       Resource = "arn:${data.aws_partition.current.partition}:lambda:${var.region}:${data.aws_caller_identity.current.account_id}:microvm-image:${var.name}*"
     }]
   })
-}
-
-output "repository" {
-  description = "Where to push the container image."
-  value       = aws_ecr_repository.workspace.repository_url
 }
 
 output "image" {

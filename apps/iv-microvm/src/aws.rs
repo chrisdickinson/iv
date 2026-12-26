@@ -56,19 +56,16 @@ impl Aws {
     }
 }
 
-/// Returns an SDK error with the service's message, which the error's own
-/// leaves out if it's of a kind the SDK doesn't know, e.g. an expired token.
+/// Returns what the service said, if it answered, or else the SDK's error. The
+/// SDK's leaves out the message of an error it doesn't know, e.g. an expired
+/// token, and repeats that of one it does.
 fn explain<E>(error: SdkError<E>) -> anyhow::Error
 where
     E: ProvideErrorMetadata + std::error::Error + Send + Sync + 'static,
 {
-    let message = error.message().map(str::to_owned);
-    let error = anyhow::Error::new(error);
-    match message {
-        Some(message) if !format!("{error:#}").contains(&message) => {
-            anyhow::anyhow!("{error:#}: {message}")
-        }
-        _ => error,
+    match (error.code(), error.message()) {
+        (Some(code), Some(message)) => anyhow::anyhow!("{message} ({code})"),
+        _ => anyhow::Error::new(error),
     }
 }
 
