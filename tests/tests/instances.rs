@@ -12,11 +12,12 @@ use indexmap::IndexMap;
 use iv_tests::scratch;
 use ivagent::{
     Caller, Deployment, ExportInstance, FactoryBinding, InstanceFactory, Layer, LayerKind,
-    LocalFactory, MemoryStore, Middleware, Registry, Runtime, Selector, Services, Site, ToolImpl,
+    LocalFactory, MemoryStore, Middleware, ProfileSpec, Reach, Registry, Runtime, Selector,
+    Services, Site, ToolImpl,
 };
 use ivconfig::{Config, build};
 use ivcore::{ActionContext, CallOptions, CallOutcome, HarnessHandle, InstanceId};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::sync::broadcast;
 
 const HARNESS: &str = r#"
@@ -132,8 +133,12 @@ impl InstanceFactory for Counting {
         Ok(json!({"dir": dir}))
     }
 
-    async fn ready(&self, _instance: InstanceId, handle: &Value) -> anyhow::Result<Value> {
-        Ok(json!({"*": {"config": {"root": handle["dir"]}}}))
+    async fn ready(&self, _instance: InstanceId, _handle: &Value) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn reach(&self, _instance: InstanceId, handle: &Value, _profile: &ProfileSpec) -> Reach {
+        Reach::Host(Map::from_iter([("root".to_owned(), handle["dir"].clone())]))
     }
 
     async fn dispose(&self, instance: InstanceId, handle: &Value) -> anyhow::Result<()> {

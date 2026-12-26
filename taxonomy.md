@@ -367,9 +367,7 @@ Its tools:
 - `request {instance, world}` → `{handle}`: starts making the instance and
   returns quickly. The harness mints `instance` and records it first, so a
   crash between the two leaves something `dispose` can find.
-- `ready {instance, handle}` → `{servers}`: waits until the instance can be
-  reached, and says how, as MCP servers by profile. The harness attaches the
-  instance's profiles to them.
+- `ready {instance, handle}`: waits until the instance can be reached.
 - `dispose {instance, handle}`: releases it. It accepts an instance it
   doesn't know, so the harness may retry it, and sweep after a crash.
 
@@ -380,9 +378,14 @@ a second interface a factory may also implement.
 A **Runner** gives a world a factory (`world <name> { factory …; max N }`):
 the built-in `local` one, which copies a seed directory per instance and
 runs the world's profiles on the host rooted there, or an MCP server. A
-world without one is minted on the host. `ready` may also answer
-`{config}` for a profile, which runs its built-in implementation on the
-host with that configuration.
+world without one is minted on the host.
+
+The server implementing a factory also serves its instances' tools: the
+harness makes every call on its one connection to the server, naming the
+instance and profile beside the call, and the server passes it on. It
+returns no addresses or commands, so what the harness connects to and runs
+is only what the **Runner** names. `iv-microvm` is one, for AWS Lambda
+MicroVMs.
 
 **Middleware** selecting `caller="factory"` sees its calls as tools of
 profile `factory` of the instance, in the frame that minted it: it may
@@ -480,6 +483,10 @@ long it lives:
   TUI and `ivcli` pass the runner's own, shared by every call.
 - Attached to a world, `instance { with <world> <input> }`: one for each instance of
   that world, minted and disposed with it.
+
+Its id is a UUID signed by the harness, `<version>-<uuid>-<mac>`, and opaque
+to everything else. It isn't a secret: signing it catches one that was
+changed on its way through **Middleware** or a server.
 
 A **Factory** mints it; without one, it's the host the runner runs on, and
 its tools are the ones linked with the image. Tools resolve their instance

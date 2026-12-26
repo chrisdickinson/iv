@@ -12,6 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
+use super::group::Group;
 use crate::interface::{Provided, Request};
 use crate::jobs;
 use crate::world::ToolImpl;
@@ -101,15 +102,15 @@ impl ToolImpl for Run {
                  command. Commands must start with one of: {allowed}. {instead}"
             );
         }
-        let mut child = tokio::process::Command::new(program)
-            .args(rest)
-            .current_dir(&self.0.root)
-            .env("CARGO_TERM_COLOR", "never")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
+        let (mut child, mut group) = Group::spawn(
+            tokio::process::Command::new(program)
+                .args(rest)
+                .current_dir(&self.0.root)
+                .env("CARGO_TERM_COLOR", "never")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )?;
         // Both streams also go to the job's output as they arrive, so a
         // detached run's progress can be read before it ends.
         let sink = jobs::output();
@@ -122,6 +123,7 @@ impl ToolImpl for Run {
         let (status, stdout, stderr) = tokio::time::timeout(self.0.timeout, run)
             .await
             .map_err(|_| anyhow::anyhow!("timed out after {:?}", self.0.timeout))??;
+        group.exited();
         let mut result = json!({
             "stdout": clip(&stdout),
             "stderr": clip(&stderr),

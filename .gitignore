@@ -4,3 +4,7 @@
 *.ivimg
 /.env
 /utils/iv-voice/.build
+# Terraform's providers and state, which names the account.
+.terraform/
+*.tfstate*
+*.tfvars

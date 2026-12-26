@@ -482,9 +482,7 @@ impl RunnerConfig {
                             self.root.clone_into(dir);
                         }
                         let server = McpServer::new(transport).with_browser(self.browser.clone());
-                        Arc::new(RemoteFactory {
-                            remote: Arc::new(server),
-                        })
+                        Arc::new(RemoteFactory::new(Arc::new(server)))
                     }
                 };
                 (world.clone(), FactoryBinding::new(factory, spec.max))
@@ -715,6 +713,11 @@ fn patch_binding(names: &Names<'_>, world: &World, profile: &str) -> Option<Patc
             .map(str::to_owned)
             .collect(),
     })
+}
+
+/// Returns the interfaces every harness has (`std.kdl`), by name.
+pub fn prelude() -> Result<IndexMap<String, Arc<Interface>>, ConfigError> {
+    parse::prelude()
 }
 
 /// Validates `config` and builds its image. Each slot's requirements are

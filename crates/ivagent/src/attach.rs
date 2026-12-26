@@ -14,8 +14,8 @@ use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use ivcore::{ActionContext, Schema};
-use serde_json::Value;
+use ivcore::{ActionContext, InstanceId, Schema};
+use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
 
 use crate::interface::{Implemented, Mismatch, ToolSpec, satisfies};
@@ -75,6 +75,49 @@ pub trait Connection: Send + Sync {
 
     /// Returns whether the connection is gone, so the next use reconnects.
     fn closed(&self) -> bool;
+
+    /// Returns this connection as one to the profile `route` names: its
+    /// tools are that profile's, on that instance.
+    fn routed(&self, route: Route) -> Arc<dyn Connection>;
+}
+
+/// A profile of an instance reached through its factory's connection, which
+/// the instances of one factory share.
+///
+/// It goes with each request as metadata, beside the tool's arguments, so
+/// neither models nor middleware see or change it. The server makes the call
+/// on the instance it names; it never tells the harness how to reach one.
+#[derive(Clone, Debug)]
+pub struct Route {
+    pub instance: InstanceId,
+    /// What the factory's `request` returned for the instance.
+    pub handle: Value,
+    pub profile: String,
+    pub interface: String,
+    /// The profile's binding.
+    pub binding: Value,
+}
+
+impl Route {
+    pub const INSTANCE: &str = "iv/instance";
+    pub const HANDLE: &str = "iv/handle";
+    pub const PROFILE: &str = "iv/profile";
+    pub const INTERFACE: &str = "iv/interface";
+    pub const BINDING: &str = "iv/binding";
+
+    /// Returns the route as an MCP request's `_meta`.
+    pub fn meta(&self) -> Map<String, Value> {
+        [
+            (Self::INSTANCE, json!(self.instance)),
+            (Self::HANDLE, self.handle.clone()),
+            (Self::PROFILE, json!(self.profile)),
+            (Self::INTERFACE, json!(self.interface)),
+            (Self::BINDING, self.binding.clone()),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value))
+        .collect()
+    }
 }
 
 /// A tool a remote provides.

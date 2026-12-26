@@ -13,6 +13,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::command::{clip, drain, returns};
+use super::group::Group;
 use crate::interface::{Provided, Request};
 use crate::jobs;
 use crate::world::ToolImpl;
@@ -62,17 +63,18 @@ impl ToolImpl for Bash {
         let command = arguments["command"]
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("`command` must be a string"))?;
-        // Dropping the call (cancellation) kills the shell. Long-running
-        // scripts are left to the Facilitator's backgrounding.
-        let mut child = tokio::process::Command::new(&self.shell)
-            .arg("-c")
-            .arg(command)
-            .current_dir(&self.root)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
+        // Dropping the call (cancellation) kills the shell and what it's
+        // running. Long-running scripts are left to the Facilitator's
+        // backgrounding.
+        let (mut child, mut group) = Group::spawn(
+            tokio::process::Command::new(&self.shell)
+                .arg("-c")
+                .arg(command)
+                .current_dir(&self.root)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )?;
         // Both streams also go to the job's output as they arrive, so a
         // detached script's progress can be read before it ends.
         let sink = jobs::output();
@@ -81,6 +83,7 @@ impl ToolImpl for Bash {
             drain(child.stderr.take(), sink),
         )?;
         let status = child.wait().await?;
+        group.exited();
         let mut result = json!({
             "stdout": clip(&stdout),
             "stderr": clip(&stderr),
@@ -125,5 +128,41 @@ mod tests {
             result,
             json!({"status": 3, "stdout": "b\n", "stderr": "oops\n"})
         );
+    }
+
+    #[tokio::test]
+    async fn test_cancelling_a_script_ends_what_it_was_running() {
+        let started = std::env::temp_dir().join(format!("iv-shell-group-{}", std::process::id()));
+        let command = format!(
+            "sleep 300 & echo $! > {0}.new; mv {0}.new {0}; wait",
+            started.display()
+        );
+        let (bash, ctx) = (bash(), ctx());
+        let call = bash.invoke(&ctx, json!({ "command": command }));
+        let sleep = async {
+            loop {
+                if let Ok(pid) = std::fs::read_to_string(&started) {
+                    return pid.trim().to_owned();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        let pid = tokio::select! {
+            result = call => panic!("it ended by itself: {result:?}"),
+            pid = sleep => pid,
+        };
+        std::fs::remove_file(&started).unwrap();
+        // `kill -0` succeeds while it's running.
+        for _ in 0..500 {
+            let alive = std::process::Command::new("sh")
+                .args(["-c", &format!("kill -0 {pid} 2>/dev/null")])
+                .status()
+                .unwrap();
+            if !alive.success() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("`sleep` outlived the call");
     }
 }

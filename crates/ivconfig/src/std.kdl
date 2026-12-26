@@ -308,6 +308,12 @@ interface History {
 // implementation should label what it makes with it. `dispose` must accept an instance it
 // doesn't know, and one already gone.
 //
+// The server that implements it also serves the instances' own tools, on the
+// harness's one connection to it. A `tools/list` or `tools/call` whose `_meta`
+// has `iv/instance` is for that instance, not the factory: `iv/handle` is what
+// `request` returned for it, and `iv/profile`, `iv/interface` and `iv/binding`
+// say which of its profiles.
+//
 // A lifecycle (below) decorates what a factory makes.
 interface Factory {
     binding
@@ -320,12 +326,10 @@ interface Factory {
         }
     }
     tool ready {
-        description "Waits until the instance can be reached, then says how: an MCP server per profile, by profile name, or one for every profile."
+        description "Waits until the instance can be reached."
         param instance "string"
         param handle "any"
-        returns "object" {
-            param servers "any" description="By profile, or `*`: `{url}` for streamable HTTP, `{command}` (an array of strings) for stdio, or `{config}` to run the profile's built-in implementation on the host with that configuration."
-        }
+        returns "object" open=#true
     }
     tool dispose {
         description "Releases the instance and everything made for it."

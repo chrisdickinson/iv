@@ -18,7 +18,9 @@ url.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
+axum.workspace = true
 indexmap.workspace = true
+iv-microvm.workspace = true
 ivagent.workspace = true
 ivconfig.workspace = true
 ivscript.workspace = true

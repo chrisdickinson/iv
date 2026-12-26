@@ -11,12 +11,12 @@ use async_trait::async_trait;
 use indexmap::IndexMap;
 use iv_tests::scratch;
 use ivagent::{
-    Deployment, ExportInstance, FactoryBinding, InstanceFactory, Layer, MemoryStore, Registry,
-    Runtime, Selector, Services,
+    Deployment, ExportInstance, FactoryBinding, InstanceFactory, Layer, MemoryStore, ProfileSpec,
+    Reach, Registry, Runtime, Selector, Services,
 };
 use ivconfig::{Config, build};
 use ivcore::{CallOptions, CallOutcome, InstanceId};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::sync::broadcast;
 
 /// Reads a file from the instance it takes, `code`, or from its own,
@@ -194,8 +194,12 @@ impl InstanceFactory for Counting {
         Ok(json!({"dir": dir}))
     }
 
-    async fn ready(&self, _instance: InstanceId, handle: &Value) -> anyhow::Result<Value> {
-        Ok(json!({"*": {"config": {"root": handle["dir"]}}}))
+    async fn ready(&self, _instance: InstanceId, _handle: &Value) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn reach(&self, _instance: InstanceId, handle: &Value, _profile: &ProfileSpec) -> Reach {
+        Reach::Host(Map::from_iter([("root".to_owned(), handle["dir"].clone())]))
     }
 
     async fn dispose(&self, instance: InstanceId, handle: &Value) -> anyhow::Result<()> {
