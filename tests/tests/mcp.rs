@@ -151,6 +151,22 @@ async fn test_abandoned_calls_are_cancelled_on_the_server() {
 }
 
 #[tokio::test]
+async fn test_a_server_that_exits_is_reported_with_its_last_words() {
+    let server = McpServer::new(Transport::Stdio {
+        command: "sh".to_owned(),
+        args: vec!["-c".to_owned(), "echo no image set >&2; exit 1".to_owned()],
+        env: IndexMap::new(),
+        dir: PathBuf::from("."),
+    });
+    let error = server.connect(&Scope::Runner).await.err().unwrap();
+    let error = format!("{error:#}");
+    assert!(
+        error.contains("the server exited:\nno image set"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
 async fn test_unsatisfied_remote_fails_the_root_call() {
     let provider = Arc::new(ScriptedProvider::new([]));
     let config = Config::parse(

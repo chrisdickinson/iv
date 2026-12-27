@@ -12,11 +12,12 @@ use indexmap::IndexMap;
 use iv_tests::scratch;
 use ivagent::{
     Caller, Deployment, ExportInstance, FactoryBinding, InstanceFactory, Layer, LayerKind,
-    LocalFactory, MemoryStore, Middleware, Registry, Runtime, Selector, Services, Site, ToolImpl,
+    LocalFactory, MemoryStore, Middleware, ProfileSpec, Reach, Registry, Runtime, Selector,
+    Services, Site, ToolImpl,
 };
 use ivconfig::{Config, build};
 use ivcore::{ActionContext, CallOptions, CallOutcome, HarnessHandle, InstanceId};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::sync::broadcast;
 
 const HARNESS: &str = r#"
@@ -123,7 +124,12 @@ impl InstanceFactory for Counting {
         "counting".to_owned()
     }
 
-    async fn request(&self, instance: InstanceId, world: &str) -> anyhow::Result<Value> {
+    async fn request(
+        &self,
+        instance: InstanceId,
+        _name: &str,
+        world: &str,
+    ) -> anyhow::Result<Value> {
         assert_eq!(world, "box");
         let dir = self.dir.join(instance.to_string());
         std::fs::create_dir_all(&dir)?;
@@ -132,8 +138,12 @@ impl InstanceFactory for Counting {
         Ok(json!({"dir": dir}))
     }
 
-    async fn ready(&self, _instance: InstanceId, handle: &Value) -> anyhow::Result<Value> {
-        Ok(json!({"*": {"config": {"root": handle["dir"]}}}))
+    async fn ready(&self, _instance: InstanceId, _handle: &Value) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn reach(&self, _instance: InstanceId, handle: &Value, _profile: &ProfileSpec) -> Reach {
+        Reach::Host(Map::from_iter([("root".to_owned(), handle["dir"].clone())]))
     }
 
     async fn dispose(&self, instance: InstanceId, handle: &Value) -> anyhow::Result<()> {
@@ -498,7 +508,10 @@ async fn test_a_factory_intercept_watches_disposal_without_stopping_it() {
         ]
     );
     let seen = watching.seen.lock().unwrap();
-    assert_eq!(seen[0].1, json!({"instance": id, "world": "box"}));
+    assert_eq!(
+        seen[0].1,
+        json!({"instance": id, "name": "own", "world": "box"})
+    );
     assert_eq!(seen[2].1["instance"], json!(id));
     assert!(seen[2].1["handle"]["dir"].is_string(), "{:?}", seen[2].1);
 }

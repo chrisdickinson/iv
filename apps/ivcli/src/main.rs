@@ -1,16 +1,18 @@
 //! The iv command line.
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
+use indexmap::IndexMap;
 use ivagent::mcp::McpServer;
 use ivagent::mcp::oauth::SystemBrowser;
 use ivagent::{
-    AgentEvent, ConversationStore, Deployment, ExportInstance, Image, MemoryStore, Registry,
-    Remote, Runtime, Scope, Services,
+    AgentEvent, ConversationStore, Deployment, ExportInstance, FactoryBinding, Image, MemoryStore,
+    Registry, Remote, Runtime, Scope, Services,
 };
 use ivconfig::{Config, RunnerConfig};
 use ivcore::{CallOptions, HarnessHandle, SessionId, TreeStore};
@@ -19,6 +21,7 @@ use ivstore::PgStore;
 use tokio::sync::broadcast;
 
 mod nvim;
+mod serve;
 
 /// How long an exit waits for instances to be cleaned up.
 const CLOSING: Duration = Duration::from_secs(30);
@@ -91,7 +94,7 @@ enum Command {
     /// OAuth, rather than when an agent first uses them.
     Login {
         /// Only servers implementing this interface, or the profile at this
-        /// address, `<instance>/<profile>`.
+        /// address, `<instance>/<profile>`, or making this world's instances.
         name: Option<String>,
     },
     /// Connects to an MCP server the runner names and writes an interface
@@ -112,6 +115,24 @@ enum Command {
         /// Prints the interface instead of writing it.
         #[arg(long)]
         dry_run: bool,
+    },
+    /// Serves the built-in tools of a directory (`ReadFs`, `WriteFs`,
+    /// `Command`, `Shell`) over MCP, from inside a VM a factory made. It
+    /// takes no harness or runner. Whoever can reach it can run anything.
+    Serve {
+        /// The directory the tools work in.
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        /// Serves streamable HTTP at `/mcp` on this address, rather than
+        /// stdio, e.g. `0.0.0.0:8080`.
+        #[arg(long)]
+        listen: Option<SocketAddr>,
+        /// Runs this with `sh` in `--root` when AWS validates a new MicroVM
+        /// image, which it does in a VM of its own. AWS then has what the
+        /// command read at hand when a VM starts, rather than fetching it on
+        /// first use. The image fails to build if the command does.
+        #[arg(long, requires = "listen")]
+        warm: Option<String>,
     },
 }
 
@@ -138,6 +159,9 @@ async fn main() -> anyhow::Result<()> {
     });
     if matches!(command, Command::Tui { .. }) && !cli.no_nvim {
         nvim::exec();
+    }
+    if let Command::Serve { root, listen, warm } = command {
+        return serve::run(root, listen, warm).await;
     }
     // Before building, since the source may not build until the interface
     // is there.
@@ -229,10 +253,14 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(image = %runtime.image, "linked");
 
     match command {
-        Command::Build { .. } | Command::Login { .. } | Command::Import { .. } => {
+        Command::Build { .. }
+        | Command::Login { .. }
+        | Command::Import { .. }
+        | Command::Serve { .. } => {
             unreachable!("handled before connecting")
         }
         Command::Tui { profile: patch } => {
+            check(&factories).await?;
             let triggers = runner.triggers(&runtime)?;
             anyhow::ensure!(
                 runtime.exports.profiles().contains_key(&patch),
@@ -291,6 +319,7 @@ async fn main() -> anyhow::Result<()> {
             if let Some(session) = session {
                 eprintln!("session {session}");
             }
+            check(&factories).await?;
             tokio::spawn(echo(events.subscribe()));
             let options = CallOptions {
                 session,
@@ -298,9 +327,21 @@ async fn main() -> anyhow::Result<()> {
             };
             // A fresh instance of the exported world for each call.
             let export = runtime.instantiate(&harness);
-            let outcome = export.call(&name, hook, input, options)?.outcome().await;
+            let call = export.call(&name, hook, input, options)?;
+            let root = call.root();
+            let mut outcome = std::pin::pin!(call.outcome());
+            // Tools are in process groups of their own, so ctrl-c at the
+            // terminal reaches only ivcli.
+            let (outcome, interrupted) = tokio::select! {
+                outcome = &mut outcome => (outcome, false),
+                _ = tokio::signal::ctrl_c() => {
+                    harness.cancel(root);
+                    (outcome.await, true)
+                }
+            };
             close(export, &runtime, &harness).await;
             println!("{}", serde_json::to_string_pretty(&outcome)?);
+            anyhow::ensure!(!interrupted, "interrupted");
             Ok(())
         }
         Command::Patches => {
@@ -335,6 +376,21 @@ async fn close(export: Arc<ExportInstance>, runtime: &Runtime, harness: &Harness
     harness.flush().await;
 }
 
+/// Checks each world's factory, so one that can't make instances is known
+/// before an agent needs one.
+async fn check(factories: &IndexMap<String, FactoryBinding>) -> anyhow::Result<()> {
+    let checks = factories.iter().map(|(world, binding)| async move {
+        binding.factory.check().await.with_context(|| {
+            format!(
+                "the factory of world `{world}`, {}, isn't ready",
+                binding.factory.describe()
+            )
+        })
+    });
+    futures::future::try_join_all(checks).await?;
+    Ok(())
+}
+
 /// Connects to each MCP server the runner names, or only `name`'s.
 async fn login(runner: &RunnerConfig, image: &Image, name: Option<&str>) -> anyhow::Result<()> {
     let mut remotes: Vec<(String, Arc<dyn Remote>)> = runner
@@ -351,8 +407,10 @@ async fn login(runner: &RunnerConfig, image: &Image, name: Option<&str>) -> anyh
         }
     }
     remotes.retain(|(label, _)| name.is_none_or(|name| name == label));
+    let mut factories = runner.factories();
+    factories.retain(|world, _| name.is_none_or(|name| name == world));
     anyhow::ensure!(
-        !remotes.is_empty(),
+        !remotes.is_empty() || !factories.is_empty(),
         "the runner implements no {} with an MCP server",
         name.map_or_else(|| "interface".to_owned(), |name| format!("`{name}`"))
     );
@@ -363,6 +421,16 @@ async fn login(runner: &RunnerConfig, image: &Image, name: Option<&str>) -> anyh
             Err(error) => {
                 failed += 1;
                 eprintln!("{label}: {}: {error:#}", remote.describe());
+            }
+        }
+    }
+    for (world, binding) in factories {
+        let factory = binding.factory;
+        match factory.check().await {
+            Ok(()) => eprintln!("{world}: made by {}", factory.describe()),
+            Err(error) => {
+                failed += 1;
+                eprintln!("{world}: {}: {error:#}", factory.describe());
             }
         }
     }

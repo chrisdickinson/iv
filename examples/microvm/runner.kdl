@@ -1,0 +1,27 @@
+// `iv-microvm` makes an AWS Lambda MicroVM for each instance of `Workspace`, and
+// ends it when the instance ends. It takes its configuration from the
+// environment, which it inherits from ivcli:
+//
+//   AWS_PROFILE, AWS_REGION    whose account, and where
+//   IV_MICROVM_IMAGE           the image's ARN: `terraform output -raw image`
+//   IV_MICROVM_IMAGE_VERSION   its version; the latest active one by default
+//   IV_MICROVM_MAX_LIFETIME    seconds until AWS ends a VM iv couldn't
+//
+// README.md says how to make the image.
+world Workspace {
+    factory {
+        command "iv-microvm"
+    }
+    max 4
+}
+
+provider main {
+    kind "openai"
+    capabilities "tools" "structured_output"
+    base_url "http://localhost:1234/v1"
+    model "thinkingmachines/inkling-2-mini"
+    path "thinkingmachines:inkling:2-mini"
+    max_tokens 8192
+    reasoning_effort "low"
+    send_reasoning "always"
+}

@@ -49,6 +49,20 @@ const RENAMED: [(&str, &[&str]); 11] = [
 
 const DEFAULT_PROMPT: &str = "{{message}}";
 
+/// Returns the interfaces every harness has, by name.
+pub(crate) fn prelude() -> Result<IndexMap<String, Arc<Interface>>, ConfigError> {
+    let prelude = Source {
+        path: Path::new("std.kdl"),
+        text: PRELUDE,
+    };
+    let mut interfaces = IndexMap::new();
+    for node in prelude.document()?.nodes() {
+        let interface = prelude.interface(node)?;
+        interfaces.insert(interface.name.clone(), Arc::new(interface));
+    }
+    Ok(interfaces)
+}
+
 /// Parses `text`, read from `path`, into a configuration.
 pub(crate) fn config(text: &str, path: &Path) -> Result<Config, ConfigError> {
     config_importing(text, path, &mut Vec::new())
@@ -61,15 +75,7 @@ fn config_importing(
     path: &Path,
     importing: &mut Vec<PathBuf>,
 ) -> Result<Config, ConfigError> {
-    let prelude = Source {
-        path: Path::new("std.kdl"),
-        text: PRELUDE,
-    };
-    let mut interfaces: IndexMap<String, Arc<Interface>> = IndexMap::new();
-    for node in prelude.document()?.nodes() {
-        let interface = prelude.interface(node)?;
-        interfaces.insert(interface.name.clone(), Arc::new(interface));
-    }
+    let mut interfaces = prelude()?;
     let builtin = interfaces.len();
 
     let source = Source { path, text };

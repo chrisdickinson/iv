@@ -20,6 +20,7 @@ took almost six minutes, and most others one or two.
 | [research](#research) | a lead that calls researchers | LM Studio |
 | [review](#review) | two at once, then one that merges their reports | LM Studio |
 | [sandbox](#sandbox) | a coding agent | a fresh copy of a project per run |
+| [microvm](#microvm) | a coding agent | an AWS Lambda MicroVM per run |
 | [approvals](#approvals) | an operator, and a judge of its commands | middleware |
 | [codemode](#codemode) | one that writes scripts | LM Studio |
 
@@ -83,6 +84,57 @@ lifecycle commits the seed before the agent sees it, and the imported
 fresh directory, not isolation: `bash` runs on your machine, as you.
 
 ![sandbox](sandbox/demo.gif)
+
+## microvm
+
+The agent of `sandbox`, on a VM instead of a directory: a checkout of iv, built.
+`iv.kdl` doesn't know; `runner.kdl` names `iv-microvm` as the factory.
+
+Everything on AWS is made ahead of time, by [`terraform/`](microvm/terraform). It
+costs money, mostly while VMs run. In `examples/microvm`:
+
+```sh
+export AWS_PROFILE=… AWS_REGION=us-west-2
+export TF_VAR_region=$AWS_REGION TF_VAR_rev=$(git rev-parse HEAD) TF_VAR_base_image_version=…
+
+# 1. The image, which AWS builds from image/Dockerfile.
+terraform -chdir=terraform init
+terraform -chdir=terraform apply
+
+# 2. A script on a VM of its own, then the TUI.
+export IV_MICROVM_IMAGE=$(terraform -chdir=terraform output -raw image)
+cargo install --path ../../apps/iv-microvm
+ivcli --memory call build '{"command":"nproc; cargo test -p ivcore"}'
+ivcli --memory
+
+# 3. All of it, gone.
+terraform -chdir=terraform destroy
+```
+
+`TF_VAR_rev` has to be pushed; applying with another makes a new image version.
+`aws lambda-microvms list-managed-microvm-image-versions` lists base image
+versions.
+
+A VM's disk loads from the image as it's read, at a few MB/s, so the first build
+in one is slow. The Dockerfile's `--warm` command is
+what AWS has ready for new VMs. If yours differs, change it to do what your
+agents do first.
+
+A VM ends when its instance does. `iv-microvm` also ends its VMs when ivcli goes
+away, and AWS ends any left after `IV_MICROVM_MAX_LIFETIME` seconds (8 hours by
+default). To look for strays: `aws lambda-microvms list-microvms`.
+
+VMs have 2 GB and one vCPU, and burst to four times that. `TF_VAR_memory_mib` goes
+up to 8192, but a new AWS account may only have the memory quota for one that
+size. These are times for `cargo build --workspace --all-targets`:
+
+| | clean | first change in a new VM | later changes |
+| --- | --- | --- | --- |
+| M1 Max | 74 s | | 10 s |
+| four 2 GB VMs, at once | 131 s each | 62 s | 23 s |
+| one 8 GB VM | 108 s | 125 s | 13 s |
+
+A new VM takes about 7 s to start, run something and end.
 
 ## approvals
 
