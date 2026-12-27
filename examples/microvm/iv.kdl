@@ -1,0 +1,60 @@
+// A coding agent whose workspace is a VM: a checkout of iv with a warm build.
+// This file doesn't say so. runner.kdl gives `Workspace` a factory that makes
+// VMs; under `factory "local"` the same harness works in a directory here.
+
+export {
+    profile chat "patch:coder" { passing vm "vm" }
+    profile build "patch:build"
+}
+
+provider main
+
+world Workspace {
+    profile files "ReadFs"
+    profile edits "WriteFs"
+    profile shell
+}
+
+// Lasts as long as the TUI's run, so the agent keeps its VM across messages.
+instance vm "Workspace"
+
+patch coder {
+    input vm "Workspace"
+    hook start {
+        param message "string"
+        out "coder"
+    }
+    agent coder {
+        provider "main"
+        system """
+            You are a terse coding agent in a checkout of iv, a Rust workspace. It's
+                a VM of your own: build and test as much as you like. Dependencies
+                are built already, so prefer `cargo test -p <crate>` to a clean
+                build. End with `git diff --stat`, then say what you changed in one
+                sentence.
+            """
+        prompt "{{message}}"
+        using "vm"
+        max_turns 60
+        reply "reply"
+    }
+    terminal reply {
+        param text "string"
+    }
+}
+
+// Runs one script in a VM made for the call, without a model: what the VM costs
+// and saves. Several calls at once are several VMs.
+patch build {
+    instance own "Workspace"
+    hook start {
+        param command "string"
+        out "bash"
+    }
+    call bash "own/shell/bash" {
+        success "done"
+        error "failed"
+    }
+    terminal done { returns "any" }
+    terminal failed { param error "string" }
+}

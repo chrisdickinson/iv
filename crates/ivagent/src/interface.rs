@@ -135,6 +135,19 @@ impl ProfileSpec {
             })
     }
 
+    /// Sets those of `keys` that the interface's configuration takes.
+    pub fn configure(&mut self, keys: serde_json::Map<String, Value>) {
+        let Some(Kind::Object(takes)) = self.interface.config.as_ref().map(|c| &c.kind) else {
+            return;
+        };
+        let mut config = self.config.as_object().cloned().unwrap_or_default();
+        config.extend(
+            keys.into_iter()
+                .filter(|(key, _)| takes.properties.contains_key(key)),
+        );
+        self.config = Value::Object(config);
+    }
+
     /// Returns the binding and configuration as one object, as the
     /// implementation receives them. Their schemas share no keys.
     pub fn settings(&self) -> Value {

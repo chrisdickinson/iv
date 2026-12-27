@@ -10,6 +10,7 @@ rust-version = "1.99"
 publish = false
 
 [workspace.dependencies]
+iv-microvm = { path = "apps/iv-microvm" }
 ivagent = { path = "crates/ivagent" }
 ivconfig = { path = "crates/ivconfig" }
 ivcore = { path = "crates/ivcore" }
@@ -25,7 +26,12 @@ async-trait = "0.1.92"
 # The Bedrock provider: Converse API, credentials from the standard AWS chain.
 aws-config = { version = "1.13.4", features = ["behavior-version-latest"] }
 aws-sdk-bedrockruntime = { version = "1.158.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
+# Runs the MicroVMs `iv-microvm` backs instances with.
+aws-sdk-lambdamicrovms = { version = "1.28.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
 aws-smithy-types = "1.9.5"
+# Serves MCP over streamable HTTP: routing, server-sent events and keep-alives
+# over the hyper that's already in the tree.
+axum = { version = "0.8.9", default-features = false, features = ["http1", "http2", "json", "tokio"] }
 # PKCE challenges and `state` for MCP OAuth, base64url-encoded. Already in the
 # tree through reqwest.
 base64 = "0.23.1"
@@ -33,8 +39,11 @@ chrono = { version = "0.4.45", features = ["serde"] }
 clap = { version = "4.6.10", features = ["derive", "env"] }
 crossterm = { version = "0.29.0", features = ["event-stream"] }
 futures = "0.3.34"
-# PKCE verifiers and `state` for MCP OAuth. Already in the tree.
+# PKCE verifiers and `state` for MCP OAuth, and the key instance ids are signed
+# with. Already in the tree.
 getrandom = "0.4.3"
+# Signs instance ids. Already in the tree through sqlx.
+hmac = "0.13.0"
 # Walks a workspace the way ripgrep does, honoring `.gitignore`, for the fs
 # profile's `search` tool.
 ignore = "0.4.35"
@@ -49,9 +58,11 @@ rmpv = "1.3.1"
 reqwest = { version = "0.13.5", features = ["form", "json"] }
 serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
-# Hashes harness images, which name their content by SHA-256. Already in the
-# tree through sqlx.
+# Hashes harness images, which name their content by SHA-256, and signs instance
+# ids. Already in the tree through sqlx.
 sha2 = "0.11.2"
+# Kills a tool's process group. Already in the tree through tempfile and others.
+rustix = { version = "1.1.6", features = ["process"] }
 # Raises SIGTSTP safely, so the TUI can suspend on Ctrl+Z. Already in the tree
 # through crossterm.
 signal-hook = "0.4.6"
