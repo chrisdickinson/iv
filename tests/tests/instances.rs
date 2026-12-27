@@ -18,7 +18,7 @@ use ivagent::{
 use ivconfig::{Config, build};
 use ivcore::{ActionContext, CallOptions, CallOutcome, HarnessHandle, InstanceId};
 use serde_json::{Map, Value, json};
-use tokio::sync::broadcast;
+use tokio::sync::{Notify, broadcast};
 
 const HARNESS: &str = r#"
 world box {
@@ -116,6 +116,14 @@ struct Counting {
     dir: PathBuf,
     made: AtomicUsize,
     disposed: Mutex<Vec<InstanceId>>,
+    /// Told when a `request` starts, which then waits to be let go on.
+    slow: Option<Slow>,
+}
+
+#[derive(Default)]
+struct Slow {
+    started: Notify,
+    finish: Notify,
 }
 
 #[async_trait]
@@ -131,6 +139,10 @@ impl InstanceFactory for Counting {
         world: &str,
     ) -> anyhow::Result<Value> {
         assert_eq!(world, "box");
+        if let Some(slow) = &self.slow {
+            slow.started.notify_one();
+            slow.finish.notified().await;
+        }
         let dir = self.dir.join(instance.to_string());
         std::fs::create_dir_all(&dir)?;
         std::fs::write(dir.join("who.txt"), instance.to_string())?;
@@ -523,4 +535,84 @@ async fn test_only_a_factory_intercept_sees_a_factorys_calls() {
     read(&export, "mine", "who.txt").await;
     factory.until_disposed(1).await;
     assert_eq!(watching.tools(), ["own/files/read_file"]);
+}
+
+/// A use that's cancelled while its factory makes the instance has it made,
+/// then disposed, and holds its place until then.
+#[tokio::test]
+async fn test_a_use_cancelled_during_request_disposes_what_was_made() {
+    let factory = Arc::new(Counting {
+        dir: scratch("instances-cancelled"),
+        slow: Some(Slow::default()),
+        ..Counting::default()
+    });
+    let slow = factory.slow.as_ref().unwrap();
+    let runtime = link(factory.clone(), Some(1));
+    let harness = ivcore::spawn(None);
+    let export = runtime.instantiate(&harness);
+    let input = json!({"path": "who.txt"});
+    let call = export
+        .call("mine", "start", input, CallOptions::default())
+        .unwrap();
+    slow.started.notified().await;
+    harness.cancel(call.root());
+    assert!(matches!(call.outcome().await, CallOutcome::Cancelled));
+    // The next waits for the one still being made.
+    let mut next = std::pin::pin!(read(&export, "mine", "who.txt"));
+    let soon = Duration::from_millis(100);
+    assert!(tokio::time::timeout(soon, &mut next).await.is_err());
+    assert_eq!(factory.made.load(Ordering::SeqCst), 0);
+    slow.finish.notify_one();
+    let id = tokio::select! {
+        _ = &mut next => panic!("it was made before the cancelled one was disposed"),
+        () = async {
+            factory.until_disposed(1).await;
+            slow.started.notified().await;
+        } => {
+            slow.finish.notify_one();
+            next.await
+        }
+    };
+    factory.until_disposed(2).await;
+    assert_eq!(factory.disposed()[1], id);
+    assert_eq!(factory.made.load(Ordering::SeqCst), 2);
+}
+
+/// Has the factory make the instance, then fails the call.
+struct Regretting;
+
+#[async_trait]
+impl Middleware for Regretting {
+    async fn invoke(
+        &self,
+        ctx: &ActionContext,
+        _site: &Site,
+        arguments: Value,
+        next: &Arc<dyn ToolImpl>,
+    ) -> anyhow::Result<Value> {
+        next.invoke(ctx, arguments).await?;
+        anyhow::bail!("on reflection, no")
+    }
+}
+
+#[tokio::test]
+async fn test_an_intercept_refusing_a_made_instance_disposes_it() {
+    let factory = Arc::new(Counting {
+        dir: scratch("instances-regretted"),
+        ..Counting::default()
+    });
+    let layer = Layer {
+        only: Selector {
+            tools: "*/factory/request".parse().unwrap(),
+            caller: Some(Caller::Factory),
+            ..Selector::default()
+        },
+        ..Layer::custom(Arc::new(Regretting))
+    };
+    let runtime = link_with(factory.clone(), None, Arc::new([layer]));
+    let export = runtime.instantiate(&ivcore::spawn(None));
+    let error = refused(&export, "mine").await;
+    assert!(error.contains("on reflection, no"), "{error}");
+    assert_eq!(factory.made.load(Ordering::SeqCst), 1);
+    factory.until_disposed(1).await;
 }

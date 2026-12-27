@@ -393,6 +393,9 @@ profile `factory` of the instance, in the frame that minted it: it may
 refuse `request` or `ready`, but a `dispose` it doesn't continue is made
 anyway.
 
+A use that ends while `request` runs, cancelled say, doesn't cancel it: the
+harness waits for it, then disposes what it made.
+
 Not yet: persisting minted instances, so a crash's leftovers are swept
 with `dispose`.
 

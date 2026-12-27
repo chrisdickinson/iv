@@ -423,6 +423,8 @@ struct FactoryCall {
     /// Whether the factory was called: a `dispose` an intercept didn't
     /// continue is made anyway.
     reached: AtomicBool,
+    /// The handle a `request` returned, locked while one runs.
+    made: Arc<tokio::sync::Mutex<Option<Value>>>,
 }
 
 impl FactoryCall {
@@ -441,6 +443,7 @@ impl FactoryCall {
             world: spec.world.clone(),
             handle,
             reached: AtomicBool::new(false),
+            made: Arc::default(),
         })
     }
 
@@ -472,13 +475,35 @@ impl FactoryCall {
             .await
     }
 
-    async fn call(&self) -> anyhow::Result<Value> {
+    /// Asks the factory for the instance, on a task of its own: cancelling
+    /// the use must not lose track of what's being made. An intercept that
+    /// continues it twice gets the same instance.
+    async fn request(&self) -> anyhow::Result<Value> {
+        let mut made = self.made.clone().lock_owned().await;
         self.reached.store(true, Ordering::SeqCst);
-        let (factory, id) = (&self.factory, self.id);
-        Ok(match self.tool {
-            FactoryTool::Request => {
-                json!({"handle": factory.request(id, &self.name, &self.world).await?})
+        let (factory, id) = (self.factory.clone(), self.id);
+        let (name, world) = (self.name.clone(), self.world.clone());
+        let requesting = tokio::spawn(async move {
+            if made.is_none() {
+                *made = Some(factory.request(id, &name, &world).await?);
             }
+            anyhow::Ok(made.clone().unwrap_or_default())
+        });
+        requesting.await?
+    }
+
+    /// Returns the handle of what it made, if anything, once it's done.
+    async fn take_made(&self) -> Option<Value> {
+        self.made.lock().await.take()
+    }
+
+    async fn call(&self) -> anyhow::Result<Value> {
+        let (factory, id) = (&self.factory, self.id);
+        if !matches!(self.tool, FactoryTool::Request) {
+            self.reached.store(true, Ordering::SeqCst);
+        }
+        Ok(match self.tool {
+            FactoryTool::Request => json!({"handle": self.request().await?}),
             FactoryTool::Ready => {
                 factory.ready(id, &self.handle).await?;
                 json!({})
@@ -1090,8 +1115,14 @@ impl Core {
         };
         let factory = &binding.factory;
         let request = FactoryCall::new(factory, FactoryTool::Request, id, spec, Value::Null);
+        // Disposes what `request` makes, if anything below fails.
+        let guard = DisposeOnDrop {
+            minted,
+            request: Some(request.clone()),
+            permit,
+        };
         let handle = request
-            .make(&self.minting, spec, &minted.origin.ctx)
+            .make(&self.minting, spec, &guard.minted.origin.ctx)
             .await
             .map_err(|error| {
                 anyhow::anyhow!(
@@ -1103,16 +1134,6 @@ impl Core {
             .get("handle")
             .cloned()
             .unwrap_or(Value::Null);
-        // Disposed if anything below fails.
-        let made = Made {
-            factory: factory.clone(),
-            handle: handle.clone(),
-            _permit: permit,
-        };
-        let guard = DisposeOnDrop {
-            minted,
-            made: Some(made),
-        };
         FactoryCall::new(factory, FactoryTool::Ready, id, spec, handle.clone())
             .make(&self.minting, spec, &guard.minted.origin.ctx)
             .await?;
@@ -1129,7 +1150,7 @@ impl Core {
                 })?;
             profiles.insert(name.clone(), relinked);
         }
-        guard.keep(profiles);
+        guard.keep(handle, profiles);
         tracing::debug!(instance = %spec.name, %id, "minted by {}", factory.describe());
         Ok(())
     }
@@ -1183,24 +1204,35 @@ struct Made {
     _permit: Option<OwnedSemaphorePermit>,
 }
 
-/// Disposes a substrate if it's dropped before it's kept.
+/// Disposes what `request` made, or is making, if it's dropped before it's
+/// kept.
 struct DisposeOnDrop<'a> {
     minted: &'a mut Minted,
-    made: Option<Made>,
+    request: Option<Arc<FactoryCall>>,
+    permit: Option<OwnedSemaphorePermit>,
 }
 
 impl DisposeOnDrop<'_> {
-    fn keep(mut self, profiles: IndexMap<String, Linked>) {
-        self.minted.factory = self.made.take();
+    fn keep(mut self, handle: Value, profiles: IndexMap<String, Linked>) {
+        self.minted.factory = self.request.take().map(|request| Made {
+            factory: request.factory.clone(),
+            handle,
+            _permit: self.permit.take(),
+        });
         self.minted.profiles = profiles;
     }
 }
 
 impl Drop for DisposeOnDrop<'_> {
     fn drop(&mut self) {
-        let Some(made) = self.made.take() else {
+        let Some(request) = self.request.take() else {
             return;
         };
+        // Refused or cancelled before the factory heard of it.
+        if !request.reached.load(Ordering::SeqCst) {
+            return;
+        }
+        let permit = self.permit.take();
         let live = self
             .minted
             .live
@@ -1210,8 +1242,15 @@ impl Drop for DisposeOnDrop<'_> {
         let (spec, minting) = (self.minted.spec.clone(), self.minted.minting.clone());
         let (id, origin) = (self.minted.id, self.minted.origin.clone());
         spawn_disposal(id, async move {
-            let under = origin.enter(&minting);
-            made.dispose(id, &spec, &minting, &under.ctx).await;
+            if let Some(handle) = request.take_made().await {
+                let made = Made {
+                    factory: request.factory.clone(),
+                    handle,
+                    _permit: permit,
+                };
+                let under = origin.enter(&minting);
+                made.dispose(id, &spec, &minting, &under.ctx).await;
+            }
             drop(live);
         });
     }
