@@ -361,7 +361,7 @@ Intercepts reach it as **Middleware** linked into its world binding.
 What makes and disposes of an **Instance**'s **Substrate**: a VM, a
 container, a cloud machine, or a clone of a directory. A factory is a
 **Tool Profile** of the prelude's `Factory` interface, so it may be
-built in, an **MCP Server**, or an agent, and **Middleware** sees its calls.
+built in or an **MCP Server**, and **Middleware** sees its calls.
 Its tools:
 
 - `request {instance, name, world}` → `{handle}`: starts making the instance
@@ -376,10 +376,15 @@ The interface declares no **Configuration**: each implementation takes its
 own. Optional abilities, such as forking an instance from another, would be
 a second interface a factory may also implement.
 
-A **Runner** gives a world a factory (`world <name> { factory …; max N }`):
-the built-in `local` one, which copies a seed directory per instance and
-runs the world's profiles on the host rooted there, or an MCP server. A
-world without one is minted on the host.
+A **Runner** names its factories and says which instances each makes, by
+name or by world (`factory <name> { …; max N; makes … }`): the built-in
+`local` one, which copies a seed directory per instance and runs its
+profiles on the host rooted there, or an MCP server. `max` counts them all.
+An instance no factory makes is minted on the host.
+
+**Middleware** may choose another: a runner's patch that intercepts `request`
+continues it with the name of the factory to ask. The factory chosen makes the
+instance and serves every call to it.
 
 The server implementing a factory also serves its instances' tools: the
 harness makes every call on its one connection to the server, naming the
@@ -392,6 +397,9 @@ MicroVMs.
 profile `factory` of the instance, in the frame that minted it: it may
 refuse `request` or `ready`, but a `dispose` it doesn't continue is made
 anyway.
+
+A use that ends while `request` runs, cancelled say, doesn't cancel it: the
+harness waits for it, then disposes what it made.
 
 Not yet: persisting minted instances, so a crash's leftovers are swept
 with `dispose`.
@@ -608,13 +616,14 @@ Patches the **Runner** puts between an image's declared tools and their
 implementations. An `intercept` selects invocations (an **Address**
 pattern, with `*` for any segment; `world=`, matching every instance of a
 world; `interface=`; and `caller=`, "agent" or "patch"; unset matches
-anything) and `invoke=`s a patch of the image instead of the tool. **Link**
+anything) and `invoke=`s a patch instead of the tool: one the runner
+declares, or one the image exports. **Link**
 wraps each profile's implementations in the intercepts covering them, so a
 Facilitator and a **Call Action** see the same stack; intercepts wrap in the
 order the runner lists them, outermost first.
 
-The hook `invoke=` names (`./<profile>[/<hook>]`, the patch's only hook by
-default) receives those of `{tool, world, instance, instance_id, profile,
+The hook `invoke=` names (`patch:<name>[/<hook>]` or `./<profile>[/<hook>]`,
+the patch's only hook by default) receives those of `{tool, world, instance, instance_id, profile,
 interface, arguments}` it declares: `tool` is the tool's **Address**, and
 `instance_id` the **Instance** the call goes to, as minted for the caller;
 it's named before it's minted, so a refused call mints nothing. Its terminals are `success` and `error`, like a **Call Action**'s outputs: whatever reaches `success`
@@ -741,7 +750,11 @@ Unlike a **Conditional Action**, a Router always emits.
 The process that links an **Image** and runs root frames. It owns everything
 tied to a deployment (`runner.kdl`): the provider filling each slot, each
 profile's **Configuration**, its **Middleware**, the database, credentials,
-and the directory relative profile paths resolve against. See the
+and the directory relative profile paths resolve against. It may declare
+**Patches** of its own, for its triggers and middleware to call: they build
+into a second **Image**, linked beside the harness's and reaching nothing of
+it but the call they intercept. Factories and middleware cover both, naming
+the runner's own instances `runner/<name>`. See the
 [runner.kdl reference](docs/runner-kdl.md).
 
 ---

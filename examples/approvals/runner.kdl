@@ -23,10 +23,9 @@ provider judge {
 
 // Each run gets its own copy of ./workspace, so nothing here is changed. It's a
 // copy, not isolation: `bash` still runs on this machine as you.
-world Box {
-    factory "local" {
-        seed "./workspace"
-    }
+factory copies "local" {
+    seed "./workspace"
+    makes world="Box"
 }
 
 middleware {

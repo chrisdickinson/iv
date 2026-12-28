@@ -20,18 +20,20 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::Services;
+use crate::address::{PatchAddress, RUNNER_PREFIX, Side};
 use crate::agent::embedded;
 use crate::attach::Remote;
 use crate::call::{ERROR, SUCCESS};
 use crate::export::{ExportInstance, ExportWorld};
 use crate::interface::{Interface, Linked, ProfileError, ProfileSpec, Rename};
 use crate::link::{LinkContext, LinkedWorld, ProviderBinding, Registry};
-use crate::middleware::{Layer, LayerKind, Site, Stack, fit, intercept_input};
+use crate::middleware::{Layer, LayerKind, NEXT, NextArgs, Site, Stack, fit, intercept_input};
 use crate::mint::{
-    AttachSpec, Backing, FactoryBinding, MintProfile, MintSpec, Minting, Resolve, SlotTool,
+    AttachSpec, Backing, Factories, FactoryBinding, Makes, MintProfile, MintSpec, Minting,
+    Placement, Resolve, SlotTool,
 };
 use crate::text::ProviderPath;
-use crate::tools::patch::{Agents, Shared};
+use crate::tools::patch::{Agents, Calls, Shared};
 use crate::world::ToolImpl;
 
 /// The image format this build writes and reads.
@@ -420,11 +422,25 @@ pub struct Deployment<'a> {
     pub providers: &'a IndexMap<String, ProviderBinding>,
     /// How the runner configures each instance's profiles, by instance.
     pub instances: &'a IndexMap<String, InstanceConfig>,
-    /// How the runner makes instances of each world, by world; a world
-    /// without one is minted on the host.
+    /// What makes instances, by the runner's name for it; one that no
+    /// factory selects is minted on the host.
     pub factories: &'a IndexMap<String, FactoryBinding>,
+    /// The runner's own patches, if it declares any.
+    pub runner: Option<RunnerImage<'a>>,
     /// The directory relative paths in profile config resolve against.
     pub root: &'a Path,
+}
+
+/// The patches a runner declares, which its triggers and middleware call, as
+/// an image exporting each by its name. They link apart from the image the
+/// runner links: they reach only the instances the runner declares for them,
+/// and whatever call they're intercepting. The runner's middleware and
+/// factories select those instances and their worlds as `runner/<name>`.
+#[derive(Clone, Copy)]
+pub struct RunnerImage<'a> {
+    pub image: &'a Image,
+    /// How the runner configures its own instances' profiles, by instance.
+    pub instances: &'a IndexMap<String, InstanceConfig>,
 }
 
 /// How a runner configures one instance's profiles. A profile without
@@ -461,9 +477,20 @@ pub struct Runtime {
     /// The image's world: each exported profile's patch. Unexported
     /// patches link too, but only patches reach them.
     pub exports: Arc<ExportWorld>,
+    /// The runner's own patches, each a profile by its name, if it declares
+    /// any.
+    pub runner: Option<Arc<ExportWorld>>,
 }
 
 impl Runtime {
+    /// The patches of `side`.
+    pub fn world(&self, side: Side) -> Option<&Arc<ExportWorld>> {
+        match side {
+            Side::Image => Some(&self.exports),
+            Side::Runner => self.runner.as_ref(),
+        }
+    }
+
     /// Mints an instance of the image's exported world, whose calls
     /// `harness` runs.
     pub fn instantiate(&self, harness: &HarnessHandle) -> Arc<ExportInstance> {
@@ -475,6 +502,10 @@ impl Runtime {
     /// disposed: for a process about to exit.
     pub async fn close(&self) {
         self.exports.close().await;
+        // Last, as intercepts of what that disposes may use them.
+        if let Some(runner) = &self.runner {
+            runner.close().await;
+        }
     }
 }
 
@@ -523,12 +554,8 @@ pub enum LinkProblem {
     MissingWorld { instance: String, world: String },
     #[error("the runner configures instance `{instance}`, which the image doesn't have")]
     UnknownInstance { instance: String },
-    #[error("the runner gives world `{world}` a factory, but the image has no such world")]
-    UnknownFactory { world: String },
-    #[error(
-        "the runner gives world `{world}` a factory, but only patches implement it, so it has no substrate to make"
-    )]
-    PureFactory { world: String },
+    #[error("factory `{factory}`: {message}")]
+    Factory { factory: String, message: String },
     #[error("world `{world}` attaches itself")]
     AttachmentCycle { world: String },
     #[error(
@@ -541,6 +568,8 @@ pub enum LinkProblem {
         world: String,
         failure: Box<LinkFailure>,
     },
+    #[error("the runner's patches: {}", .failure.problems.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))]
+    Runner { failure: Box<LinkFailure> },
     #[error(
         "the runner configures profile `{profile}` in instance `{instance}`, whose world doesn't \
          have it"
@@ -554,7 +583,10 @@ pub enum LinkProblem {
     #[error("patch `{patch}`: {source}")]
     Patch { patch: String, source: LinkError },
     #[error("intercept `{patch}`: {message}")]
-    Middleware { patch: String, message: String },
+    Middleware {
+        patch: PatchAddress,
+        message: String,
+    },
 }
 
 fn missing(capability: &Capability) -> &'static str {
@@ -581,15 +613,81 @@ impl Image {
     /// cycles. Every problem is collected; a patch with an agent whose slot
     /// or instance failed is skipped.
     pub fn link(&self, deployment: Deployment<'_>) -> Result<Runtime, LinkFailure> {
-        self.link_sharing(deployment, Arc::default())
+        let calls = Arc::<Calls>::default();
+        let sharing = || {
+            Arc::new(Shared {
+                calls: calls.clone(),
+                live: Default::default(),
+            })
+        };
+        let mut problems = self.check_middleware(&deployment);
+        let layers = self.layers(&deployment);
+        let services = Services {
+            middleware: layers.clone().into(),
+            ..deployment.services.clone()
+        };
+        let factories = Arc::new(Factories {
+            bindings: deployment.factories.clone(),
+            layers,
+            calls: calls.clone(),
+        });
+        let mut runner = None;
+        if let Some(RunnerImage { image, instances }) = deployment.runner {
+            let own = Deployment {
+                services: &services,
+                instances,
+                factories: &selecting(deployment.factories, RUNNER_PREFIX),
+                runner: None,
+                ..deployment
+            };
+            match image.link_sharing(own, sharing(), &factories, RUNNER_PREFIX, None) {
+                Ok(linked) => runner = Some(linked.exports),
+                Err(failure) => problems.push(LinkProblem::Runner {
+                    failure: Box::new(failure),
+                }),
+            }
+        }
+        let deployment = Deployment {
+            services: &services,
+            ..deployment
+        };
+        let linked = self.link_sharing(deployment, sharing(), &factories, "", runner);
+        if problems.is_empty() {
+            return linked;
+        }
+        problems.extend(linked.err().map(|f| f.problems).unwrap_or_default());
+        Err(LinkFailure {
+            image: self.hash(),
+            problems,
+        })
+    }
+
+    /// Returns the runner's middleware, each intercept with the hook it calls:
+    /// one may be left out if its patch has only one.
+    fn layers(&self, deployment: &Deployment<'_>) -> Vec<Layer> {
+        let mut layers = deployment.services.middleware.to_vec();
+        for layer in &mut layers {
+            if let LayerKind::Patch(address) = &mut layer.kind
+                && address.hook.is_none()
+            {
+                let image = self.on(address.side, deployment);
+                address.hook = image.and_then(|image| image.only_hook(&address.name));
+            }
+        }
+        layers
     }
 
     /// Links the image as [`Image::link`] does, sharing `shared` with what
-    /// imports it.
+    /// imports it, if anything. What the runner's names for this image's
+    /// instances and worlds start with is `prefix`: nothing, for the one it
+    /// links. `runner` are the runner's own patches.
     fn link_sharing(
         &self,
         deployment: Deployment<'_>,
         shared: Arc<Shared>,
+        factories: &Arc<Factories>,
+        prefix: &str,
+        runner: Option<Arc<ExportWorld>>,
     ) -> Result<Runtime, LinkFailure> {
         let image = self.hash();
         let mut problems = Vec::new();
@@ -614,26 +712,7 @@ impl Image {
         }
 
         problems.extend(self.unknown_config(deployment.instances));
-        problems.extend(
-            deployment
-                .factories
-                .keys()
-                .filter(|world| {
-                    !self.worlds.contains_key(*world) && self.module_of(world).is_none()
-                })
-                .map(|world| LinkProblem::UnknownFactory {
-                    world: world.clone(),
-                }),
-        );
-        problems.extend(
-            deployment
-                .factories
-                .keys()
-                .filter(|world| self.is_pure(world))
-                .map(|world| LinkProblem::PureFactory {
-                    world: world.clone(),
-                }),
-        );
+        problems.extend(self.check_makes(&deployment));
         let interfaces: IndexMap<&str, Arc<Interface>> = self
             .interfaces
             .iter()
@@ -647,26 +726,18 @@ impl Image {
                     .collect(),
             )
             .exporting(self.exports.clone())
-            .sharing(shared.clone()),
+            .sharing(shared.clone())
+            .choosing((prefix == RUNNER_PREFIX).then(|| {
+                let names = factories.bindings.keys();
+                names.cloned().collect()
+            }))
+            .run_by(runner.as_ref().map(|runner| runner.agents().clone())),
         );
-        problems.extend(self.check_middleware(&deployment.services.middleware));
-        // An intercept's hook may be left out if its patch has only one.
-        let layers: Vec<Layer> = deployment
-            .services
-            .middleware
-            .iter()
-            .map(|layer| match &layer.kind {
-                LayerKind::Patch { profile, hook } => Layer {
-                    only: layer.only.clone(),
-                    kind: LayerKind::Patch {
-                        profile: profile.clone(),
-                        hook: hook.clone().or_else(|| self.only_hook(profile)),
-                    },
-                },
-                _ => layer.clone(),
-            })
-            .collect();
-        let stack = Stack::new(&layers, &agents);
+        if prefix.is_empty() {
+            shared.calls.fill(&agents);
+        }
+        let layers = &deployment.services.middleware;
+        let stack = Stack::new(layers, &agents);
         // Each module links once, with the runner's config for it, named
         // `<world>/…`; the importer's middleware wraps only its boundary.
         let mut modules = IndexMap::new();
@@ -678,22 +749,24 @@ impl Image {
                 .iter()
                 .filter_map(|(name, config)| Some((prefixed(name)?, config.clone())))
                 .collect();
-            let factories = deployment
-                .factories
-                .iter()
-                .filter_map(|(name, factory)| Some((prefixed(name)?, factory.clone())))
-                .collect();
             let services = Services {
                 middleware: Arc::new([]),
                 ..deployment.services.clone()
             };
+            let within = format!("{world}/");
             let deployment = Deployment {
                 services: &services,
                 instances: &instances,
-                factories: &factories,
+                factories: &selecting(deployment.factories, &within),
                 ..deployment
             };
-            let linked = module.link_sharing(deployment, shared.clone());
+            let linked = module.link_sharing(
+                deployment,
+                shared.clone(),
+                factories,
+                &format!("{prefix}{within}"),
+                None,
+            );
             match linked {
                 Ok(runtime) => {
                     modules.insert(world.clone(), runtime.exports);
@@ -710,6 +783,8 @@ impl Image {
             interfaces: &interfaces,
             agents: &agents,
             modules: &modules,
+            factories,
+            prefix,
             problems,
         };
         let mut instances = IndexMap::new();
@@ -725,7 +800,7 @@ impl Image {
             let mut profiles = IndexMap::new();
             for (profile, minted) in &spec.profiles {
                 let mut linked = minted.resolved.clone();
-                linked.wrap(&stack, &spec.world, instance);
+                spec.wrap(&mut linked, &stack, None);
                 profiles.insert(profile.clone(), linked);
             }
             instances.insert(instance.clone(), LinkedWorld::new(profiles));
@@ -784,7 +859,7 @@ impl Image {
             services: deployment.services.clone(),
             root: deployment.root.to_owned(),
             agents: Arc::downgrade(&agents),
-            layers: layers.clone(),
+            layers: layers.to_vec(),
         }));
         let capabilities = self
             .exports
@@ -811,31 +886,82 @@ impl Image {
         Ok(Runtime {
             image,
             exports: Arc::new(ExportWorld::new(patches, capabilities, agents)),
+            runner,
         })
     }
 
-    /// Returns a problem for each intercept naming a profile the image
-    /// doesn't export,
-    /// whose `start` hook can't take an intercepted call, or that doesn't
-    /// have exactly the terminals `success` and `error`.
-    fn check_middleware(&self, layers: &[Layer]) -> Vec<LinkProblem> {
+    /// Returns a problem for each selection of a factory that selects
+    /// nothing, an instance nothing makes, or what another factory does. A
+    /// module's are checked as it links, and so are the runner's own, if
+    /// it has any.
+    fn check_makes(&self, deployment: &Deployment<'_>) -> Vec<LinkProblem> {
         let mut problems = Vec::new();
-        for layer in layers {
-            let LayerKind::Patch {
-                profile: name,
-                hook,
-            } = &layer.kind
-            else {
+        let mut selected: Vec<(&Makes, &str)> = Vec::new();
+        for (factory, binding) in deployment.factories {
+            for makes in &binding.makes {
+                let own = makes.name().starts_with(RUNNER_PREFIX);
+                if self.module_of(makes.name()).is_some() || own && deployment.runner.is_some() {
+                    continue;
+                }
+                let world = match makes {
+                    Makes::Instance(name) => self.instances.get(name).map(|i| &i.world),
+                    Makes::World(world) => self.worlds.contains_key(world).then_some(world),
+                };
+                let mut problem = |message: &str| {
+                    problems.push(LinkProblem::Factory {
+                        factory: factory.clone(),
+                        message: format!("it makes {makes}, {message}"),
+                    });
+                };
+                match world {
+                    None if own => problem("and the runner declares no patches of its own"),
+                    None => problem("which the image doesn't have"),
+                    Some(world) if self.is_pure(world) => {
+                        problem("but only patches implement that, so it has no substrate to make")
+                    }
+                    Some(_) => {}
+                }
+                match selected.iter().find(|(other, _)| *other == makes) {
+                    Some((_, other)) => problem(&format!("and so does factory `{other}`")),
+                    None => selected.push((makes, factory)),
+                }
+            }
+        }
+        problems
+    }
+
+    /// Returns the image whose exports are the patches of `side`: this one, or
+    /// the runner's.
+    fn on<'a>(&'a self, side: Side, deployment: &Deployment<'a>) -> Option<&'a Image> {
+        match side {
+            Side::Image => Some(self),
+            Side::Runner => deployment.runner.map(|runner| runner.image),
+        }
+    }
+
+    /// Returns a problem for each intercept naming a patch there isn't, or
+    /// whose hook can't take an intercepted call, or that chooses a factory
+    /// for what isn't one's `request`, or that the runner doesn't have.
+    fn check_middleware(&self, deployment: &Deployment<'_>) -> Vec<LinkProblem> {
+        let mut problems = Vec::new();
+        for layer in deployment.services.middleware.iter() {
+            let LayerKind::Patch(address) = &layer.kind else {
                 continue;
             };
             let mut problem = |message: String| {
                 problems.push(LinkProblem::Middleware {
-                    patch: name.clone(),
+                    patch: address.clone(),
                     message,
                 });
             };
-            let Some(patch) = self.exported(name) else {
-                problem("the image doesn't export it".to_owned());
+            let image = self.on(address.side, deployment);
+            let Some((image, patch)) =
+                image.and_then(|image| Some((image, image.exported(&address.name)?)))
+            else {
+                problem(match address.side {
+                    Side::Image => "the image doesn't export it".to_owned(),
+                    Side::Runner => "the runner declares no such patch".to_owned(),
+                });
                 continue;
             };
             let sample = Site {
@@ -845,47 +971,75 @@ impl Image {
                 interface: String::new(),
                 tool: String::new(),
                 minted: None,
+                factory: layer.only.is_factorys().then(String::new),
             };
-            let hook = match (hook, self.only_hook(name)) {
-                (Some(hook), _) => hook.clone(),
-                (None, Some(hook)) => hook,
-                (None, None) => {
-                    problem(
-                        "its patch has several hooks: name the one that takes the call, \
-                         `./<profile>/<hook>`"
-                            .to_owned(),
-                    );
-                    continue;
-                }
-            };
-            match patch.nodes.get(hook.as_str()) {
-                Some(NodeSpec::Hook { schema }) => {
-                    let input = intercept_input(&sample, Some(InstanceId::generate()), json!({}));
-                    if let Err(error) = schema.validate(&fit(schema, input)) {
-                        problem(format!(
-                            "hook `{hook}` can't take an intercepted call `{{tool, world, \
-                             instance, instance_id, profile, interface, arguments}}` ({error})"
-                        ));
-                    }
-                }
-                _ => problem(format!("it has no hook `{hook}`")),
+            let input = intercept_input(&sample, Some(InstanceId::generate()), json!({}));
+            for message in image.check_intercept(address, patch, &input) {
+                problem(message);
             }
-            let terminals: Vec<&str> = patch
-                .nodes
-                .iter()
-                .filter(|(_, node)| matches!(node, NodeSpec::Terminal { .. }))
-                .map(|(id, _)| id.as_str())
-                .collect();
-            if terminals.len() != 2 || ![SUCCESS, ERROR].iter().all(|t| terminals.contains(t)) {
+            let chosen: Vec<String> = patch.nodes.values().filter_map(chooses).collect();
+            if let Some(factory) = chosen.first()
+                && !layer.only.is_requests()
+            {
                 problem(format!(
-                    "its terminals must be `{SUCCESS}` and `{ERROR}`; it has {}",
-                    terminals
-                        .iter()
-                        .map(|t| format!("`{t}`"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                    "it continues with `factory \"{factory}\"`, so it must select only \
+                     factories' `request`s: `intercept \"*/factory/request\" \
+                     caller=\"factory\"`"
                 ));
             }
+            for factory in chosen {
+                if !deployment.factories.contains_key(&factory) {
+                    problem(format!(
+                        "it continues with factory `{factory}`, which the runner doesn't have"
+                    ));
+                }
+            }
+        }
+        problems
+    }
+
+    /// Says what keeps the runner from calling `patch`, exported as `address`
+    /// names it, with `input`, an intercepted call: the hook must take it,
+    /// and the patch have exactly the terminals `success` and `error`.
+    fn check_intercept(
+        &self,
+        address: &PatchAddress,
+        patch: &PatchSpec,
+        input: &Value,
+    ) -> Vec<String> {
+        let hook = address.hook.clone();
+        let Some(hook) = hook.or_else(|| self.only_hook(&address.name)) else {
+            return vec![format!(
+                "it has several hooks: name the one that takes the call, `{address}/<hook>`"
+            )];
+        };
+        let mut problems = Vec::new();
+        match patch.nodes.get(hook.as_str()) {
+            Some(NodeSpec::Hook { schema }) => {
+                if let Err(error) = schema.validate(&fit(schema, input.clone())) {
+                    problems.push(format!(
+                        "hook `{hook}` can't take an intercepted call `{{tool, world, instance, \
+                         instance_id, profile, interface, arguments}}` ({error})"
+                    ));
+                }
+            }
+            _ => problems.push(format!("it has no hook `{hook}`")),
+        }
+        let terminals: Vec<&str> = patch
+            .nodes
+            .iter()
+            .filter(|(_, node)| matches!(node, NodeSpec::Terminal { .. }))
+            .map(|(id, _)| id.as_str())
+            .collect();
+        if terminals.len() != 2 || ![SUCCESS, ERROR].iter().all(|t| terminals.contains(t)) {
+            problems.push(format!(
+                "its terminals must be `{SUCCESS}` and `{ERROR}`; it has {}",
+                terminals
+                    .iter()
+                    .map(|t| format!("`{t}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
         }
         problems
     }
@@ -969,6 +1123,9 @@ struct InstanceLinker<'a> {
     interfaces: &'a IndexMap<&'a str, Arc<Interface>>,
     agents: &'a Arc<Agents>,
     modules: &'a IndexMap<String, Arc<ExportWorld>>,
+    factories: &'a Arc<Factories>,
+    /// What the runner's names for the image's start with.
+    prefix: &'a str,
     problems: Vec<LinkProblem>,
 }
 
@@ -1044,13 +1201,36 @@ impl InstanceLinker<'_> {
         complete.then(|| MintSpec {
             name: instance.to_owned(),
             world: world.to_owned(),
+            prefix: self.prefix.to_owned(),
             owner: InstanceOwner::Export,
-            factory: self.deployment.factories.get(world).cloned(),
+            placement: self.placement(instance, world, !within.is_empty()),
             profiles,
             module,
             inputs: IndexMap::new(),
             attachments,
         })
+    }
+
+    /// Returns what makes `instance` of `world`: the factory selecting it by
+    /// name, or else by its world. One attached to `instance` goes only by
+    /// its world.
+    fn placement(&self, instance: &str, world: &str, attached: bool) -> Option<Arc<Placement>> {
+        let by_name = Makes::Instance(instance.to_owned());
+        let by_world = Makes::World(world.to_owned());
+        let selecting = |makes: &Makes| {
+            let mut factories = self.deployment.factories.iter();
+            factories.find(|(_, binding)| binding.makes.contains(makes))
+        };
+        let (factory, _) = (!attached)
+            .then(|| selecting(&by_name))
+            .flatten()
+            .or_else(|| selecting(&by_world))?;
+        Some(Arc::new(Placement {
+            factories: self.factories.clone(),
+            factory: factory.clone(),
+            name: format!("{}{instance}", self.prefix),
+            world: format!("{}{world}", self.prefix),
+        }))
     }
 
     /// Links profile `name` of `instance`. One the runner implements is
@@ -1174,6 +1354,38 @@ impl InstanceLinker<'_> {
             profiles,
             slot: true,
         })
+    }
+}
+
+/// Returns `factories`, each making only what it does of the names starting
+/// with `prefix`, which it goes on without.
+fn selecting(
+    factories: &IndexMap<String, FactoryBinding>,
+    prefix: &str,
+) -> IndexMap<String, FactoryBinding> {
+    factories
+        .iter()
+        .map(|(name, binding)| {
+            let makes = binding.makes.iter();
+            let binding = FactoryBinding {
+                makes: makes.filter_map(|makes| makes.within(prefix)).collect(),
+                ..binding.clone()
+            };
+            (name.clone(), binding)
+        })
+        .collect()
+}
+
+/// Returns the factory `node` continues a `request` with, if it's a `next`
+/// that names one.
+fn chooses(node: &NodeSpec) -> Option<String> {
+    match node {
+        NodeSpec::Intrinsic(intrinsic) if intrinsic.name == NEXT => {
+            serde_json::from_value::<NextArgs>(intrinsic.args.clone())
+                .ok()?
+                .factory
+        }
+        _ => None,
     }
 }
 

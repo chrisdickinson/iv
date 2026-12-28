@@ -11,10 +11,11 @@ use indexmap::{IndexMap, IndexSet};
 use ivagent::mcp::oauth::{Browser, OAuth, SystemBrowser};
 use ivagent::mcp::{Auth, McpServer, Transport};
 use ivagent::{
-    Address, AgentSpec, CallArgs, Caller, Capability, Depth, ERROR, ExitSpec, ExportAddress, Image,
+    Address, AgentSpec, CallArgs, Caller, Capability, Depth, ERROR, ExitSpec, Image,
     ImageAttachment, ImageInstance, InstanceConfig, InstanceOwner, Interface, LIFECYCLE, Layer,
-    LayerKind, ObjectArgs, PATCH_INTERFACE, Parameters, Pattern, ProfileSpec, ProviderPath, Reason,
-    Remote, Rename, Requirement, SUCCESS, ScriptArgs, Selector, Slot, Template, Text, ToolSpec,
+    LayerKind, Makes, NextArgs, ObjectArgs, PATCH_INTERFACE, Parameters, PatchAddress, Pattern,
+    ProfileSpec, ProviderPath, RUNNER_PREFIX, Reason, Remote, Rename, Requirement, SUCCESS,
+    ScriptArgs, Selector, Slot, Template, Text, ToolSpec,
 };
 use ivagent::{Delivery, TriggerSpec};
 use ivcore::schema::{Kind, Object};
@@ -23,7 +24,7 @@ use ivllm::{AnthropicConfig, AppleConfig, MistralConfig, SendReasoning};
 use kdl::{KdlDocument, KdlNode, KdlValue};
 use serde_json::{Map, Number, Value};
 
-use crate::bind::{Names, fills, fits, imports};
+use crate::bind::{self, Names, fills, fits, imports};
 use crate::{
     Attachment, Config, ConfigError, PatchConfig, PatchNode, ProviderConfig, ProviderKind,
     RunnerConfig, World,
@@ -31,6 +32,10 @@ use crate::{
 
 /// The interfaces of the built-in tools.
 const PRELUDE: &str = include_str!("std.kdl");
+
+/// Why an image's patch can't name a factory.
+const NOT_CHOOSING: &str =
+    "factories are the runner's, so only a patch in runner.kdl may choose one";
 
 /// What the prelude's interfaces used to be called, and what each is now.
 const RENAMED: [(&str, &[&str]); 11] = [
@@ -51,13 +56,15 @@ const DEFAULT_PROMPT: &str = "{{message}}";
 
 /// Returns the interfaces every harness has, by name.
 pub(crate) fn prelude() -> Result<IndexMap<String, Arc<Interface>>, ConfigError> {
-    let prelude = Source {
-        path: Path::new("std.kdl"),
-        text: PRELUDE,
-    };
+    interfaces(PRELUDE, Path::new("std.kdl"))
+}
+
+/// Returns the interfaces `text`, read from `path`, defines, by name.
+fn interfaces(text: &str, path: &Path) -> Result<IndexMap<String, Arc<Interface>>, ConfigError> {
+    let source = Source { path, text };
     let mut interfaces = IndexMap::new();
-    for node in prelude.document()?.nodes() {
-        let interface = prelude.interface(node)?;
+    for node in source.document()?.nodes() {
+        let interface = source.interface(node)?;
         interfaces.insert(interface.name.clone(), Arc::new(interface));
     }
     Ok(interfaces)
@@ -75,11 +82,51 @@ fn config_importing(
     path: &Path,
     importing: &mut Vec<PathBuf>,
 ) -> Result<Config, ConfigError> {
-    let mut interfaces = prelude()?;
-    let builtin = interfaces.len();
-
     let source = Source { path, text };
     let doc = source.document()?;
+    for patch in doc.nodes().iter().filter(|n| n.name().value() == "patch") {
+        let next = |node: &&KdlNode| node.name().value() == "next";
+        for next in patch.iter_children().filter(next) {
+            if let Some(factory) = source.child(next, "factory")? {
+                return Err(source.error(factory, NOT_CHOOSING));
+            }
+        }
+        if let Some((node, _)) = source.factory_imports(patch)?.first() {
+            return Err(source.error(node, NOT_CHOOSING));
+        }
+    }
+    let own = doc.nodes().iter().chain(
+        doc.nodes()
+            .iter()
+            .filter(|node| node.name().value() == "patch")
+            .flat_map(|patch| patch.iter_children())
+            .filter(|node| node.name().value() == "instance"),
+    );
+    for node in own {
+        if matches!(node.name().value(), "instance" | "input" | "import")
+            && format!("{}/", source.name(node)?) == RUNNER_PREFIX
+        {
+            return Err(source.error(
+                node,
+                format!(
+                    "`runner` is taken: `{RUNNER_PREFIX}<instance>` names the runner's own \
+                     instances, in runner.kdl"
+                ),
+            ));
+        }
+    }
+    harness(source, &doc, prelude()?, importing)
+}
+
+/// Parses `doc`, the harness `source` describes, which may use `interfaces`.
+fn harness(
+    source: Source<'_>,
+    doc: &KdlDocument,
+    mut interfaces: IndexMap<String, Arc<Interface>>,
+    importing: &mut Vec<PathBuf>,
+) -> Result<Config, ConfigError> {
+    let path = source.path;
+    let builtin = interfaces.len();
     // Interfaces come first, so a profile can use one defined below it.
     for node in doc.nodes() {
         if node.name().value() != "interface" {
@@ -100,8 +147,12 @@ fn config_importing(
                 return Err(source.error(
                     node,
                     format!(
-                        "interface `{}` is already defined by the prelude (std.kdl)",
-                        interface.name
+                        "interface `{}` is already defined by {}",
+                        interface.name,
+                        match prelude()?.contains_key(&interface.name) {
+                            true => "the prelude (std.kdl)",
+                            false => "the frontend",
+                        }
                     ),
                 ));
             }
@@ -325,7 +376,7 @@ fn config_importing(
         let patch = source.patch(node, &name, &names)?;
         source.insert(&mut patches, node, "patch", name, patch)?;
     }
-    source.check_worlds(&doc, &names, &exports, &patches)?;
+    source.check_worlds(doc, &names, &exports, &patches)?;
     Ok(Config {
         exports,
         slots,
@@ -357,15 +408,20 @@ pub(crate) fn document(text: &str, path: &Path) -> Result<KdlDocument, ConfigErr
     Source { path, text }.document()
 }
 
-pub(crate) fn runner(text: &str, path: &Path) -> Result<RunnerConfig, ConfigError> {
+/// Its patches may use the interfaces `frontend` defines, besides the
+/// prelude's.
+pub(crate) fn runner(text: &str, path: &Path, frontend: &str) -> Result<RunnerConfig, ConfigError> {
     let source = Source { path, text };
     let doc = source.document()?;
+    let frontend = interfaces(frontend, Path::new("the frontend's interfaces"))?;
+    let mut declared = Vec::new();
+    let mut own_instances = IndexMap::new();
     let mut database_url = None;
     let mut root = None;
     let mut providers = IndexMap::new();
     let mut implementations = IndexMap::new();
     let mut instances = IndexMap::new();
-    let mut worlds = IndexMap::new();
+    let mut factories = IndexMap::new();
     let mut triggers = IndexMap::new();
     let mut middleware = None;
     for node in doc.nodes() {
@@ -392,15 +448,39 @@ pub(crate) fn runner(text: &str, path: &Path) -> Result<RunnerConfig, ConfigErro
                     ),
                 ));
             }
+            // One of the runner's own, for its patches, which it configures
+            // here too.
+            "instance" if node.entries().len() > 1 => {
+                let name = source.name(node)?;
+                let (mut instance, mut config) = (node.clone(), node.clone());
+                instance.clear_children();
+                config.entries_mut().truncate(1);
+                declared.push(instance);
+                let config = source.runner_instance(&config, &name)?;
+                source.insert(&mut own_instances, node, "instance", name, config)?;
+            }
             "instance" => {
                 let name = source.name(node)?;
                 let instance = source.runner_instance(node, &name)?;
                 source.insert(&mut instances, node, "instance", name, instance)?;
             }
+            "patch" | "interface" => declared.push(node.clone()),
+            "factory" => {
+                let name = source.name(node)?;
+                let factory = source.factory(node, &name)?;
+                source.insert(&mut factories, node, "factory", name, factory)?;
+            }
+            "world" if source.child(node, "factory")?.is_none() => declared.push(node.clone()),
             "world" => {
                 let name = source.name(node)?;
-                let world = source.runner_world(node, &name)?;
-                source.insert(&mut worlds, node, "world", name, world)?;
+                return Err(source.error(
+                    node,
+                    format!(
+                        "a factory has a name now, and says what it makes: in place of `world \
+                         \"{name}\"`, write `factory <name> {{ …; makes world=\"{name}\" }}`, or \
+                         `factory <name> \"local\" {{ … }}` for the `local` one"
+                    ),
+                ));
             }
             "root" => root = Some(PathBuf::from(source.string(node)?)),
             "provider" => {
@@ -420,7 +500,7 @@ pub(crate) fn runner(text: &str, path: &Path) -> Result<RunnerConfig, ConfigErro
                     transport,
                 )?;
             }
-            name @ ("default_agent" | "default_patch" | "export" | "interface" | "agent") => {
+            name @ ("default_agent" | "default_patch" | "export" | "input" | "agent") => {
                 return Err(source.error(
                     node,
                     format!("`{name}` describes the harness: it belongs in iv.kdl"),
@@ -431,6 +511,22 @@ pub(crate) fn runner(text: &str, path: &Path) -> Result<RunnerConfig, ConfigErro
             }
         }
     }
+    let middleware = middleware.unwrap_or_default();
+    // An intercept may choose one that makes nothing otherwise.
+    if !middleware
+        .iter()
+        .any(|l| l.only.caller == Some(Caller::Factory))
+        && let Some((name, _)) = factories.iter().find(|(_, f)| f.makes.is_empty())
+    {
+        return Err(ConfigError::Parse {
+            path: path.to_owned(),
+            message: format!(
+                "factory `{name}` makes nothing: give it a `makes \"<instance>\"` or `makes \
+                 world=\"<World>\"`, or choose it with an `intercept caller=\"factory\"`"
+            ),
+        });
+    }
+    let own = source.runner_harness(declared, frontend.clone(), providers.keys(), &factories)?;
     Ok(RunnerConfig {
         database_url,
         root: root.unwrap_or_default(),
@@ -438,13 +534,20 @@ pub(crate) fn runner(text: &str, path: &Path) -> Result<RunnerConfig, ConfigErro
         implementations,
         triggers,
         browser: Arc::new(SystemBrowser::default()),
-        middleware: middleware.unwrap_or_default(),
+        middleware,
         instances: RunnerInstances {
             path: path.to_owned(),
             text: text.into(),
             instances,
         },
-        worlds,
+        own,
+        own_instances: RunnerInstances {
+            path: path.to_owned(),
+            text: text.into(),
+            instances: own_instances,
+        },
+        frontend,
+        factories,
     })
 }
 
@@ -457,16 +560,17 @@ pub(crate) struct RunnerInstances {
     instances: IndexMap<String, RunnerInstance>,
 }
 
-/// A runner's `world` node: how it makes instances of the world.
+/// A runner's `factory` node.
 #[derive(Clone, Debug)]
-pub(crate) struct RunnerWorld {
-    pub(crate) factory: FactorySpec,
-    /// The most instances of the world alive at once.
+pub(crate) struct RunnerFactory {
+    pub(crate) spec: FactorySpec,
+    /// The most of its instances alive at once.
     pub(crate) max: Option<usize>,
+    pub(crate) makes: Vec<Makes>,
 }
 
-/// A world's factory: the built-in `local` one, or an MCP server
-/// implementing the prelude's `Factory` interface.
+/// The built-in `local` factory, or an MCP server implementing the prelude's
+/// `Factory` interface.
 #[derive(Clone, Debug)]
 pub(crate) enum FactorySpec {
     /// Directories on the host, copies of `seed` (relative to the root).
@@ -1232,8 +1336,7 @@ impl Source<'_> {
 // MARK: Triggers
 
 impl Source<'_> {
-    /// Parses a runner's `trigger`: a command or keys that call an exported
-    /// profile.
+    /// Parses a runner's `trigger`: a command or keys that call a patch.
     fn trigger(&self, node: &KdlNode, name: &str) -> Result<TriggerSpec, ConfigError> {
         for child in node.iter_children() {
             let key = child.name().value();
@@ -1241,9 +1344,10 @@ impl Source<'_> {
                 return Err(self.error(
                     child,
                     format!(
-                        "trigger `{name}`: a trigger calls a tool of the incoming world (the \
-                         image's `export`) by address, `call \"./<profile>[/<tool>]\"`, in \
-                         place of `{key}`"
+                        "trigger `{name}`: a trigger calls a patch by address, `call \
+                         \"patch:<name>[/<hook>]\"` for the runner's or `call \
+                         \"./<profile>[/<hook>]\"` for one the image exports, in place of \
+                         `{key}`"
                     ),
                 ));
             }
@@ -1285,7 +1389,7 @@ impl Source<'_> {
         };
         let address = |child: &KdlNode| {
             self.string(child)?
-                .parse::<ExportAddress>()
+                .parse::<PatchAddress>()
                 .map_err(|error| self.error(child, format!("trigger `{name}`: {error}")))
         };
         let call = match self.child(node, "call")? {
@@ -1293,7 +1397,7 @@ impl Source<'_> {
             None => {
                 return Err(self.error(
                     node,
-                    format!("trigger `{name}` is missing `call \"./<profile>[/<tool>]\"`"),
+                    format!("trigger `{name}` is missing its `call`, a patch's address"),
                 ));
             }
         };
@@ -1314,7 +1418,12 @@ impl Source<'_> {
     /// spawned (`command`) or remote (`mcp`). A spawned server runs in the
     /// runner's root, which is filled in once resolved.
     fn implement(&self, node: &KdlNode, interface: &str) -> Result<Transport, ConfigError> {
-        let owner = format!("implementation of `{interface}`");
+        self.server(node, &format!("implementation of `{interface}`"))
+    }
+
+    /// Parses the MCP server `owner`'s node names: `command` and `env`, or
+    /// `mcp` and `auth`.
+    fn server(&self, node: &KdlNode, owner: &str) -> Result<Transport, ConfigError> {
         let mut command = None;
         let mut url = None;
         let mut auth = None;
@@ -1329,7 +1438,7 @@ impl Source<'_> {
                     command = Some((program, words.collect::<Vec<_>>()));
                 }
                 "mcp" => url = Some(self.string(child)?),
-                "auth" => auth = Some(self.auth(child, &owner)?),
+                "auth" => auth = Some(self.auth(child, owner)?),
                 "env" => {
                     for entry in child.entries() {
                         let (Some(key), Some(value)) = (entry.name(), entry.value().as_string())
@@ -1696,91 +1805,95 @@ impl Source<'_> {
 // MARK: Instances
 
 impl Source<'_> {
+    /// Parses `factory <name> ["local"] { …; max N; makes … }`: `seed
+    /// "<dir>"` for the `local` one, or `command …` or `mcp "<url>"` for an
+    /// MCP server implementing the `Factory` interface.
+    fn factory(&self, node: &KdlNode, name: &str) -> Result<RunnerFactory, ConfigError> {
+        let owner = format!("factory `{name}`");
+        let (args, _) = self.entries(node, &[])?;
+        let local = match args[1..] {
+            [] => false,
+            [kind] if kind.as_string() == Some("local") => true,
+            _ => {
+                return Err(self.error(
+                    node,
+                    format!("{owner}: only \"local\" goes after a factory's name"),
+                ));
+            }
+        };
+        let mut makes = Vec::new();
+        for child in node
+            .iter_children()
+            .filter(|child| child.name().value() == "makes")
+        {
+            makes.push(self.makes(child, &owner)?);
+        }
+        let max = self
+            .child(node, "max")?
+            .map(|child| {
+                self.value(child)?
+                    .as_integer()
+                    .and_then(|max| usize::try_from(max).ok())
+                    .filter(|max| *max > 0)
+                    .ok_or_else(|| {
+                        self.error(child, format!("{owner}: `max` is a positive integer"))
+                    })
+            })
+            .transpose()?;
+        let only = |keys: &[&str], what: &str| {
+            let mut children = node.iter_children();
+            match children.find(|child| !keys.contains(&child.name().value())) {
+                Some(child) => {
+                    let key = child.name().value();
+                    Err(self.error(child, format!("{owner}: {what} doesn't take `{key}`")))
+                }
+                None => Ok(()),
+            }
+        };
+        let spec = if local {
+            only(&["seed", "max", "makes"], "a `local` factory")?;
+            let seed = self.child(node, "seed")?;
+            FactorySpec::Local {
+                seed: seed
+                    .map(|seed| self.string(seed).map(PathBuf::from))
+                    .transpose()?,
+            }
+        } else {
+            let known = ["command", "env", "mcp", "auth", "max", "makes"];
+            only(&known, "a factory that isn't `local`")?;
+            let mut server = node.clone();
+            if let Some(children) = server.children_mut() {
+                let ours = |child: &KdlNode| matches!(child.name().value(), "max" | "makes");
+                children.nodes_mut().retain(|child| !ours(child));
+            }
+            FactorySpec::Remote(self.server(&server, &owner)?)
+        };
+        Ok(RunnerFactory { spec, max, makes })
+    }
+
+    /// Parses `makes "<instance>"` or `makes world="<World>"`.
+    fn makes(&self, node: &KdlNode, owner: &str) -> Result<Makes, ConfigError> {
+        let (args, props) = self.entries(node, &["world"])?;
+        let makes = match (args.as_slice(), props.get("world")) {
+            ([name], None) => name
+                .as_string()
+                .map(|name| Makes::Instance(name.to_owned())),
+            ([], Some(world)) => world
+                .as_string()
+                .map(|world| Makes::World(world.to_owned())),
+            _ => None,
+        };
+        makes.ok_or_else(|| {
+            self.error(
+                node,
+                format!("{owner}: `makes` takes an instance's name, or `world=`"),
+            )
+        })
+    }
+
     /// Parses a runner's `instance` node: `profile <name> { }` configures
     /// one of its profiles, and `implement <profile> { }` implements one
     /// with an MCP server.
-    /// Parses `world <name> { factory …; max N }`: `factory "local" { seed
-    /// "<dir>" }`, or `factory { command … }` / `factory { mcp "<url>" }`
-    /// for an MCP server implementing the `Factory` interface.
-    fn runner_world(&self, node: &KdlNode, name: &str) -> Result<RunnerWorld, ConfigError> {
-        let owner = format!("world `{name}`");
-        if node.entries().len() > 1 {
-            return Err(self.error(
-                node,
-                format!("{owner} takes only its name; its `factory` and `max` go in children"),
-            ));
-        }
-        let mut factory = None;
-        let mut max = None;
-        for child in node.iter_children() {
-            match child.name().value() {
-                "factory" => {
-                    let (args, _) = self.entries(child, &[])?;
-                    let spec = match args.as_slice() {
-                        [] => FactorySpec::Remote(self.implement(child, "factory")?),
-                        [kind] if kind.as_string() == Some("local") => {
-                            let mut seed = None;
-                            for grandchild in child.iter_children() {
-                                match grandchild.name().value() {
-                                    "seed" => seed = Some(PathBuf::from(self.string(grandchild)?)),
-                                    other => {
-                                        return Err(self.error(
-                                            grandchild,
-                                            format!(
-                                                "{owner}: the `local` factory takes only `seed`, \
-                                                 not `{other}`"
-                                            ),
-                                        ));
-                                    }
-                                }
-                            }
-                            FactorySpec::Local { seed }
-                        }
-                        _ => {
-                            return Err(self.error(
-                                child,
-                                format!(
-                                    "{owner}: `factory` is `factory \"local\" {{ seed … }}`, or an \
-                                     MCP server: `factory {{ command … }}` or `factory {{ mcp \"<url>\" }}`"
-                                ),
-                            ));
-                        }
-                    };
-                    if factory.replace(spec).is_some() {
-                        return Err(self.error(child, format!("{owner} has two factories")));
-                    }
-                }
-                "max" => {
-                    let count = self
-                        .value(child)?
-                        .as_integer()
-                        .and_then(|max| usize::try_from(max).ok())
-                        .filter(|max| *max > 0)
-                        .ok_or_else(|| {
-                            self.error(child, format!("{owner}: `max` is a positive integer"))
-                        })?;
-                    max = Some(count);
-                }
-                other => {
-                    return Err(self.error(
-                        child,
-                        format!(
-                            "{owner} has unknown child node `{other}` (expected `factory` or `max`); \
-                             the runner configures instances' profiles in `instance` nodes"
-                        ),
-                    ));
-                }
-            }
-        }
-        let factory = factory.ok_or_else(|| {
-            self.error(
-                node,
-                format!("{owner} needs a `factory` to make its instances"),
-            )
-        })?;
-        Ok(RunnerWorld { factory, max })
-    }
-
     fn runner_instance(&self, node: &KdlNode, name: &str) -> Result<RunnerInstance, ConfigError> {
         let owner = format!("instance `{name}`");
         if node.entries().len() > 1 {
@@ -1837,13 +1950,126 @@ impl Source<'_> {
     }
 }
 
+// MARK: The runner's patches
+
+impl Source<'_> {
+    /// Parses what the runner declares for itself, `nodes`: its patches, and
+    /// the interfaces, worlds and instances they use. Each patch is exported
+    /// by its name, and passed the instance named as each of its inputs. Its
+    /// agents' slots are the runner's `providers`.
+    fn runner_harness<'p>(
+        &self,
+        nodes: Vec<KdlNode>,
+        frontend: IndexMap<String, Arc<Interface>>,
+        providers: impl Iterator<Item = &'p String>,
+        factories: &IndexMap<String, RunnerFactory>,
+    ) -> Result<Option<Config>, ConfigError> {
+        let of = |kind: &'static str| nodes.iter().filter(move |n| n.name().value() == kind);
+        if of("patch").next().is_none() {
+            return match nodes.first() {
+                None => Ok(None),
+                Some(node) => Err(self.error(
+                    node,
+                    format!(
+                        "`{}` here is for the runner's own patches, and it declares none; the \
+                         harness's belong in iv.kdl",
+                        node.name().value()
+                    ),
+                )),
+            };
+        }
+        let instances = of("instance")
+            .map(|node| self.name(node))
+            .collect::<Result<HashSet<_>, _>>()?;
+        let mut export = KdlNode::new("export");
+        for patch in of("patch") {
+            let name = self.name(patch)?;
+            for (node, imported) in self.factory_imports(patch)? {
+                if let Some(factory) = imported.iter().find(|f| !factories.contains_key(*f)) {
+                    let names: Vec<_> = factories.keys().map(|n| format!("`{n}`")).collect();
+                    let has = match names.is_empty() {
+                        true => "no factories".to_owned(),
+                        false => names.join(", "),
+                    };
+                    return Err(self.error(
+                        node,
+                        format!(
+                            "patch `{name}` imports `{factory}` from `iv:factories`, but the \
+                             runner has {has}"
+                        ),
+                    ));
+                }
+            }
+            let mut profile = KdlNode::new("profile");
+            // Located by the patch, in errors.
+            profile.set_span(patch.span());
+            profile.push(name.as_str());
+            profile.push(format!("{PATCH_INTERFACE}{name}"));
+            for input in patch
+                .iter_children()
+                .filter(|child| child.name().value() == "input")
+            {
+                let (input_name, world) = self.pair(input, &format!("patch `{name}`"))?;
+                if !instances.contains(&input_name) {
+                    return Err(self.error(
+                        input,
+                        format!(
+                            "patch `{name}` is passed the runner's instance `{input_name}`, and \
+                             there's none: declare `instance {input_name} \"{world}\"`"
+                        ),
+                    ));
+                }
+                let mut passing = KdlNode::new("passing");
+                passing.set_span(input.span());
+                passing.push(input_name.as_str());
+                passing.push(input_name.as_str());
+                profile.ensure_children().nodes_mut().push(passing);
+            }
+            export.ensure_children().nodes_mut().push(profile);
+        }
+        let mut doc = KdlDocument::new();
+        doc.nodes_mut().extend(nodes);
+        doc.nodes_mut().push(export);
+        let mut interfaces = prelude()?;
+        interfaces.extend(frontend);
+        let mut config = harness(*self, &doc, interfaces, &mut Vec::new())?;
+        config.slots = providers
+            .map(|name| (name.clone(), Slot::default()))
+            .collect();
+        Ok(Some(config))
+    }
+}
+
+impl Source<'_> {
+    /// Returns the `source` of each of `patch`'s scripts that imports
+    /// `iv:factories`, and the factories it imports.
+    fn factory_imports<'n>(
+        &self,
+        patch: &'n KdlNode,
+    ) -> Result<Vec<(&'n KdlNode, Vec<String>)>, ConfigError> {
+        let mut found = Vec::new();
+        for script in patch
+            .iter_children()
+            .filter(|n| n.name().value() == "script")
+        {
+            let Some(source) = self.child(script, "source")? else {
+                continue;
+            };
+            if let Some(names) = bind::factories(&self.string(source)?) {
+                found.push((source, names.into_iter().map(str::to_owned).collect()));
+            }
+        }
+        Ok(found)
+    }
+}
+
 // MARK: Middleware
 
 impl Source<'_> {
     /// Parses `middleware { intercept … }`: each intercept selects
     /// invocations by an address pattern (`code/cargo/*`), `world=`,
     /// `interface=` and `caller=` ("agent" or "patch"), and `invoke=`s a
-    /// patch of the image.
+    /// patch.
     /// A `background` selects the same way (agents' calls only) and lets an
     /// agent stop waiting on a covered call after `yield_secs=`, leaving it
     /// running as a job.
@@ -1951,17 +2177,15 @@ impl Source<'_> {
                     let invoke = get("invoke")?.ok_or_else(|| {
                         self.error(
                             child,
-                            "`intercept` needs `invoke=\"./<profile>[/<hook>]\"`, the \
-                             exported profile whose patch's hook takes the call",
+                            "`intercept` needs `invoke=`, the patch whose hook takes the call: \
+                             `\"patch:<name>[/<hook>]\"` for the runner's, or \
+                             `\"./<profile>[/<hook>]\"` for one the image exports",
                         )
                     })?;
                     let address = invoke
-                        .parse::<ExportAddress>()
+                        .parse::<PatchAddress>()
                         .map_err(|error| self.error(child, format!("`invoke=`: {error}")))?;
-                    LayerKind::Patch {
-                        profile: address.profile,
-                        hook: address.tool,
-                    }
+                    LayerKind::Patch(address)
                 };
                 let interface = get("interface")?;
                 if let Some(interface) = &interface {
@@ -3399,7 +3623,8 @@ impl Source<'_> {
                 }
                 "next" => {
                     self.entries_named(child, &[], &owner)?;
-                    (PatchNode::Next, outputs)
+                    let factory = self.child_string(child, "factory")?;
+                    (PatchNode::Next(NextArgs { factory }), outputs)
                 }
                 "hook" | "terminal" => {
                     self.entries_named(child, &[], &owner)?;
@@ -3584,6 +3809,7 @@ impl Source<'_> {
                 "terminal" => &["param", "returns"],
                 "script" => &["param", "returns", "source", "using"],
                 "call" => &["passing"],
+                "next" => &["factory"],
                 "render" => &["field"],
                 "agent" => Self::AGENT_KEYS,
                 _ => &[],

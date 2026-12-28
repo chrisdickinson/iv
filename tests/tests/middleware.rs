@@ -316,6 +316,7 @@ fn link_with(
             providers: &providers,
             instances: &worlds,
             factories: &IndexMap::new(),
+            runner: None,
             root,
         })
         .unwrap()

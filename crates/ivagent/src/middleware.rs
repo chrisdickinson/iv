@@ -1,12 +1,14 @@
 //! Middleware: patches the runner puts between a definition's declared tools
 //! and their implementations.
 //!
-//! An `intercept` names a patch of the image and the tools it covers. Each
-//! covered invocation calls the patch instead of the tool, through the hook
-//! `invoke=` names (`./<profile>[/<hook>]`, the profile's only hook by
-//! default), which receives `{tool, world, instance, instance_id, profile,
+//! An `intercept` names a patch, of the runner or one the image exports, and
+//! the tools it covers. Each covered invocation calls the patch instead of
+//! the tool, through the hook `invoke=` names (`patch:<name>[/<hook>]` or
+//! `./<profile>[/<hook>]`, the patch's only hook by default), which receives `{tool, world, instance, instance_id, profile,
 //! interface, arguments}`: `tool` is the tool's address, and `instance_id`
-//! the instance the call resolves to, as minted for the caller. Whatever
+//! the instance the call resolves to, as minted for the caller. A factory's
+//! own call also has `factory`, its name in runner.kdl; continuing `request`
+//! with another `factory` has that one make the instance. Whatever
 //! reaches its `success` terminal is the tool's result; reaching `error`
 //! (`{error}`) fails the invocation. Inside, the patch continues to the
 //! intercepted destination (the next intercept, and finally the tool) with
@@ -30,12 +32,14 @@ use ivcore::{
     ActionContext, Behavior, CallOptions, CallOutcome, Emission, InstanceId, Intrinsic, RecordId,
     Schema, Signature,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::address::{Address, Pattern};
+use crate::address::{Address, PatchAddress, Pattern, RUNNER_PREFIX};
 use crate::call::{ERROR, SUCCESS};
 use crate::interface::{Provided, Request};
 use crate::link::LinkContext;
+use crate::mint::{FACTORY, FACTORY_INTERFACE, REQUEST};
 use crate::tools::patch::{Agents, CancelOnDrop, Frame};
 use crate::world::{Inherited, ToolImpl};
 
@@ -47,7 +51,8 @@ pub const MIDDLEWARE_INTERFACE: &str = "Middleware";
 /// Where an invocation is going.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Site {
-    /// The world the profile belongs to.
+    /// The world the profile belongs to. One of the runner's own starts with
+    /// [`RUNNER_PREFIX`], as its instances do.
     pub world: String,
     /// The instance of that world the call goes to.
     pub instance: String,
@@ -58,6 +63,8 @@ pub struct Site {
     /// The instance the call goes to, when the site is pinned to one: an
     /// importer's instance, called from inside a module it was passed to.
     pub minted: Option<InstanceId>,
+    /// For a factory's own call: the factory, as the runner names it.
+    pub factory: Option<String>,
 }
 
 impl Site {
@@ -65,11 +72,16 @@ impl Site {
     pub fn address(&self) -> Address {
         Address::tool(&self.instance, &self.profile, &self.tool)
     }
+
+    /// Whether it's a factory's `request`, continuing which may name the
+    /// factory.
+    fn is_request(&self) -> bool {
+        self.factory.is_some() && self.tool == REQUEST
+    }
 }
 
 /// Who invokes a tool: an agent's model, a patch's Call Action or script,
-/// or the harness minting or disposing of an instance with its world's
-/// factory.
+/// or the harness minting or disposing of an instance with its factory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Caller {
     Agent,
@@ -107,6 +119,19 @@ pub struct Selector {
 }
 
 impl Selector {
+    /// Whether it covers only factories' own calls, which name the factory;
+    /// [`Caller::Factory`] alone covers lifecycles' calls too.
+    pub(crate) fn is_factorys(&self) -> bool {
+        self.caller == Some(Caller::Factory)
+            && (self.tools.profile.as_deref() == Some(FACTORY)
+                || self.interface.as_deref() == Some(FACTORY_INTERFACE))
+    }
+
+    /// Whether it covers only factories' `request`s.
+    pub(crate) fn is_requests(&self) -> bool {
+        self.is_factorys() && self.tools.tool.as_deref() == Some(REQUEST)
+    }
+
     pub fn matches(&self, site: &Site, caller: Caller) -> bool {
         let is = |want: &Option<String>, have: &str| want.as_deref().is_none_or(|w| w == have);
         self.tools
@@ -129,13 +154,9 @@ pub struct Layer {
 
 #[derive(Clone)]
 pub enum LayerKind {
-    /// Calls a hook of a profile of the image's exports
-    /// (`./<profile>[/<hook>]` in runner.kdl); without a hook, its patch's
-    /// only one, which [`Image::link`](crate::Image::link) fills in.
-    Patch {
-        profile: String,
-        hook: Option<String>,
-    },
+    /// Calls a patch of the runner's, or one the image exports; without a
+    /// hook, its only one, which [`Image::link`](crate::Image::link) fills in.
+    Patch(PatchAddress),
     Custom(Arc<dyn Middleware>),
     /// Lets an agent's Facilitator stop waiting on a covered invocation
     /// after `yield_after`, leaving it running as a job (see
@@ -150,8 +171,8 @@ impl std::fmt::Debug for Layer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut debug = f.debug_struct("Layer");
         match &self.kind {
-            LayerKind::Patch { profile, hook } => {
-                debug.field("invoke", profile).field("hook", hook);
+            LayerKind::Patch(address) => {
+                debug.field("invoke", &address.to_string());
             }
             LayerKind::Background { yield_after } => {
                 debug.field("background", yield_after);
@@ -168,10 +189,7 @@ impl Layer {
     pub fn patch(profile: impl Into<String>) -> Self {
         Self {
             only: Selector::default(),
-            kind: LayerKind::Patch {
-                profile: profile.into(),
-                hook: None,
-            },
+            kind: LayerKind::Patch(PatchAddress::export(profile)),
         }
     }
 
@@ -183,7 +201,6 @@ impl Layer {
     }
 }
 
-/// The input an intercepting patch's `start` hook receives.
 /// Keeps what a closed object `schema` declares of `input`: a hook takes
 /// the fields of an intercepted call it names, and no others.
 pub fn fit(schema: &Schema, input: Value) -> Value {
@@ -205,8 +222,9 @@ pub fn fit(schema: &Schema, input: Value) -> Value {
     }
 }
 
+/// The input an intercepting patch's `start` hook receives.
 pub fn intercept_input(site: &Site, instance: Option<InstanceId>, arguments: Value) -> Value {
-    json!({
+    let mut input = json!({
         "tool": site.address(),
         "world": site.world,
         "instance": site.instance,
@@ -214,7 +232,15 @@ pub fn intercept_input(site: &Site, instance: Option<InstanceId>, arguments: Val
         "profile": site.profile,
         "interface": site.interface,
         "arguments": arguments,
-    })
+    });
+    if let Some(factory) = &site.factory {
+        // One an outer intercept chose.
+        let chosen = input["arguments"]
+            .get("factory")
+            .filter(|_| site.is_request());
+        input["factory"] = chosen.cloned().unwrap_or_else(|| json!(factory));
+    }
+    input
 }
 
 // MARK: Stack
@@ -237,10 +263,9 @@ impl Stack {
                 .enumerate()
                 .filter_map(|(id, layer)| {
                     let middleware: Arc<dyn Middleware> = match &layer.kind {
-                        LayerKind::Patch { profile, hook } => Arc::new(PatchIntercept {
+                        LayerKind::Patch(address) => Arc::new(PatchIntercept {
                             id,
-                            profile: profile.clone(),
-                            hook: hook.clone().unwrap_or_default(),
+                            address: address.clone(),
                             agents: agents.clone(),
                         }),
                         LayerKind::Custom(middleware) => middleware.clone(),
@@ -392,6 +417,13 @@ pub(crate) struct Pending {
     next: Arc<dyn ToolImpl>,
 }
 
+impl Pending {
+    /// The root frame of the call it intercepted.
+    pub(crate) fn root(&self) -> RecordId {
+        self.ctx.root
+    }
+}
+
 impl Frame {
     /// Whether this frame is inside a call layer `id` started.
     fn inside(&self, id: usize) -> bool {
@@ -399,12 +431,17 @@ impl Frame {
     }
 }
 
+/// The name of `instance` where it's declared.
+fn local(instance: &str) -> &str {
+    instance.strip_prefix(RUNNER_PREFIX).unwrap_or(instance)
+}
+
 struct PatchIntercept {
     /// The layer's place in the stack.
     id: usize,
-    /// The exported profile whose patch handles the call.
-    profile: String,
-    hook: String,
+    /// The patch that handles the call.
+    address: PatchAddress,
+    /// Those the calls it covers come from.
     agents: Arc<Agents>,
 }
 
@@ -417,10 +454,13 @@ impl Middleware for PatchIntercept {
         arguments: Value,
         next: &Arc<dyn ToolImpl>,
     ) -> anyhow::Result<Value> {
-        let patch = self.agents.exported(&self.profile)?;
-        let frame = self.agents.frame(ctx.root);
-        let home = frame.home(&self.agents);
-        let slots = self.agents.slots(home.as_ref(), &self.profile)?;
+        let PatchAddress { side, name, hook } = &self.address;
+        // Whose patch it is.
+        let agents = &self.agents.shared().calls.agents(*side)?;
+        let patch = agents.exported(name)?;
+        let frame = agents.frame(ctx.root);
+        let home = frame.home(agents);
+        let slots = agents.slots(home.as_ref(), name)?;
         let options = CallOptions {
             session: None,
             caller: Some(format!("intercept:{}", ctx.record)),
@@ -428,18 +468,18 @@ impl Middleware for PatchIntercept {
         // The instance the call resolves to, as minted for this frame.
         let instance = site.minted.or_else(|| {
             self.agents
-                .mint(ctx.root, &site.instance)
+                .mint(ctx.root, local(&site.instance))
                 .and_then(|handle| handle.core())
                 .ok()
                 .map(|core| core.id())
         });
 
-        let hook = ivcore::NodeId::from(self.hook.as_str());
+        let hook = ivcore::NodeId::from(hook.as_deref().unwrap_or_default());
         let mut input = intercept_input(site, instance, arguments.clone());
         if let Some(schema) = patch.hook(&hook) {
             input = fit(schema, input);
         }
-        let mut frame = frame.entering(&self.agents, home, slots);
+        let mut frame = frame.entering(agents, home, slots);
         frame.intercepts.push(Arc::new(Pending {
             layer: self.id,
             ctx: ctx.clone(),
@@ -448,7 +488,7 @@ impl Middleware for PatchIntercept {
             arguments,
             next: next.clone(),
         }));
-        let enter = |root| self.agents.enter(root, frame);
+        let enter = |root| agents.enter(root, frame);
         let (call, _frame) = ctx.harness.call_with(&patch, hook, input, options, enter)?;
         let guard = CancelOnDrop::new(&ctx.harness, call.root);
         let outcome = call.outcome().await;
@@ -464,26 +504,15 @@ impl Middleware for PatchIntercept {
             CallOutcome::Exhausted => {
                 anyhow::bail!(
                     "intercept `{}` ended without reaching a terminal",
-                    self.profile
+                    self.address
                 )
             }
-            CallOutcome::Cancelled => anyhow::bail!("intercept `{}` was cancelled", self.profile),
+            CallOutcome::Cancelled => anyhow::bail!("intercept `{}` was cancelled", self.address),
             CallOutcome::Failed { action, error } => {
-                anyhow::bail!("intercept `{}`: `{action}` failed: {error}", self.profile)
+                anyhow::bail!("intercept `{}`: `{action}` failed: {error}", self.address)
             }
         }
     }
-}
-
-/// Continues the call intercepted by the innermost patch around `ctx`, in
-/// the intercepted call's context, with `input`'s `arguments`, or the
-/// original arguments if it has none.
-async fn continue_call(
-    agents: &Agents,
-    ctx: &ActionContext,
-    input: &Value,
-) -> anyhow::Result<Value> {
-    next_call(agents, ctx, input.get("arguments").cloned()).await
 }
 
 /// Returns the call intercepted by the innermost patch around `ctx`, as its
@@ -517,13 +546,24 @@ fn innermost(agents: &Agents, ctx: &ActionContext) -> anyhow::Result<Arc<Pending
 /// Continues the call intercepted by the innermost patch around `ctx`, in
 /// the intercepted call's context, with `arguments`, or the original
 /// arguments if `None`. A script's `next`, from `iv:middleware`.
+///
+/// A factory's `request` takes only its `factory` from `arguments`, so they
+/// may be just that.
 pub async fn next_call(
     agents: &Agents,
     ctx: &ActionContext,
     arguments: Option<Value>,
 ) -> anyhow::Result<Value> {
     let pending = innermost(agents, ctx)?;
-    let arguments = arguments.unwrap_or_else(|| pending.arguments.clone());
+    let arguments = match (arguments, &pending.arguments) {
+        (None, original) => original.clone(),
+        (Some(Value::Object(changed)), Value::Object(original)) if pending.site.is_request() => {
+            let mut arguments = original.clone();
+            arguments.extend(changed);
+            Value::Object(arguments)
+        }
+        (Some(changed), _) => changed,
+    };
     pending.next.invoke(&pending.ctx, arguments).await
 }
 
@@ -542,7 +582,38 @@ fn continuation_input() -> Schema {
 /// or the original ones. Its result leaves on `success`; a failure leaves on
 /// `error` as `{error}`.
 struct Next {
+    /// The factory to continue a `request` to.
+    factory: Option<String>,
     agents: Arc<Agents>,
+}
+
+/// [`NEXT`]'s arguments.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NextArgs {
+    /// Has this factory of the runner's make the instance whose `request` it
+    /// continues.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub factory: Option<String>,
+}
+
+impl Next {
+    async fn next(&self, ctx: &ActionContext, input: &Value) -> anyhow::Result<Value> {
+        let mut arguments = input.get("arguments").cloned();
+        if let Some(factory) = &self.factory {
+            let site = &innermost(&self.agents, ctx)?.site;
+            anyhow::ensure!(
+                site.is_request(),
+                "`next` chooses factory `{factory}`, but it continues `{}`, not a factory's \
+                 `{REQUEST}`",
+                site.address()
+            );
+            let arguments = arguments.get_or_insert_with(|| json!({}));
+            anyhow::ensure!(arguments.is_object(), "`arguments` must be an object");
+            arguments["factory"] = json!(factory);
+        }
+        next_call(&self.agents, ctx, arguments).await
+    }
 }
 
 #[async_trait]
@@ -559,7 +630,7 @@ impl Intrinsic for Next {
     }
 
     async fn run(&self, ctx: ActionContext, input: Value) -> anyhow::Result<Vec<Emission>> {
-        let emission = match continue_call(&self.agents, &ctx, &input).await {
+        let emission = match self.next(&ctx, &input).await {
             Ok(result) => Emission::new(SUCCESS, result),
             Err(error) => Emission::new(ERROR, json!({"error": format!("{error:#}")})),
         };
@@ -568,8 +639,10 @@ impl Intrinsic for Next {
 }
 
 /// Constructs [`NEXT`].
-pub(crate) fn next(_args: &Value, ctx: &LinkContext<'_>) -> anyhow::Result<Arc<dyn Intrinsic>> {
+pub(crate) fn next(args: &Value, ctx: &LinkContext<'_>) -> anyhow::Result<Arc<dyn Intrinsic>> {
+    let NextArgs { factory } = serde_json::from_value(args.clone())?;
     Ok(Arc::new(Next {
+        factory,
         agents: ctx.agents.clone(),
     }))
 }
@@ -602,7 +675,7 @@ struct CallTool {
 #[async_trait]
 impl ToolImpl for CallTool {
     async fn invoke(&self, ctx: &ActionContext, arguments: Value) -> anyhow::Result<Value> {
-        continue_call(&self.agents, ctx, &arguments).await
+        next_call(&self.agents, ctx, arguments.get("arguments").cloned()).await
     }
 }
 
@@ -619,6 +692,7 @@ mod tests {
             interface: "Shell".into(),
             tool: "bash".into(),
             minted: None,
+            factory: None,
         };
         let world = Selector {
             world: Some("sandbox".into()),
@@ -643,6 +717,7 @@ mod tests {
             interface: "Factory".into(),
             tool: "request".into(),
             minted: None,
+            factory: None,
         };
         let factory = Selector {
             caller: Some(Caller::Factory),

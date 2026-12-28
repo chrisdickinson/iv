@@ -1,6 +1,6 @@
 // A coding agent whose workspace is a VM: a checkout of iv with a warm build.
-// This file doesn't say so. runner.kdl gives `Workspace` a factory that makes
-// VMs; under `factory "local"` the same harness works in a directory here.
+// This file doesn't say so. runner.kdl names a factory that makes a VM for
+// each `Workspace`; with a `local` factory the same harness works in a directory here.
 
 export {
     profile chat "patch:coder" { passing vm "vm" }

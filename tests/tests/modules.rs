@@ -11,8 +11,8 @@ use async_trait::async_trait;
 use indexmap::IndexMap;
 use iv_tests::scratch;
 use ivagent::{
-    Deployment, ExportInstance, FactoryBinding, InstanceFactory, Layer, MemoryStore, ProfileSpec,
-    Reach, Registry, Runtime, Selector, Services,
+    Deployment, ExportInstance, FactoryBinding, InstanceFactory, Layer, Makes, MemoryStore,
+    ProfileSpec, Reach, Registry, Runtime, Selector, Services,
 };
 use ivconfig::{Config, build};
 use ivcore::{CallOptions, CallOutcome, InstanceId};
@@ -237,12 +237,12 @@ fn link_with(name: &str, middleware: Arc<[Layer]>) -> (Arc<Counting>, Arc<Counti
     let inner = Counting::new("inner", dir.join("inner"));
     let factories = IndexMap::from([
         (
-            "files".to_owned(),
-            FactoryBinding::new(outer.clone() as Arc<dyn InstanceFactory>, None),
+            "outer".to_owned(),
+            FactoryBinding::new(outer.clone(), None, [Makes::World("files".into())]),
         ),
         (
-            "lib/files".to_owned(),
-            FactoryBinding::new(inner.clone() as Arc<dyn InstanceFactory>, None),
+            "inner".to_owned(),
+            FactoryBinding::new(inner.clone(), None, [Makes::World("lib/files".into())]),
         ),
     ]);
     let services = Services {
@@ -258,6 +258,7 @@ fn link_with(name: &str, middleware: Arc<[Layer]>) -> (Arc<Counting>, Arc<Counti
             providers: &IndexMap::new(),
             instances: &IndexMap::new(),
             factories: &factories,
+            runner: None,
             root: Path::new("."),
         })
         .unwrap();

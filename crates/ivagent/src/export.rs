@@ -53,6 +53,10 @@ impl ExportWorld {
         &self.capabilities
     }
 
+    pub(crate) fn agents(&self) -> &Arc<Agents> {
+        &self.agents
+    }
+
     /// The names of the instances whoever instantiates the world passes in,
     /// with each one's world.
     pub fn inputs(&self) -> Vec<(&str, &str)> {

@@ -174,6 +174,7 @@ fn link(
             providers: &providers,
             instances: &worlds,
             factories: &IndexMap::new(),
+            runner: None,
             root: &root,
         })
         .unwrap();

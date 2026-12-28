@@ -699,14 +699,9 @@ impl Linked {
     }
 
     /// Wraps each of the profile's tools, a profile of `world` linked into
-    /// `instance`, in the layers of `stack` covering it.
-    pub fn wrap(&mut self, stack: &Stack, world: &str, instance: &str) {
-        self.wrap_pinned(stack, world, instance, None);
-    }
-
-    /// Wraps the profile's tools as [`Linked::wrap`] does, telling the
-    /// layers the instance the call goes to, when it's pinned to one.
-    pub(crate) fn wrap_pinned(
+    /// `instance`, in the layers of `stack` covering it, telling them the
+    /// instance the call goes to, when it's pinned to one.
+    pub(crate) fn wrap(
         &mut self,
         stack: &Stack,
         world: &str,
@@ -721,6 +716,7 @@ impl Linked {
                 interface: self.profile.interface.name.clone(),
                 tool: spec.name.clone(),
                 minted,
+                factory: None,
             };
             let implementation = self.implementations[index].clone();
             self.for_agents[index] =

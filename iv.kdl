@@ -8,8 +8,6 @@
 // are reached only through worlds.
 export {
     profile chat "patch:assistant" { passing code "code" }
-    profile voice "patch:voice" { passing voice "voice" }
-    profile voice-stop "patch:voice-stop" { passing voice "voice" }
 }
 
 // A provider requirement slot, filled by runner.kdl. The build adds what its
@@ -69,32 +67,6 @@ world Code {
     profile researcher "patch:researcher"
 }
 
-// Dictation: iv-voice (utils/iv-voice, built with `just voice`) listens on
-// the microphone until you pause (or `stop`), and transcribes on the Mac.
-// runner.kdl implements it, and binds the `voice` patches below to Alt+V.
-// The tools of mcp `target/iv-voice`, from `ivcli import Voice`; run it again to update them.
-interface Voice {
-    tool transcribe {
-        description "Listens on the microphone until the speaker pauses, then returns what they said, transcribed on this Mac."
-        param max_seconds "number" optional=#true description="The most to record; 30 by default."
-        param silence_seconds "number" optional=#true description="How long a pause after speech ends the recording; 1.5 by default."
-        param locale "string" optional=#true description="The language spoken, e.g. en-US; the system's by default."
-        returns "object" {
-            param text "string" description="What was said."
-        }
-    }
-    tool stop {
-        description "Ends the recording `transcribe` is making now; that call returns what was said."
-        returns "object" {
-            param stopped "boolean" description="Whether a recording was being made."
-        }
-    }
-}
-
-world Voice {
-    profile mic "Voice"
-}
-
 // The workspace, read-only, for the researcher.
 world Research {
     profile reader "ReadFs"
@@ -112,11 +84,10 @@ world Research {
 // into the patch (see `researcher`); at the top level, one per instance of
 // this file's `export`; as an `input`, whichever one its instantiator
 // passes, which for the TUI and `ivcli` is the runner's own, shared by
-// every call. Without a factory for its world in runner.kdl, every
-// instance is the runner's own machine.
+// every call. An instance that no factory in runner.kdl makes is
+// the runner's own machine.
 
 input code "Code"
-input voice "Voice"
 
 // MARK: Agents
 // An agent is a patch node; its outputs are its exits (`reply` without
@@ -357,49 +328,3 @@ patch researcher {
 //         param error "string"
 //     }
 // }
-
-// Dictates into the TUI's prompt: runner.kdl's `trigger voice` calls it,
-// with the prompt's text, which listening doesn't need.
-patch voice {
-    input voice "Voice"
-    hook start {
-        param text "string"
-        out "options"
-    }
-    render options {
-        out "listen"
-    }
-    call listen "voice/mic/transcribe" {
-        success "success"
-        error "error"
-    }
-    terminal success {
-        param text "string"
-    }
-    terminal error {
-        param error "string"
-    }
-}
-
-// Ends `voice`'s recording, which then transcribes what it heard: the
-// trigger's `finish`, called when Alt+V is pressed again while it listens.
-patch voice-stop {
-    input voice "Voice"
-    hook start {
-        param text "string"
-        out "options"
-    }
-    render options {
-        out "stop"
-    }
-    call stop "voice/mic/stop" {
-        success "success"
-        error "error"
-    }
-    terminal success {
-        param stopped "boolean"
-    }
-    terminal error {
-        param error "string"
-    }
-}

@@ -11,8 +11,8 @@ use indexmap::IndexMap;
 use ivagent::mcp::McpServer;
 use ivagent::mcp::oauth::SystemBrowser;
 use ivagent::{
-    AgentEvent, ConversationStore, Deployment, ExportInstance, FactoryBinding, Image, MemoryStore,
-    Registry, Remote, Runtime, Scope, Services,
+    AgentEvent, ConversationStore, ExportInstance, FactoryBinding, Image, MemoryStore,
+    PATCH_INTERFACE, Registry, Remote, Runtime, Scope, Services,
 };
 use ivconfig::{Config, RunnerConfig};
 use ivcore::{CallOptions, HarnessHandle, SessionId, TreeStore};
@@ -73,6 +73,7 @@ enum Command {
     /// Calls an exported profile's patch once and prints the outcome as
     /// JSON. Messages are echoed to stderr as they arrive.
     Call {
+        /// The profile, or `patch:<name>` for one of the runner's patches.
         profile: String,
         /// The hook input, as JSON.
         input: String,
@@ -87,8 +88,8 @@ enum Command {
         #[arg(long)]
         new_session: bool,
     },
-    /// Lists the image's exported profiles with their patches' input and
-    /// output interfaces.
+    /// Lists the image's exported profiles, and the runner's own patches
+    /// (`patch:<name>`), with their input and output interfaces.
     Patches,
     /// Connects to the runner's MCP servers now, authorizing any that use
     /// OAuth, rather than when an agent first uses them.
@@ -172,7 +173,7 @@ async fn main() -> anyhow::Result<()> {
         dry_run,
     } = &command
     {
-        let mut runner = RunnerConfig::load(&cli.runner)?;
+        let mut runner = RunnerConfig::load_for(&cli.runner, ivtui::INTERFACES)?;
         runner.browser = Arc::new(SystemBrowser { announce: true });
         let interface = interface
             .as_deref()
@@ -198,7 +199,7 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let mut runner = RunnerConfig::load(&cli.runner)?;
+    let mut runner = RunnerConfig::load_for(&cli.runner, ivtui::INTERFACES)?;
     if let Command::Login { name } = &command {
         runner.browser = Arc::new(SystemBrowser { announce: true });
         return login(&runner, &image, name.as_deref()).await;
@@ -236,20 +237,10 @@ async fn main() -> anyhow::Result<()> {
         events: events.clone(),
         middleware: runner.middleware.clone().into(),
     };
-    let providers = runner.providers()?;
-    let instances = runner.instance_config(&image)?;
     let factories = runner.factories();
     let mut builtin = Registry::builtin();
     ivscript::register(&mut builtin);
-    let registry = runner.registry(&builtin);
-    let runtime = image.link(Deployment {
-        registry: &registry,
-        services: &services,
-        providers: &providers,
-        instances: &instances,
-        factories: &factories,
-        root: &runner.root,
-    })?;
+    let runtime = runner.link(&image, &services, &builtin, &factories)?;
     tracing::info!(image = %runtime.image, "linked");
 
     match command {
@@ -269,15 +260,21 @@ async fn main() -> anyhow::Result<()> {
             );
             // One instance of the exported world for the TUI's run.
             let export = runtime.instantiate(&harness);
+            let own = runtime.runner.as_ref();
+            let own = own.map(|patches| patches.instantiate(&harness));
             let result = ivtui::run(ivtui::Options {
                 harness: harness.clone(),
                 store,
                 events: events.subscribe(),
                 export: export.clone(),
+                runner: own.clone(),
                 patch,
                 triggers,
             })
             .await;
+            if let Some(own) = own {
+                own.dispose();
+            }
             close(export, &runtime, &harness).await;
             result
         }
@@ -288,11 +285,16 @@ async fn main() -> anyhow::Result<()> {
             session,
             new_session,
         } => {
-            let patch = runtime
-                .exports
-                .profiles()
-                .get(&name)
-                .with_context(|| format!("the image exports no profile `{name}`"))?;
+            let own = name.strip_prefix(PATCH_INTERFACE);
+            let (world, name) = match own {
+                Some(patch) => (runtime.runner.as_ref(), patch),
+                None => (Some(&runtime.exports), name.as_str()),
+            };
+            let world = world.context("the runner declares no patches")?;
+            let patch = world.profiles().get(name).with_context(|| match own {
+                Some(_) => format!("the runner declares no patch `{name}`"),
+                None => format!("the image exports no profile `{name}`"),
+            })?;
             let hook: ivcore::NodeId = match hook {
                 Some(hook) => hook.as_str().into(),
                 None => {
@@ -308,11 +310,15 @@ async fn main() -> anyhow::Result<()> {
             };
             let input: serde_json::Value =
                 serde_json::from_str(&input).context("parsing input as JSON")?;
+            anyhow::ensure!(
+                own.is_none() || (session.is_none() && !new_session),
+                "a session talks to a profile the image exports, not to a patch of the runner's"
+            );
             let session = match session {
                 Some(session) => Some(session),
                 None if new_session => {
                     let title = title(&input);
-                    Some(store.create_session(&name, &title).await?)
+                    Some(store.create_session(name, &title).await?)
                 }
                 None => None,
             };
@@ -326,8 +332,8 @@ async fn main() -> anyhow::Result<()> {
                 caller: None,
             };
             // A fresh instance of the exported world for each call.
-            let export = runtime.instantiate(&harness);
-            let call = export.call(&name, hook, input, options)?;
+            let export = world.instantiate(&harness);
+            let call = export.call(name, hook, input, options)?;
             let root = call.root();
             let mut outcome = std::pin::pin!(call.outcome());
             // Tools are in process groups of their own, so ctrl-c at the
@@ -346,7 +352,11 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::Patches => {
             println!("image {}", runtime.image);
-            for (name, patch) in runtime.exports.profiles() {
+            let exported = runtime.exports.profiles().iter();
+            let own = runtime.runner.iter().flat_map(|own| own.profiles());
+            let exported = exported.map(|(name, patch)| (name.clone(), patch));
+            let own = own.map(|(name, patch)| (format!("{PATCH_INTERFACE}{name}"), patch));
+            for (name, patch) in exported.chain(own) {
                 println!("{name}");
                 for (hook, schema) in patch.hooks() {
                     println!("  in  {hook}: {schema}");
@@ -376,16 +386,15 @@ async fn close(export: Arc<ExportInstance>, runtime: &Runtime, harness: &Harness
     harness.flush().await;
 }
 
-/// Checks each world's factory, so one that can't make instances is known
+/// Checks each factory, so one that can't make instances is known
 /// before an agent needs one.
 async fn check(factories: &IndexMap<String, FactoryBinding>) -> anyhow::Result<()> {
-    let checks = factories.iter().map(|(world, binding)| async move {
-        binding.factory.check().await.with_context(|| {
-            format!(
-                "the factory of world `{world}`, {}, isn't ready",
-                binding.factory.describe()
-            )
-        })
+    let checks = factories.iter().map(|(name, binding)| async move {
+        let factory = &binding.factory;
+        factory
+            .check()
+            .await
+            .with_context(|| format!("factory `{name}`, {}, isn't ready", factory.describe()))
     });
     futures::future::try_join_all(checks).await?;
     Ok(())
@@ -401,14 +410,18 @@ async fn login(runner: &RunnerConfig, image: &Image, name: Option<&str>) -> anyh
             (interface.clone(), Arc::new(server) as Arc<dyn Remote>)
         })
         .collect();
-    for (instance, config) in runner.instance_config(image)? {
+    let mut instances = runner.instance_config(image)?;
+    if let Some(own) = runner.image()? {
+        instances.extend(runner.own_instance_config(&own)?);
+    }
+    for (instance, config) in instances {
         for (profile, remote) in config.implementations {
             remotes.push((format!("{instance}/{profile}"), remote));
         }
     }
     remotes.retain(|(label, _)| name.is_none_or(|name| name == label));
     let mut factories = runner.factories();
-    factories.retain(|world, _| name.is_none_or(|name| name == world));
+    factories.retain(|factory, _| name.is_none_or(|name| name == factory));
     anyhow::ensure!(
         !remotes.is_empty() || !factories.is_empty(),
         "the runner implements no {} with an MCP server",
@@ -424,13 +437,13 @@ async fn login(runner: &RunnerConfig, image: &Image, name: Option<&str>) -> anyh
             }
         }
     }
-    for (world, binding) in factories {
-        let factory = binding.factory;
+    for (name, binding) in &factories {
+        let factory = &binding.factory;
         match factory.check().await {
-            Ok(()) => eprintln!("{world}: made by {}", factory.describe()),
+            Ok(()) => eprintln!("{name}: {} is ready", factory.describe()),
             Err(error) => {
                 failed += 1;
-                eprintln!("{world}: {}: {error:#}", factory.describe());
+                eprintln!("{name}: {}: {error:#}", factory.describe());
             }
         }
     }

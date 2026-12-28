@@ -300,8 +300,8 @@ interface History {
 // Makes and disposes of world instances, on whatever backs them: a VM, a
 // container, a cloud machine, or a clone of a directory. The harness calls
 // it; models don't see it. It declares no `config`, so each implementation
-// takes its own (an image, a region, limits). A runner's `world` names the
-// factory for a world's instances; a world without one is the host.
+// takes its own (an image, a region, limits). A runner's `factory`
+// says which instances it makes; one that none makes is the host.
 //
 // The harness mints `instance` before `request` (and will record it, so a
 // crash between the two leaves something `dispose` can find): an
@@ -320,8 +320,8 @@ interface Factory {
     tool request {
         description "Starts making an instance of a world. Returns quickly; `ready` waits for it."
         param instance "string" description="The id the harness minted for the instance."
-        param name "string" description="The instance's name, as iv.kdl declares it. Those a patch owns share one."
-        param world "string" description="The world it instantiates."
+        param name "string" description="The instance's name, as iv.kdl declares it: an imported module's is `<import>/<name>`. Those a patch owns share one."
+        param world "string" description="The world it instantiates, named likewise."
         returns "object" {
             param handle "any" description="Opaque state the harness stores and passes back."
         }

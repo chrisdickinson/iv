@@ -2,7 +2,7 @@
 //! agent, that agent is a subagent of the caller.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use async_trait::async_trait;
 use indexmap::IndexMap;
@@ -12,6 +12,7 @@ use ivcore::{
 use ivllm::ToolDefinition;
 use serde_json::{Value, json};
 
+use crate::address::Side;
 use crate::export::ExportInstance;
 use crate::image::PatchBinding;
 use crate::interface::{Factory, Provided, Request};
@@ -125,19 +126,56 @@ pub struct Agents {
     detached: OnceLock<Arc<Mints>>,
     /// What the runtime shares with the modules it imports.
     shared: Arc<Shared>,
+    /// The runner's own patches, which its middleware calls.
+    runner: Option<Arc<Agents>>,
+    /// For the runner's own: its factories, by name, which they may choose.
+    factories: Option<Vec<String>>,
 }
 
 /// What a runtime shares with the modules it imports, whose patches call
 /// each other's instances.
 #[derive(Default)]
 pub(crate) struct Shared {
+    pub(crate) calls: Arc<Calls>,
+    /// How many instances have something to dispose.
+    pub(crate) live: Live,
+}
+
+/// What running calls inherited and pass, which an image shares with the
+/// runner's own patches: an intercept's runs inside the image's call.
+#[derive(Default)]
+pub(crate) struct Calls {
     /// What each running root frame inherited from the call that started
     /// it, by its root frame.
     frames: Mutex<HashMap<RecordId, Frame>>,
     /// The instances each running `call` passes, by its record.
     passed: Mutex<HashMap<RecordId, Slots>>,
-    /// How many instances have something to dispose.
-    pub(crate) live: Live,
+    /// The agents of the image the runner links, which hold its own.
+    image: OnceLock<Weak<Agents>>,
+}
+
+impl Calls {
+    /// Returns the agents of `side`.
+    pub(crate) fn agents(&self, side: Side) -> anyhow::Result<Arc<Agents>> {
+        let image = self
+            .image
+            .get()
+            .and_then(Weak::upgrade)
+            .ok_or_else(|| anyhow::anyhow!("the runtime is gone"))?;
+        match side {
+            Side::Image => Ok(image),
+            Side::Runner => image
+                .runner
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("the runner declares no patches")),
+        }
+    }
+
+    /// Names the agents of the image the runner links. Later calls are
+    /// ignored.
+    pub(crate) fn fill(&self, image: &Arc<Agents>) {
+        let _ = self.image.set(Arc::downgrade(image));
+    }
 }
 
 /// Stops passing instances when dropped.
@@ -148,7 +186,7 @@ pub(crate) struct Passing<'a> {
 
 impl Drop for Passing<'_> {
     fn drop(&mut self) {
-        lock(&self.shared.passed).remove(&self.record);
+        lock(&self.shared.calls.passed).remove(&self.record);
     }
 }
 
@@ -223,8 +261,8 @@ impl Frame {
         }
     }
 
-    /// The export instance of `agents`' own image it runs in: its own, or
-    /// the one that imported it.
+    /// The export instance of `agents`' own image it runs in: its own, the
+    /// one that imported it, or that of a call it's intercepting.
     pub(crate) fn home(&self, agents: &Agents) -> Option<Arc<ExportInstance>> {
         let mut export = self.export.clone();
         while let Some(instance) = export {
@@ -233,7 +271,10 @@ impl Frame {
             }
             export = instance.importer();
         }
-        None
+        self.intercepts
+            .iter()
+            .rev()
+            .find_map(|pending| agents.frame(pending.root()).home(agents))
     }
 }
 
@@ -248,6 +289,8 @@ impl Agents {
             minting: OnceLock::new(),
             detached: OnceLock::new(),
             shared: Arc::default(),
+            runner: None,
+            factories: None,
         }
     }
 
@@ -261,6 +304,25 @@ impl Agents {
     /// Shares the frames of the runtime importing this one.
     pub(crate) fn sharing(mut self, shared: Arc<Shared>) -> Self {
         self.shared = shared;
+        self
+    }
+
+    /// Names the factories its patches may choose, which are the runner's
+    /// own.
+    pub(crate) fn choosing(mut self, factories: Option<Vec<String>>) -> Self {
+        self.factories = factories;
+        self
+    }
+
+    /// The runner's factories, by name, if these are its own patches: the
+    /// exports of a script's `iv:factories`.
+    pub fn factories(&self) -> Option<&[String]> {
+        self.factories.as_deref()
+    }
+
+    /// Names the runner's own patches.
+    pub(crate) fn run_by(mut self, runner: Option<Arc<Agents>>) -> Self {
+        self.runner = runner;
         self
     }
 
@@ -361,7 +423,7 @@ impl Agents {
     /// Passes `slots` to the patch the action `record` calls, until the
     /// returned value drops.
     pub(crate) fn pass(&self, record: RecordId, slots: Slots) -> Passing<'_> {
-        lock(&self.shared.passed).insert(record, slots);
+        lock(&self.shared.calls.passed).insert(record, slots);
         Passing {
             shared: &self.shared,
             record,
@@ -370,7 +432,7 @@ impl Agents {
 
     /// Returns the instances the action `record` passes.
     pub(crate) fn passed(&self, record: RecordId) -> Slots {
-        lock(&self.shared.passed)
+        lock(&self.shared.calls.passed)
             .get(&record)
             .cloned()
             .unwrap_or_default()
@@ -393,7 +455,7 @@ impl Agents {
     }
 
     fn frames(&self) -> std::sync::MutexGuard<'_, HashMap<RecordId, Frame>> {
-        lock(&self.shared.frames)
+        lock(&self.shared.calls.frames)
     }
 
     /// Returns what the root frame `root` inherited.

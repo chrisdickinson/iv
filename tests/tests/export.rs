@@ -132,6 +132,7 @@ fn link() -> Runtime {
             providers: &IndexMap::new(),
             instances: &IndexMap::new(),
             factories: &IndexMap::new(),
+            runner: None,
             root: Path::new("."),
         })
         .unwrap()

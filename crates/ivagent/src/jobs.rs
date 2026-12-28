@@ -775,6 +775,7 @@ mod tests {
             interface: "i".into(),
             tool: "depth".into(),
             minted: None,
+            factory: None,
         };
         let tool = Stack::new(&layers, &agents).wrap(
             &site,

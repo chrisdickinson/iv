@@ -1,0 +1,36 @@
+// The interfaces the TUI defines, for the patches a runner declares for its
+// triggers. A patch may call an MCP server that implements one (`implement
+// Voice { … }`), or stand in for one itself.
+
+// Dictation: iv-voice (utils/iv-voice, built with `just voice`) listens on
+// the microphone until you pause (or `stop`), and transcribes on the Mac.
+// The tools are iv-voice's.
+interface Voice {
+    tool transcribe {
+        description "Listens on the microphone until the speaker pauses, then returns what they said, transcribed on this Mac."
+        param max_seconds "number" optional=#true description="The most to record; 30 by default."
+        param silence_seconds "number" optional=#true description="How long a pause after speech ends the recording; 1.5 by default."
+        param locale "string" optional=#true description="The language spoken, e.g. en-US; the system's by default."
+        returns "object" {
+            param text "string" description="What was said."
+        }
+    }
+    tool stop {
+        description "Ends the recording `transcribe` is making now; that call returns what was said."
+        returns "object" {
+            param stopped "boolean" description="Whether a recording was being made."
+        }
+    }
+}
+
+// Rewrites the prompt you're typing. A trigger `into "replace"` stands in for
+// it: its patch returns the text that takes the prompt's place.
+interface Refine {
+    tool refine {
+        description "Rewrites the text, keeping its meaning."
+        param text "string" description="The text to rewrite."
+        returns "object" {
+            param text "string" description="The rewrite."
+        }
+    }
+}

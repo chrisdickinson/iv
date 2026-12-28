@@ -26,6 +26,10 @@
 //! returns the call, `{world, profile, interface, tool, arguments}`, as the
 //! patch's `start` hook got it. Such a script needn't name a world.
 //!
+//! In a runner's patch that intercepts a factory's `request`, `next({ factory:
+//! vms })`, with `vms` from `iv:factories`, has that factory of the runner's
+//! make the instance: the call's other arguments are iv's, filled in.
+//!
 //! ```js
 //! import { next } from "iv:middleware";
 //! export default async ({ arguments: args }) => {

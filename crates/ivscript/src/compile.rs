@@ -208,7 +208,12 @@ pub struct World<'a> {
     pub name: &'a str,
     pub profiles: Vec<(&'a str, Vec<&'a str>)>,
     pub incoming: Vec<(&'a str, Vec<&'a str>)>,
+    /// The runner's factories, for a script in one of its own patches.
+    pub factories: Option<Vec<&'a str>>,
 }
+
+/// The module whose exports are the runner's factories.
+const FACTORIES: &str = "iv:factories";
 
 /// The prefix of the incoming world's modules and calls, in place of an
 /// instance's name.
@@ -222,7 +227,8 @@ pub fn call_name(profile: &str, tool: &str) -> String {
 /// Returns the module map Porffor's compiler reads: the script, with its
 /// default export bound to a name the entry runs, `iv:host`,
 /// `iv:middleware`, `iv:<instance>/<profile>` for each of `world`'s
-/// profiles, and `iv:./<profile>` for each of the incoming world's.
+/// profiles, `iv:./<profile>` for each of the incoming world's, and
+/// `iv:factories` for a runner's script.
 fn modules(source: &str, world: &World<'_>) -> Result<Value, CompileError> {
     const DEFAULT: &str = "export default";
     let at = source.find(DEFAULT).ok_or(CompileError::NoDefaultExport)?;
@@ -257,6 +263,15 @@ fn modules(source: &str, world: &World<'_>) -> Result<Value, CompileError> {
             module.into(),
         );
     }
+    // Only where it's used, so another factory doesn't recompile the rest.
+    if let Some(factories) = &world.factories
+        && source.contains(FACTORIES)
+    {
+        modules.insert(
+            format!("{RUNTIME_ROOT}/node/{FACTORIES}.js"),
+            factories_module(factories).into(),
+        );
+    }
     Ok(json!({"entry": ENTRY, "modules": modules}))
 }
 
@@ -277,6 +292,18 @@ fn profile_module(tools: &[&str], call: impl Fn(&str) -> String) -> Result<Strin
     Ok(module)
 }
 
+/// Returns the module exporting each of `factories` as its name, which `next`
+/// takes. One that isn't an identifier is left out rather than failing the
+/// script, as it may still be named by a string.
+fn factories_module(factories: &[&str]) -> String {
+    factories
+        .iter()
+        .filter(|name| is_identifier(name))
+        .map(|name| format!("export const {name} = {};\n", Value::from(*name)))
+        .collect()
+}
+
+/// Whether a script can import `name` by it.
 fn is_identifier(name: &str) -> bool {
     const RESERVED: &[&str] = &[
         "await",
@@ -446,6 +473,7 @@ mod tests {
             name: "w",
             profiles: vec![("files", vec!["read_file"])],
             incoming: vec![("chat", vec!["start", "not-a-name"])],
+            ..World::default()
         };
         let modules = modules("export default async () => 1;", &world).unwrap();
         let entry = modules["modules"][ENTRY].as_str().unwrap();
@@ -471,6 +499,23 @@ mod tests {
             "{chat}"
         );
         assert!(!chat.contains("not-a-name"), "{chat}");
+    }
+
+    #[test]
+    fn test_modules_export_the_runners_factories() {
+        let world = World {
+            factories: Some(vec!["vms", "my-vms"]),
+            ..World::default()
+        };
+        let source = "import { vms } from \"iv:factories\";\nexport default () => vms;";
+        let path = "/@porffor-runtime/node/iv:factories.js";
+        let module = &modules(source, &world).unwrap()["modules"][path];
+        assert_eq!(module, "export const vms = \"vms\";\n");
+        // Not for a script that doesn't import it, nor for the image's.
+        let unused = modules("export default 1;", &world).unwrap();
+        assert!(unused["modules"].get(path).is_none());
+        let image = modules(source, &World::default()).unwrap();
+        assert!(image["modules"].get(path).is_none());
     }
 
     #[test]

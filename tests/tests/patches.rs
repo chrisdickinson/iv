@@ -135,6 +135,7 @@ fn link(source: &str, root: &Path, provider: Arc<ScriptedProvider>) -> Runtime {
             providers: &providers,
             instances: &IndexMap::new(),
             factories: &IndexMap::new(),
+            runner: None,
             root,
         })
         .unwrap()
@@ -244,6 +245,7 @@ fn test_patch_edges_are_type_checked_when_linked() {
             providers: &providers,
             instances: &IndexMap::new(),
             factories: &IndexMap::new(),
+            runner: None,
             root: Path::new("."),
         })
         .unwrap_err();

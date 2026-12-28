@@ -1,7 +1,6 @@
 //! Triggers: a frontend's ways to call a patch on demand, e.g. a `/voice`
-//! command or a key chord. They're the harness's, configured by the runner,
-//! so a patch stays a plain input and output, and an image can be bound
-//! differently on each runner.
+//! command or a key chord. They're the runner's, and call its own patches or
+//! those the image exports, so a patch stays a plain input and output.
 //!
 //! A trigger passes its hook text: a command's arguments, or the prompt's
 //! contents for keys. The hook takes `{"text": …}`, or any object with one
@@ -14,69 +13,21 @@ use ivcore::schema::Kind;
 use ivcore::{NodeId, Schema};
 use serde_json::{Value, json};
 
+use crate::address::{PatchAddress, Side};
 use crate::image::Runtime;
 
 /// A trigger as the runner configures it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TriggerSpec {
     /// What it calls.
-    pub call: ExportAddress,
+    pub call: PatchAddress,
     /// The command's name, without its slash.
     pub command: Option<String>,
     pub keys: Option<Keys>,
     pub delivery: Delivery,
     /// What to call when the trigger fires again while its call is
     /// running: to tell it to finish, e.g. to stop listening and transcribe.
-    pub finish: Option<ExportAddress>,
-}
-
-/// A tool of the incoming world: the image's exports, which a consumer
-/// instantiates without naming. `./<profile>[/<tool>]`, a tool being a hook
-/// of the profile's patch; without one, the patch's only hook.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExportAddress {
-    pub profile: String,
-    pub tool: Option<String>,
-}
-
-impl std::str::FromStr for ExportAddress {
-    type Err = String;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let form = "`./<profile>[/<tool>]`";
-        let Some(path) = text.strip_prefix("./") else {
-            return Err(format!(
-                "`{text}` isn't an address in the incoming world, {form}"
-            ));
-        };
-        let segments: Vec<&str> = path.split('/').collect();
-        if segments.iter().any(|segment| segment.is_empty()) {
-            return Err(format!("`{text}` has an empty segment"));
-        }
-        match segments[..] {
-            [profile] => Ok(Self {
-                profile: profile.to_owned(),
-                tool: None,
-            }),
-            [profile, tool] => Ok(Self {
-                profile: profile.to_owned(),
-                tool: Some(tool.to_owned()),
-            }),
-            _ => Err(format!(
-                "`{text}` isn't an address in the incoming world, {form}"
-            )),
-        }
-    }
-}
-
-impl fmt::Display for ExportAddress {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "./{}", self.profile)?;
-        match &self.tool {
-            Some(tool) => write!(f, "/{tool}"),
-            None => Ok(()),
-        }
-    }
+    pub finish: Option<PatchAddress>,
 }
 
 /// Where a trigger's result goes.
@@ -92,6 +43,17 @@ pub enum Delivery {
     /// Shown in the transcript.
     #[default]
     Note,
+}
+
+impl Delivery {
+    /// The frontend's interface whose one tool the trigger's patch stands in
+    /// for, returning what that does.
+    pub fn interface(self) -> Option<&'static str> {
+        match self {
+            Self::Replace => Some("Refine"),
+            Self::Input | Self::Send | Self::Note => None,
+        }
+    }
 }
 
 impl FromStr for Delivery {
@@ -207,7 +169,7 @@ impl fmt::Display for Keys {
     }
 }
 
-/// A trigger bound to the exported profiles it calls.
+/// A trigger bound to the patches it calls.
 #[derive(Clone, Debug)]
 pub struct Trigger {
     pub name: String,
@@ -219,10 +181,12 @@ pub struct Trigger {
     pub delivery: Delivery,
 }
 
-/// An exported profile a trigger calls, and the hook of its patch it
-/// enters through.
+/// A patch a trigger calls, and the hook it enters through.
 #[derive(Clone, Debug)]
 pub struct Target {
+    /// Whose patch it is.
+    pub side: Side,
+    /// The profile the image exports it as, or the runner's patch's name.
     pub profile: String,
     pub hook: NodeId,
     /// The hook input's property that takes the text.
@@ -252,8 +216,14 @@ impl Trigger {
 
 #[derive(Debug, thiserror::Error)]
 pub enum TriggerError {
-    #[error("trigger `{trigger}` calls profile `{target}`, which the image doesn't export")]
-    UnknownTarget { trigger: String, target: String },
+    #[error("trigger `{trigger}` calls `{target}`, but {}", match .target.side {
+        Side::Image => "the image doesn't export that profile",
+        Side::Runner => "the runner declares no such patch",
+    })]
+    UnknownTarget {
+        trigger: String,
+        target: PatchAddress,
+    },
     #[error("trigger `{trigger}`: `{target}` has no hook `{hook}`")]
     UnknownHook {
         trigger: String,
@@ -286,7 +256,7 @@ pub enum TriggerError {
 }
 
 impl Runtime {
-    /// Binds `specs` to the exported profiles they call, checking that each hook takes
+    /// Binds `specs` to the patches they call, checking that each hook takes
     /// text and that no two triggers share a command or keys.
     pub fn triggers<'a>(
         &self,
@@ -331,16 +301,15 @@ impl Runtime {
     }
 
     /// Resolves `target`, a patch, and `hook` for trigger `name`.
-    fn target(&self, name: &str, address: &ExportAddress) -> Result<Target, TriggerError> {
-        let (target, hook) = (address.profile.as_str(), address.tool.as_deref());
-        let patch =
-            self.exports
-                .profiles()
-                .get(target)
-                .ok_or_else(|| TriggerError::UnknownTarget {
-                    trigger: name.to_owned(),
-                    target: target.to_owned(),
-                })?;
+    fn target(&self, name: &str, address: &PatchAddress) -> Result<Target, TriggerError> {
+        let (target, hook) = (address.name.as_str(), address.hook.as_deref());
+        let patch = self
+            .world(address.side)
+            .and_then(|world| world.profiles().get(target))
+            .ok_or_else(|| TriggerError::UnknownTarget {
+                trigger: name.to_owned(),
+                target: address.clone(),
+            })?;
         let hook: NodeId = match hook {
             Some(hook) => hook.into(),
             None => {
@@ -368,6 +337,7 @@ impl Runtime {
             schema: schema.brief().to_string(),
         })?;
         Ok(Target {
+            side: address.side,
             profile: target.to_owned(),
             hook,
             field,
