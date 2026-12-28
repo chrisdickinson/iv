@@ -63,6 +63,7 @@ async fn call(capabilities: &[Capability], provider: Arc<ScriptedProvider>) -> C
             providers: &providers,
             instances: &IndexMap::new(),
             factories: &IndexMap::new(),
+            runner: None,
             root: &scratch("images"),
         })
         .unwrap();

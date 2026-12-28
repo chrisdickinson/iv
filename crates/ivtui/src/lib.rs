@@ -19,7 +19,7 @@ use indexmap::IndexMap;
 use ivagent::inbox::Inbox;
 use ivagent::{
     AgentEvent, Capability, ConversationStore, Delivery, ExportInstance, IMAGES, Key, Keys, REPLY,
-    Session, Trigger,
+    Session, Side, Trigger,
 };
 use ivcore::{
     CallOptions, CallOutcome, HarnessHandle, NodeId, Patch, RecordId, RecordState, RecordView,
@@ -49,15 +49,22 @@ mod view;
 /// How far one wheel notch scrolls the transcript.
 const WHEEL_LINES: usize = 3;
 
+/// The interfaces the TUI defines, in KDL, for the patches a runner declares:
+/// what its triggers dictate and rewrite the prompt with.
+pub const INTERFACES: &str = include_str!("tui.kdl");
+
 pub struct Options {
     pub harness: HarnessHandle,
     pub store: Arc<dyn ConversationStore>,
     pub events: broadcast::Receiver<AgentEvent>,
     /// The instance of the image's exported world the TUI calls into.
     pub export: Arc<ExportInstance>,
+    /// The instance of the runner's own patches, if it declares any, which
+    /// triggers call too.
+    pub runner: Option<Arc<ExportInstance>>,
     /// The exported profile new sessions talk to.
     pub patch: String,
-    /// Commands and keys that call exported profiles.
+    /// Commands and keys that call patches.
     pub triggers: Vec<Trigger>,
 }
 
@@ -68,6 +75,7 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
         store,
         events,
         export,
+        runner,
         patch,
         triggers,
     } = options;
@@ -89,6 +97,7 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
         harness,
         store,
         export,
+        runner,
         patches,
         default_patch: patch.clone(),
         patch,
@@ -171,6 +180,8 @@ struct App {
     harness: HarnessHandle,
     store: Arc<dyn ConversationStore>,
     export: Arc<ExportInstance>,
+    /// The runner's own patches.
+    runner: Option<Arc<ExportInstance>>,
     /// The exported world's profiles' patches, by profile.
     patches: IndexMap<String, Arc<Patch>>,
     /// The patch new sessions start with; the sessions list names others.
@@ -571,7 +582,10 @@ impl App {
             session: None,
             caller: Some(format!("trigger:{}", trigger.name)),
         };
-        let call = self.export.call(
+        let instance = self
+            .callee(target.side)
+            .ok_or_else(|| anyhow::anyhow!("the runner declares no patches"))?;
+        let call = instance.call(
             &target.profile,
             target.hook.clone(),
             target.input(text),
@@ -590,6 +604,14 @@ impl App {
             let _ = outcomes.send((root, outcome));
         });
         Ok(())
+    }
+
+    /// The instance whose patches `side` names.
+    fn callee(&self, side: Side) -> Option<&Arc<ExportInstance>> {
+        match side {
+            Side::Image => Some(&self.export),
+            Side::Runner => self.runner.as_ref(),
+        }
     }
 
     /// Puts a trigger's result where the trigger says. Only a result through
@@ -615,8 +637,8 @@ impl App {
         let data = match outcome {
             CallOutcome::Returned { terminal, data } => {
                 let first = self
-                    .patches
-                    .get(&target.profile)
+                    .callee(target.side)
+                    .and_then(|instance| instance.world().profiles().get(&target.profile))
                     .and_then(|patch| patch.terminals().next())
                     .map(|(id, _)| id.as_str());
                 if terminal.as_str() != REPLY

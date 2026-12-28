@@ -10,8 +10,10 @@ and [**Link**](../taxonomy.md#link)s an [**Image**](../taxonomy.md#image)
 against it. Each entry below is one node, named by its path: `instance
 profile` is a `profile` inside an `instance`.
 
-What the harness *is* (agents, interfaces, worlds, instances, patches) is
-iv.kdl's, and runner.kdl refuses it with a pointer there.
+What the harness *is* (its exports, inputs and provider slots) is iv.kdl's, and
+runner.kdl refuses it with a pointer there. The runner may declare
+[patches](#patch) of its own, with the interfaces, worlds and instances they
+use, for its triggers and middleware to call.
 
 ---
 
@@ -23,6 +25,62 @@ The Postgres database that persists conversations and the
 
 ```kdl
 database_url "postgres://iv:iv@localhost:54329/iv"
+```
+
+---
+
+## factory
+
+Names a [**Factory**](../taxonomy.md#factory), which mints
+[**Instances**](../taxonomy.md#instance) when they're first used and disposes
+of them when their owner ends. An instance that no factory makes is minted on
+the runner's host.
+
+- `makes "<instance>"` or `makes world="<World>"`, as many as it needs: what
+  it makes. A name beats a world, and no two factories may select the same
+  one. An imported module's are `<import>/<instance>` and
+  `<import>/<World>`, and the runner's own are `runner/<instance>` and
+  `runner/<World>`. An instance's name doesn't select what its world
+  [attaches](iv-kdl.md#world-attachment), only that one's world does. A world
+  that only patches implement has nothing to make, and takes no factory. One
+  that `makes` nothing is allowed if an intercept selects `caller="factory"`,
+  which may [choose](#next-factory) it.
+- `max`: how many of its instances may be alive at once, whichever worlds
+  they're of. Past it, a use waits for one to be disposed, however long that
+  takes: iv doesn't notice if the one waiting is what holds the last place.
+
+`"local"` after the name copies `seed` (relative to the root; an empty directory
+without one) under `$IV_STATE_DIR/instances` per instance, cloning on APFS,
+and runs the instance's profiles on the host with `root` there. Otherwise the
+factory is an MCP server implementing the prelude's `Factory` interface,
+written as an [`implement`](#implement)'s children. ivcli connects to each
+when it starts, and doesn't start if that fails: a server that can't make
+instances should refuse to initialize, saying why.
+
+iv holds one connection to a factory's server, and calls the instances' tools
+through it. Such a `tools/list` or `tools/call` has the instance in its
+`_meta`, as `iv/instance`, with the `iv/handle` that `request` returned and the
+profile's `iv/profile`, `iv/interface` and `iv/binding`; the server passes it
+on to the instance. The server never tells iv a command to run or an address
+to connect to. In a VM or container, `ivcli serve --root <dir> --listen <addr>`
+answers these for `ReadFs`, `WriteFs`, `Command`, `Shell` and `Time`; it
+authenticates no one, so the way in has to.
+
+`iv-microvm` is such a server, for AWS Lambda MicroVMs; see
+[`examples/microvm`](../examples/README.md#microvm).
+
+```kdl
+factory here "local" {
+    seed "./sandbox-seed"
+    makes world="Sandbox"
+}
+
+factory vms {
+    command "my-vm-factory"
+    max 4
+    makes "remote"
+    makes world="Builds"
+}
 ```
 
 ---
@@ -62,7 +120,11 @@ implement Issues {
 
 ## instance
 
-Configures one of the image's [**Instances**](../taxonomy.md#instance), by
+`instance <name> "<World>"` declares one of the runner's own, for its
+[patches](#patch), and its children configure it. Factories and middleware
+select it as `runner/<name>`, and its world as `runner/<World>`.
+
+`instance <name>` configures one of the image's [**Instances**](../taxonomy.md#instance), by
 name. Each instance is configured apart, so two instances of one world can
 have different roots. Children: [`profile`](#instance-profile) and
 [`implement`](#instance-implement). Unconfigured profiles get their
@@ -74,6 +136,11 @@ An imported module's instances are named `<import>/<instance>`.
 instance code {
     profile deps {
         root "~/.cargo/registry/src"
+    }
+}
+instance rules "Rules" {
+    profile files {
+        root "rules"
     }
 }
 ```
@@ -114,6 +181,16 @@ instance research {
 
 ---
 
+## interface
+
+Defines an interface for the runner's own [patches](#patch), as [iv.kdl's
+does](iv-kdl.md#interface). They may use the prelude's without that, and the
+TUI's, in
+[`crates/ivtui/src/tui.kdl`](../crates/ivtui/src/tui.kdl): `Voice`, which
+listens to you, and `Refine`, which rewrites your prompt.
+
+---
+
 ## middleware
 
 [**Middleware**](../taxonomy.md#middleware): layers between the image's
@@ -124,6 +201,10 @@ pattern, `<instance>/<profile>/<tool>` (the tool by its interface name),
 where `*` matches any segment and left-off segments match anything, so
 `"code"` is every tool of instance `code`; and by `world=` (every instance
 of a world) and `interface=`, unset matching anything.
+
+They cover what the runner's own [patches](#patch) call too. Its instances are
+`runner/<instance>`, as in `"runner/box/shell"`, and its worlds
+`world="runner/<World>"`; `"runner"` selects every tool of them all.
 
 ```kdl
 middleware {
@@ -151,11 +232,11 @@ background interface="Shell" yield_secs=10
 
 ## middleware intercept
 
-Calls a hook of a profile of the image's `export`,
-`invoke="./<profile>[/<hook>]"` (the patch's only hook by default), in place
-of each tool it selects. `caller=` narrows it to `"agent"` (a model's calls)
+Calls a patch's hook, `invoke=` (its only one by default), in place of each
+tool it selects: `"patch:<name>[/<hook>]"` for one of the runner's
+[patches](#patch), or `"./<profile>[/<hook>]"` for one the image exports. `caller=` narrows it to `"agent"` (a model's calls)
 or `"patch"` (Call Actions and scripts), or selects a
-[factory](#world)'s calls with `"factory"`. The hook gets those of
+[factory](#factory)'s calls with `"factory"`. The hook gets those of
 `{tool, world, instance, instance_id, profile, interface, arguments}` it
 declares: `tool` is the tool's address, `instance` the instance as declared,
 and `instance_id` the one the call goes to, as minted for the caller (named
@@ -169,21 +250,126 @@ intercept world="Sandbox" caller="agent" invoke="./approve"
 
 Only `caller="factory"` sees a factory's calls, which reach it as tools of
 profile `factory` and interface `Factory`, `<instance>/factory/<tool>`: `request`
-(`arguments` `{instance, name, world}`, result `{handle}`), `ready`
+(`arguments` `{instance, name, world, factory}`, result `{handle}`), `ready`
 (`{instance, handle}`) and `dispose`
 (`{instance, handle}`). They run in the frame whose call minted the
 instance, so an approval or a budget can refuse `request` or `ready`, and
 nothing is minted. A `dispose` the intercept doesn't continue is made
-anyway: it can watch a disposal, not stop it. A factory is called with its
-own arguments, whatever the intercept continues it with; continuing it with
+anyway: it can watch a disposal, not stop it. A hook taking these may declare
+`factory` too, the name of the factory called. A factory is called with its
+own arguments, whatever the intercept continues it with, but for a `request`'s
+[`factory`](#next-factory); continuing it with
 another `instance` fails the call. Ids are signed, so one the harness didn't
 mint fails too. It sees a
 [lifecycle](iv-kdl.md#world-attachment)'s calls too, as
 `<instance>/<profile>/ready` and `/dispose`, of interface `Lifecycle`:
-refusing `ready` fails the use of the instance.
+refusing `ready` fails the use of the instance. An imported module's
+instances are selected by their world's qualified name, `world="lib/Builds"`.
 
 ```kdl
-intercept "*/factory/request" world="Sandbox" caller="factory" invoke="./approve-vm"
+intercept "*/factory/request" world="Builds" caller="factory" invoke="./approve-vm"
+```
+
+---
+
+## next factory
+
+Chooses the [factory](#factory) that makes an instance, in one of the runner's
+patches that intercepts factories' `request`s. The `factory` that `makes` the
+instance is the default, which the hook is told; continuing the `request` with
+another has that one make it. In a `next` node it's a child, checked when the
+image links:
+
+```kdl
+patch place {
+    hook start {
+        out "vms"
+    }
+    next vms {
+        factory "vms"
+        success "success"
+        error "here"
+    }
+    next here {
+        factory "here"
+        success "success"
+        error "error"
+    }
+    terminal success { returns "any" }
+    terminal error { param error "string" }
+}
+middleware {
+    intercept "*/factory/request" caller="factory" invoke="patch:place"
+}
+```
+
+In a script it's an argument, and iv fills in the `request`'s other ones.
+`iv:factories` exports each factory by its name:
+
+```js
+import { here, vms } from "iv:factories";
+import { next } from "iv:middleware";
+export default async ({ world, factory }) => {
+    if (world !== "Builds") return await next();
+    try {
+        return await next({ factory: vms });
+    } catch {
+        return await next({ factory: here });
+    }
+};
+```
+
+Importing a factory the runner doesn't have is an error when runner.kdl loads.
+A string works too, and a name that isn't a JavaScript identifier, like
+`my-vms`, needs one: `next({ factory: "my-vms" })`. It's checked at the call.
+
+An agent chooses by its exits, each leading to a `next` of its own.
+
+The first to succeed makes the instance, and gets its `ready`, `dispose` and
+tool calls. If the patch fails after that, what it made is disposed of. A
+factory's `max` is waited for when it's asked, so another can't be tried
+because one is full. An instance no factory `makes` is the host's, and no
+`request` is made for it: give it a default to choose for it.
+
+A patch that uses an instance can't choose what makes that same instance: if
+the instance is first used elsewhere, the patch waits for itself. Select only
+what it doesn't use, by `world=` say.
+
+---
+
+## patch
+
+Declares one of the runner's own patches, as [iv.kdl's `patch`](iv-kdl.md#patch)
+does, for [triggers](#trigger) and [middleware](#middleware-intercept) to call
+by address, `patch:<name>[/<hook>]`. They build into an
+[**Image**](../taxonomy.md#image) of their own, so changing one doesn't change
+the harness's; a frame one runs in records that image's hash. `ivcli call
+patch:<name>` calls one, and `ivcli patches` lists them.
+
+- They reach the runner's instances, worlds and interfaces, never the image's.
+  The one thing of the harness's they reach is the call they intercept.
+- An `input` gets the runner's top-level instance of the same name, so patches
+  taking one share it.
+- An agent's `provider` is one of this file's [`provider`](#provider)s.
+- [Middleware](#middleware) covers what they call, and [factories](#factory)
+  may make their instances, both as `runner/<name>`. An intercept skips calls
+  made from inside a call it started, so one can't catch itself.
+
+```kdl
+patch voice-stop {
+    input voice "Voice"
+    hook start {
+        param text "string"
+        out "options"
+    }
+    render options { out "stop" }
+    call stop "voice/mic/stop" {
+        success "success"
+        error "error"
+    }
+    terminal success { param stopped "boolean" }
+    terminal error { param error "string" }
+}
 ```
 
 ---
@@ -238,24 +424,25 @@ root ".."
 
 ## trigger
 
-Calls a tool of the image's `export` from the TUI, as a command (`/tidy
-some text`) or with keys, passing the prompt's contents to a hook taking
-`{text}` or an object with one string property.
+Calls a patch from the TUI, as a command (`/refine some text`) or with keys,
+passing the prompt's contents to a hook taking `{text}` or an object with one
+string property.
 
-- `call`: what to call, by address in the incoming world (the image's
-  `export`), `./<profile>[/<tool>]`: a tool is a hook of the profile's
-  patch, its only hook by default
+- `call`: what to call: `"patch:<name>[/<hook>]"` for one of the runner's
+  [patches](#patch), or `"./<profile>[/<hook>]"` for one the image exports.
+  The patch's only hook by default
 - `command`: one word, e.g. `"/tidy"`
 - `keys`: with `ctrl-` or `alt-`, or `f3` to `f24`
 - `into`: where the result goes: `"input"`, `"replace"`, `"send"`, or
-  `"note"` (the default)
+  `"note"` (the default). With `"replace"` the patch stands in for the TUI's
+  `Refine`: its first terminal carries `{text}`
 - `finish`: what to call instead when it fires again while its call runs,
   an address like `call`'s
 
 ```kdl
-trigger tidy {
-    call "./tidy"
-    command "/tidy"
+trigger refine {
+    call "patch:refine"
+    command "/refine"
     keys "ctrl-alt-t"
     into "replace"
 }
@@ -265,45 +452,12 @@ trigger tidy {
 
 ## world
 
-Gives one of the image's worlds a [**Factory**](../taxonomy.md#factory),
-which mints its [**Instances**](../taxonomy.md#instance) when they're first
-used and disposes of them when their owner ends. A world without one is
-minted on the runner's host. A world that's only
-[attached](iv-kdl.md#world-attachment) makes nothing, and takes none. An imported module's worlds are named
-`<import>/<world>`. `max` caps how many of its instances are alive
-at once; past it, a use waits for one to be disposed.
-
-`factory "local"` copies `seed` (relative to the root; an empty directory
-without one) under `$IV_STATE_DIR/instances` per instance, cloning on APFS,
-and runs the world's profiles on the host with `root` there. Otherwise the
-factory is an MCP server implementing the prelude's `Factory` interface,
-written as an [`implement`](#implement)'s children. ivcli connects to it when
-it starts, and doesn't start if that fails: a server that can't make
-instances should refuse to initialize, saying why.
-
-iv holds one connection to a factory's server, and calls the instances' tools
-through it. Such a `tools/list` or `tools/call` has the instance in its
-`_meta`, as `iv/instance`, with the `iv/handle` that `request` returned and the
-profile's `iv/profile`, `iv/interface` and `iv/binding`; the server passes it
-on to the instance. The server never tells iv a command to run or an address
-to connect to. In a VM or container, `ivcli serve --root <dir> --listen <addr>`
-answers these for `ReadFs`, `WriteFs`, `Command`, `Shell` and `Time`; it
-authenticates no one, so the way in has to.
-
-`iv-microvm` is such a server, for AWS Lambda MicroVMs; see
-[`examples/microvm`](../examples/README.md#microvm).
+Defines a world for the runner's own [patches](#patch), as [iv.kdl's
+does](iv-kdl.md#world).
 
 ```kdl
-world Sandbox {
-    factory "local" {
-        seed "./sandbox-seed"
-    }
-    max 4
+world Voice {
+    profile mic "Voice"
 }
-
-world Vm {
-    factory {
-        command "my-vm-factory"
-    }
-}
+instance voice "Voice"
 ```

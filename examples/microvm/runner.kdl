@@ -8,11 +8,10 @@
 //   IV_MICROVM_MAX_LIFETIME    seconds until AWS ends a VM iv couldn't
 //
 // README.md says how to make the image.
-world Workspace {
-    factory {
-        command "iv-microvm"
-    }
+factory vms {
+    command "iv-microvm"
     max 4
+    makes world="Workspace"
 }
 
 provider main {

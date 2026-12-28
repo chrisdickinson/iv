@@ -30,7 +30,7 @@ pub mod tools;
 pub mod trigger;
 pub mod world;
 
-pub use address::{Address, AddressError, Depth, Pattern};
+pub use address::{Address, AddressError, Depth, PatchAddress, Pattern, RUNNER_PREFIX, Side};
 pub use agent::{
     Agent, AgentError, AgentSpec, Embedded, ExitSpec, FACILITATOR, PATCH_INTERFACE, RENDER, START,
 };
@@ -43,7 +43,7 @@ pub use facilitator::{Facilitator, FacilitatorParts, IMAGES, REPLY, image_schema
 pub use image::{
     Capability, Deployment, Image, ImageAttachment, ImageError, ImageInstance, ImageProfile,
     ImageWorld, Implementer, InstanceConfig, InstanceOwner, LinkFailure, LinkProblem, PatchBinding,
-    Reason, Requirement, Runtime, Slot,
+    Reason, Requirement, RunnerImage, Runtime, Slot,
 };
 pub use interface::{
     Factory, Interface, Linked, Mismatch, ProfileError, ProfileSpec, Provided, Rename, ToolSpec,
@@ -53,17 +53,18 @@ pub use link::{
     WorldFactory,
 };
 pub use middleware::{
-    Caller, Layer, LayerKind, MIDDLEWARE_INTERFACE, Middleware, NEXT, Selector, Site, Stack,
+    Caller, Layer, LayerKind, MIDDLEWARE_INTERFACE, Middleware, NEXT, NextArgs, Selector, Site,
+    Stack,
 };
 pub use mint::{
-    FactoryBinding, InstanceFactory, LIFECYCLE, LocalFactory, Mint, Reach, RemoteFactory,
+    FactoryBinding, InstanceFactory, LIFECYCLE, LocalFactory, Makes, Mint, Reach, RemoteFactory,
 };
 pub use object::{OBJECT, ObjectArgs};
 pub use script::{SCRIPT, ScriptArgs};
 pub use store::{AgentEvent, ConversationStore, Entry, MemoryStore, NewConversation, Session};
 pub use template::{Template, TemplateError};
 pub use text::{Parameters, ProviderPath, Text};
-pub use trigger::{Delivery, ExportAddress, Key, Keys, Trigger, TriggerError, TriggerSpec};
+pub use trigger::{Delivery, Key, Keys, Trigger, TriggerError, TriggerSpec};
 pub use world::{Tool, ToolImpl, ToolProfile, World};
 
 /// What facilitators need from their surroundings.

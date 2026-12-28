@@ -2206,6 +2206,7 @@ dependencies = [
  "ivcore",
  "ivllm",
  "ivscript",
+ "ivtui",
  "reqwest",
  "serde_json",
  "sha2 0.11.3",

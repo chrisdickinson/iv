@@ -20,8 +20,8 @@ use ivagent::mcp::server::{self, Handler, tool_result};
 use ivagent::mcp::{Auth, McpServer, Transport};
 use ivagent::serve::Workspace;
 use ivagent::{
-    Caller, Deployment, FactoryBinding, InstanceFactory, Layer, MemoryStore, Middleware, Registry,
-    Remote, RemoteFactory, Runtime, Scope, Selector, Services, Site, ToolImpl,
+    Caller, Deployment, FactoryBinding, InstanceFactory, Layer, Makes, MemoryStore, Middleware,
+    Registry, Remote, RemoteFactory, Runtime, Scope, Selector, Services, Site, ToolImpl,
 };
 use ivconfig::{Config, build};
 use ivcore::{ActionContext, CallOptions, CallOutcome};
@@ -224,7 +224,11 @@ fn link(factory: Arc<dyn InstanceFactory>, middleware: Arc<[Layer]>) -> Runtime 
             services: &services,
             providers: &IndexMap::new(),
             instances: &IndexMap::new(),
-            factories: &IndexMap::from([("box".to_owned(), FactoryBinding::new(factory, None))]),
+            factories: &IndexMap::from([(
+                "box".to_owned(),
+                FactoryBinding::new(factory, None, [Makes::World("box".into())]),
+            )]),
+            runner: None,
             root: Path::new("."),
         })
         .unwrap()

@@ -1,6 +1,6 @@
 //! Instances minted by where they're declared: a patch's per entry into it,
 //! the image's per instance of its exported world, and inputs by whoever
-//! instantiates it; each by its world's factory, on first use.
+//! instantiates it; each by the factory that makes it, on first use.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -12,13 +12,13 @@ use indexmap::IndexMap;
 use iv_tests::scratch;
 use ivagent::{
     Caller, Deployment, ExportInstance, FactoryBinding, InstanceFactory, Layer, LayerKind,
-    LocalFactory, MemoryStore, Middleware, ProfileSpec, Reach, Registry, Runtime, Selector,
+    LocalFactory, Makes, MemoryStore, Middleware, ProfileSpec, Reach, Registry, Runtime, Selector,
     Services, Site, ToolImpl,
 };
 use ivconfig::{Config, build};
 use ivcore::{ActionContext, CallOptions, CallOutcome, HarnessHandle, InstanceId};
 use serde_json::{Map, Value, json};
-use tokio::sync::broadcast;
+use tokio::sync::{Notify, broadcast};
 
 const HARNESS: &str = r#"
 world box {
@@ -116,6 +116,14 @@ struct Counting {
     dir: PathBuf,
     made: AtomicUsize,
     disposed: Mutex<Vec<InstanceId>>,
+    /// Told when a `request` starts, which then waits to be let go on.
+    slow: Option<Slow>,
+}
+
+#[derive(Default)]
+struct Slow {
+    started: Notify,
+    finish: Notify,
 }
 
 #[async_trait]
@@ -131,6 +139,10 @@ impl InstanceFactory for Counting {
         world: &str,
     ) -> anyhow::Result<Value> {
         assert_eq!(world, "box");
+        if let Some(slow) = &self.slow {
+            slow.started.notify_one();
+            slow.finish.notified().await;
+        }
         let dir = self.dir.join(instance.to_string());
         std::fs::create_dir_all(&dir)?;
         std::fs::write(dir.join("who.txt"), instance.to_string())?;
@@ -172,6 +184,11 @@ impl Counting {
     }
 }
 
+/// What the factory makes.
+fn makes() -> [Makes; 1] {
+    [Makes::World("box".into())]
+}
+
 fn link(factory: Arc<dyn InstanceFactory>, max: Option<usize>) -> Runtime {
     link_with(factory, max, Arc::new([]))
 }
@@ -187,7 +204,8 @@ fn link_with(
         events: broadcast::channel(64).0,
         middleware,
     };
-    let factories = IndexMap::from([("box".to_owned(), FactoryBinding::new(factory, max))]);
+    let factories =
+        IndexMap::from([("box".to_owned(), FactoryBinding::new(factory, max, makes()))]);
     build(&config)
         .unwrap()
         .link(Deployment {
@@ -196,6 +214,7 @@ fn link_with(
             providers: &IndexMap::new(),
             instances: &IndexMap::new(),
             factories: &factories,
+            runner: None,
             root: Path::new("."),
         })
         .unwrap()
@@ -309,6 +328,7 @@ async fn test_a_world_without_a_factory_is_the_host() {
             providers: &IndexMap::new(),
             instances: &IndexMap::new(),
             factories: &IndexMap::new(),
+            runner: None,
             root: &root,
         })
         .unwrap();
@@ -373,10 +393,7 @@ async fn test_intercepts_see_the_instance_before_its_minted() {
             tools: "*/files/read_file".parse().unwrap(),
             ..Selector::default()
         },
-        kind: LayerKind::Patch {
-            profile: "deny".to_owned(),
-            hook: Some("check".to_owned()),
-        },
+        kind: LayerKind::Patch("./deny/check".parse().unwrap()),
     };
     let runtime = link_with(factory.clone(), None, Arc::new([deny]));
     let export = runtime.instantiate(&ivcore::spawn(None));
@@ -402,7 +419,10 @@ fn test_an_intercept_names_a_hook_of_a_patch_with_several() {
         events: broadcast::channel(64).0,
         middleware: Arc::new([Layer::patch("deny")]),
     };
-    let factories = IndexMap::from([("box".to_owned(), FactoryBinding::new(factory, None))]);
+    let factories = IndexMap::from([(
+        "box".to_owned(),
+        FactoryBinding::new(factory, None, makes()),
+    )]);
     let error = build(&config)
         .unwrap()
         .link(Deployment {
@@ -411,11 +431,15 @@ fn test_an_intercept_names_a_hook_of_a_patch_with_several() {
             providers: &IndexMap::new(),
             instances: &IndexMap::new(),
             factories: &factories,
+            runner: None,
             root: Path::new("."),
         })
         .unwrap_err()
         .to_string();
-    assert!(error.contains("its patch has several hooks"), "{error}");
+    assert!(
+        error.contains("intercept `./deny`: it has several hooks"),
+        "{error}"
+    );
 }
 
 #[tokio::test]
@@ -430,10 +454,7 @@ async fn test_a_factory_intercept_can_refuse_minting() {
             caller: Some(Caller::Factory),
             ..Selector::default()
         },
-        kind: LayerKind::Patch {
-            profile: "deny".to_owned(),
-            hook: Some("check".to_owned()),
-        },
+        kind: LayerKind::Patch("./deny/check".parse().unwrap()),
     };
     let runtime = link_with(factory.clone(), None, Arc::new([deny]));
     let export = runtime.instantiate(&ivcore::spawn(None));
@@ -510,7 +531,7 @@ async fn test_a_factory_intercept_watches_disposal_without_stopping_it() {
     let seen = watching.seen.lock().unwrap();
     assert_eq!(
         seen[0].1,
-        json!({"instance": id, "name": "own", "world": "box"})
+        json!({"instance": id, "name": "own", "world": "box", "factory": "box"})
     );
     assert_eq!(seen[2].1["instance"], json!(id));
     assert!(seen[2].1["handle"]["dir"].is_string(), "{:?}", seen[2].1);
@@ -523,4 +544,84 @@ async fn test_only_a_factory_intercept_sees_a_factorys_calls() {
     read(&export, "mine", "who.txt").await;
     factory.until_disposed(1).await;
     assert_eq!(watching.tools(), ["own/files/read_file"]);
+}
+
+/// A use that's cancelled while its factory makes the instance has it made,
+/// then disposed, and holds its place until then.
+#[tokio::test]
+async fn test_a_use_cancelled_during_request_disposes_what_was_made() {
+    let factory = Arc::new(Counting {
+        dir: scratch("instances-cancelled"),
+        slow: Some(Slow::default()),
+        ..Counting::default()
+    });
+    let slow = factory.slow.as_ref().unwrap();
+    let runtime = link(factory.clone(), Some(1));
+    let harness = ivcore::spawn(None);
+    let export = runtime.instantiate(&harness);
+    let input = json!({"path": "who.txt"});
+    let call = export
+        .call("mine", "start", input, CallOptions::default())
+        .unwrap();
+    slow.started.notified().await;
+    harness.cancel(call.root());
+    assert!(matches!(call.outcome().await, CallOutcome::Cancelled));
+    // The next waits for the one still being made.
+    let mut next = std::pin::pin!(read(&export, "mine", "who.txt"));
+    let soon = Duration::from_millis(100);
+    assert!(tokio::time::timeout(soon, &mut next).await.is_err());
+    assert_eq!(factory.made.load(Ordering::SeqCst), 0);
+    slow.finish.notify_one();
+    let id = tokio::select! {
+        _ = &mut next => panic!("it was made before the cancelled one was disposed"),
+        () = async {
+            factory.until_disposed(1).await;
+            slow.started.notified().await;
+        } => {
+            slow.finish.notify_one();
+            next.await
+        }
+    };
+    factory.until_disposed(2).await;
+    assert_eq!(factory.disposed()[1], id);
+    assert_eq!(factory.made.load(Ordering::SeqCst), 2);
+}
+
+/// Has the factory make the instance, then fails the call.
+struct Regretting;
+
+#[async_trait]
+impl Middleware for Regretting {
+    async fn invoke(
+        &self,
+        ctx: &ActionContext,
+        _site: &Site,
+        arguments: Value,
+        next: &Arc<dyn ToolImpl>,
+    ) -> anyhow::Result<Value> {
+        next.invoke(ctx, arguments).await?;
+        anyhow::bail!("on reflection, no")
+    }
+}
+
+#[tokio::test]
+async fn test_an_intercept_refusing_a_made_instance_disposes_it() {
+    let factory = Arc::new(Counting {
+        dir: scratch("instances-regretted"),
+        ..Counting::default()
+    });
+    let layer = Layer {
+        only: Selector {
+            tools: "*/factory/request".parse().unwrap(),
+            caller: Some(Caller::Factory),
+            ..Selector::default()
+        },
+        ..Layer::custom(Arc::new(Regretting))
+    };
+    let runtime = link_with(factory.clone(), None, Arc::new([layer]));
+    let export = runtime.instantiate(&ivcore::spawn(None));
+    let error = refused(&export, "mine").await;
+    assert!(error.contains("on reflection, no"), "{error}");
+    assert_eq!(factory.made.load(Ordering::SeqCst), 1);
+    factory.until_disposed(1).await;
 }

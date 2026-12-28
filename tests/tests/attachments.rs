@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use indexmap::IndexMap;
 use iv_tests::{ScriptedProvider, scratch};
 use ivagent::{
-    Caller, Capability, Deployment, ExportInstance, FactoryBinding, InstanceFactory, Layer,
+    Caller, Capability, Deployment, ExportInstance, FactoryBinding, InstanceFactory, Layer, Makes,
     MemoryStore, Middleware, ProfileSpec, ProviderBinding, ProviderPath, Reach, Registry, Runtime,
     Selector, Services, Site, ToolImpl,
 };
@@ -340,7 +340,8 @@ fn link(
         .filter(|world| image.worlds.contains_key(*world))
         .map(|world| {
             let factory = factory.clone() as Arc<dyn InstanceFactory>;
-            (world.to_owned(), FactoryBinding::new(factory, None))
+            let makes = [Makes::World(world.to_owned())];
+            (world.to_owned(), FactoryBinding::new(factory, None, makes))
         })
         .collect();
     let services = Services {
@@ -371,6 +372,7 @@ fn link(
             providers: &providers,
             instances: &IndexMap::new(),
             factories: &factories,
+            runner: None,
             root: &dir,
         })
         .unwrap();

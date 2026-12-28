@@ -3,7 +3,7 @@
 //! Where an instance is declared says who owns it: a patch's are minted per
 //! entry into the patch, the image's per instance of its exported world,
 //! and an `input` is passed in by whoever instantiates the image. Each is
-//! minted on first use, by its world's factory if the runner gives it one,
+//! minted on first use, by the factory the runner selects it for, if any,
 //! and disposed when its owner ends. Without a factory an instance is the
 //! runner's host: its tools are the ones linked with the image.
 //!
@@ -12,7 +12,9 @@
 //! (`<instance>/factory/<tool>`), in the frame whose call minted it: an
 //! intercept can refuse `request` or `ready`, so nothing is minted, but not
 //! `dispose`, which the factory is asked for even if the intercept doesn't
-//! continue it.
+//! continue it. `request`'s `factory` argument names the factory that gets
+//! it: at first the one that `makes` the instance, and whichever an intercept
+//! continues it with. The first to succeed gets the instance's other calls.
 //!
 //! A world may attach others: each instance of it mints one of each, passes
 //! itself as one of their inputs, and offers their profiles as its own. One
@@ -39,6 +41,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore, watch};
 
 use crate::Services;
+use crate::address::Side;
 use crate::attach::{self, Connection, Remote, Route};
 use crate::export::{ExportInstance, ExportWorld};
 use crate::image::{InstanceOwner, PatchBinding};
@@ -46,7 +49,7 @@ use crate::interface::{Linked, ProfileSpec};
 use crate::link::{LinkedWorld, Registry};
 use crate::middleware::{Caller, Layer, Site, Stack, fit};
 use crate::tools;
-use crate::tools::patch::{Agents, Frame, HeldFrame};
+use crate::tools::patch::{Agents, Calls, Frame, HeldFrame};
 use crate::world::ToolImpl;
 
 // MARK: Factories
@@ -86,18 +89,65 @@ pub enum Reach {
     Remote(Arc<dyn Remote>),
 }
 
-/// A runner's factory for a world, and how many instances it may hold at
-/// once.
+/// A factory as the runner names it.
 #[derive(Clone)]
 pub struct FactoryBinding {
+    /// The instances it makes unless an intercept chooses another.
+    pub makes: Vec<Makes>,
     pub factory: Arc<dyn InstanceFactory>,
-    /// Holds a permit per live instance, for a world with `max`.
+    /// Holds a permit per live instance, for a factory with `max`.
     pub limit: Option<Arc<Semaphore>>,
 }
 
+/// Selects instances for a factory. An imported module's names are
+/// `<import>/…`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Makes {
+    /// The instance the image declares with this name, though not what its
+    /// world attaches to it.
+    Instance(String),
+    /// Every instance of this world that no factory selects by name.
+    World(String),
+}
+
+impl Makes {
+    /// The name it selects by.
+    pub(crate) fn name(&self) -> &str {
+        match self {
+            Self::Instance(name) | Self::World(name) => name,
+        }
+    }
+
+    /// Returns what it selects of the names starting with `prefix`, a
+    /// module's or the runner's own.
+    pub(crate) fn within(&self, prefix: &str) -> Option<Self> {
+        let name = self.name().strip_prefix(prefix)?;
+        Some(match self {
+            Self::Instance(_) => Self::Instance(name.to_owned()),
+            Self::World(_) => Self::World(name.to_owned()),
+        })
+    }
+}
+
+impl std::fmt::Display for Makes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Instance(name) => write!(f, "instance `{name}`"),
+            Self::World(name) => write!(f, "world `{name}`"),
+        }
+    }
+}
+
 impl FactoryBinding {
-    pub fn new(factory: Arc<dyn InstanceFactory>, max: Option<usize>) -> Self {
+    /// A factory holding at most `max` instances at once, whichever worlds
+    /// they're of; making another waits for one to be disposed.
+    pub fn new(
+        factory: Arc<dyn InstanceFactory>,
+        max: Option<usize>,
+        makes: impl IntoIterator<Item = Makes>,
+    ) -> Self {
         Self {
+            makes: makes.into_iter().collect(),
             factory,
             limit: max.map(|max| Arc::new(Semaphore::new(max))),
         }
@@ -106,14 +156,45 @@ impl FactoryBinding {
 
 impl std::fmt::Debug for FactoryBinding {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let available = self.limit.as_ref().map(|limit| limit.available_permits());
         f.debug_struct("FactoryBinding")
+            .field("makes", &self.makes)
             .field("factory", &self.factory.describe())
-            .field(
-                "max",
-                &self.limit.as_ref().map(|limit| limit.available_permits()),
-            )
+            .field("available", &available)
             .finish()
     }
+}
+
+/// The factories a runner names, for the image it links, the modules that
+/// imports and the runner's own patches, and the middleware around their
+/// calls.
+pub(crate) struct Factories {
+    pub(crate) bindings: IndexMap<String, FactoryBinding>,
+    pub(crate) layers: Vec<Layer>,
+    /// Has the agents of the image the runner links, not of a module.
+    pub(crate) calls: Arc<Calls>,
+}
+
+impl Factories {
+    fn get(&self, name: &str) -> anyhow::Result<&FactoryBinding> {
+        self.bindings.get(name).ok_or_else(|| {
+            let names: Vec<_> = self.bindings.keys().map(|n| format!("`{n}`")).collect();
+            anyhow::anyhow!(
+                "the runner has no factory `{name}`; it has {}",
+                names.join(", ")
+            )
+        })
+    }
+}
+
+/// What makes an instance unless middleware chooses otherwise: a factory by
+/// name, and what that calls the instance.
+pub(crate) struct Placement {
+    pub(crate) factories: Arc<Factories>,
+    pub(crate) factory: String,
+    /// The instance's name and world, qualified as the runner does.
+    pub(crate) name: String,
+    pub(crate) world: String,
 }
 
 /// A factory an MCP server implements. The harness holds one connection to
@@ -226,15 +307,10 @@ impl InstanceFactory for RemoteFactory {
     /// that it has a factory's tools.
     async fn check(&self) -> anyhow::Result<()> {
         let offers = self.shared.connection().await?.tools().await?;
-        for tool in [
-            FactoryTool::Request,
-            FactoryTool::Ready,
-            FactoryTool::Dispose,
-        ] {
+        for tool in [REQUEST, READY, DISPOSE] {
             anyhow::ensure!(
-                offers.iter().any(|offer| offer.name == tool.name()),
-                "it isn't a factory: it has no tool `{}`",
-                tool.name()
+                offers.iter().any(|offer| offer.name == tool),
+                "it isn't a factory: it has no tool `{tool}`"
             );
         }
         Ok(())
@@ -355,136 +431,212 @@ impl Minting {
             .ok_or_else(|| anyhow::anyhow!("the runtime is gone"))
     }
 
-    /// Makes a call of the harness's own to `instance`, for `ctx`, inside
-    /// the middleware selecting it: its factory's, or a lifecycle's.
-    async fn call_factory(
+    /// Makes a call of the harness's own to `site`, for `ctx`, inside the
+    /// middleware selecting it: a lifecycle's.
+    async fn call_site(
         &self,
         ctx: &ActionContext,
-        instance: &MintSpec,
-        id: InstanceId,
-        (profile, interface): (&str, &str),
+        site: &Site,
         call: Arc<dyn ToolImpl>,
-        (tool, arguments): (&str, Value),
+        arguments: Value,
     ) -> anyhow::Result<Value> {
-        let implementation = match self.agents() {
-            Ok(agents) => {
-                let site = Site {
-                    world: instance.world.clone(),
-                    instance: instance.name.clone(),
-                    profile: profile.to_owned(),
-                    interface: interface.to_owned(),
-                    tool: tool.to_owned(),
-                    minted: Some(id),
-                };
-                Stack::new(&self.layers, &agents).wrap(&site, Caller::Factory, call, &Schema::any())
-            }
-            Err(_) => call,
-        };
-        implementation.invoke(ctx, arguments).await
+        let agents = self.agents.upgrade();
+        call_site(&self.layers, agents, ctx, site, call, arguments).await
     }
 }
 
+/// Makes the harness's own `call` to `site`, inside those of `layers`
+/// selecting it.
+async fn call_site(
+    layers: &[Layer],
+    agents: Option<Arc<Agents>>,
+    ctx: &ActionContext,
+    site: &Site,
+    call: Arc<dyn ToolImpl>,
+    arguments: Value,
+) -> anyhow::Result<Value> {
+    let implementation = match agents {
+        Some(agents) => {
+            Stack::new(layers, &agents).wrap(site, Caller::Factory, call, &Schema::any())
+        }
+        None => call,
+    };
+    implementation.invoke(ctx, arguments).await
+}
+
 /// The profile a factory's calls have, to middleware.
-const FACTORY: &str = "factory";
+pub(crate) const FACTORY: &str = "factory";
 
 /// The prelude's interface for what makes and disposes of instances.
-const FACTORY_INTERFACE: &str = "Factory";
+pub(crate) const FACTORY_INTERFACE: &str = "Factory";
 
-#[derive(Clone, Copy)]
+/// The factory's tool that makes an instance, whose intercepts may choose
+/// the factory.
+pub(crate) const REQUEST: &str = "request";
+
+/// What a factory made for an instance.
+#[derive(Clone)]
+struct Substrate {
+    /// The factory's name.
+    by: String,
+    factory: Arc<dyn InstanceFactory>,
+    handle: Value,
+}
+
+/// A substrate, holding its place under its factory's `max`.
+struct Made {
+    substrate: Substrate,
+    /// Held until it's disposed.
+    _permit: Option<OwnedSemaphorePermit>,
+}
+
+/// How far a `request` got.
+#[derive(Default)]
+enum Requested {
+    #[default]
+    Nothing,
+    Made(Made),
+    /// Its instance took what was made, or gave up on it.
+    Settled,
+}
+
 enum FactoryTool {
     Request,
-    Ready,
-    Dispose,
+    Ready(Substrate),
+    Dispose(Substrate),
 }
 
 impl FactoryTool {
-    fn name(self) -> &'static str {
+    fn name(&self) -> &'static str {
         match self {
-            Self::Request => "request",
-            Self::Ready => "ready",
-            Self::Dispose => "dispose",
+            Self::Request => REQUEST,
+            Self::Ready(_) => READY,
+            Self::Dispose(_) => DISPOSE,
         }
     }
 }
 
 /// A call to a factory, as a tool middleware wraps: `request {instance,
-/// world}` → `{handle}`, `ready {instance, handle}` → `{}`, `dispose
-/// {instance, handle}` → `{}`. It's made with its own arguments, whatever
-/// an intercept continues it with, but not if they name another instance:
-/// the intercept would believe it had redirected the call.
+/// name, world, factory}` → `{handle}`, `ready {instance, handle}` → `{}`,
+/// `dispose {instance, handle}` → `{}`. An intercept may continue `request`
+/// with another `factory`. The rest are its own arguments, whatever it's
+/// continued with, but not if they name another instance: the intercept
+/// would believe it had redirected the call.
 struct FactoryCall {
-    factory: Arc<dyn InstanceFactory>,
+    placement: Arc<Placement>,
     tool: FactoryTool,
     id: InstanceId,
-    /// The instance's, as declared.
-    name: String,
-    world: String,
-    handle: Value,
-    /// Whether the factory was called: a `dispose` an intercept didn't
+    /// Whether a factory was called: a `dispose` an intercept didn't
     /// continue is made anyway.
     reached: AtomicBool,
+    /// What a `request` made, locked while one runs.
+    requested: Arc<tokio::sync::Mutex<Requested>>,
 }
 
 impl FactoryCall {
-    fn new(
-        factory: &Arc<dyn InstanceFactory>,
-        tool: FactoryTool,
-        id: InstanceId,
-        spec: &MintSpec,
-        handle: Value,
-    ) -> Arc<Self> {
+    fn new(placement: &Arc<Placement>, tool: FactoryTool, id: InstanceId) -> Arc<Self> {
         Arc::new(Self {
-            factory: factory.clone(),
+            placement: placement.clone(),
             tool,
             id,
-            name: spec.name.clone(),
-            world: spec.world.clone(),
-            handle,
             reached: AtomicBool::new(false),
+            requested: Arc::default(),
         })
     }
 
-    fn arguments(&self) -> Value {
-        match self.tool {
-            FactoryTool::Request => {
-                json!({"instance": self.id, "name": self.name, "world": self.world})
+    /// Makes the call, inside the middleware selecting it.
+    async fn make(self: &Arc<Self>, ctx: &ActionContext) -> anyhow::Result<Value> {
+        let Placement {
+            factories,
+            factory,
+            name,
+            world,
+        } = &*self.placement;
+        let (by, arguments) = match &self.tool {
+            FactoryTool::Request => (
+                factory,
+                json!({"instance": self.id, "name": name, "world": world, "factory": factory}),
+            ),
+            FactoryTool::Ready(made) | FactoryTool::Dispose(made) => (
+                &made.by,
+                json!({"instance": self.id, "handle": made.handle}),
+            ),
+        };
+        let site = Site {
+            world: world.clone(),
+            instance: name.clone(),
+            profile: FACTORY.to_owned(),
+            interface: FACTORY_INTERFACE.to_owned(),
+            tool: self.tool.name().to_owned(),
+            minted: Some(self.id),
+            factory: Some(by.clone()),
+        };
+        let Factories { layers, calls, .. } = &**factories;
+        let agents = calls.agents(Side::Image).ok();
+        call_site(layers, agents, ctx, &site, self.clone(), arguments).await
+    }
+
+    /// Asks factory `by` for the instance, waiting for a place under its
+    /// `max`, on a task of its own: cancelling the use must not lose track of
+    /// what's being made. An intercept that continues it twice gets the same
+    /// instance.
+    async fn request(&self, by: &str) -> anyhow::Result<Value> {
+        let binding = self.placement.factories.get(by)?;
+        let mut requested = self.requested.clone().lock_owned().await;
+        match &*requested {
+            Requested::Nothing => {}
+            Requested::Made(Made { substrate, .. }) if substrate.by == by => {
+                return Ok(substrate.handle.clone());
             }
-            _ => json!({"instance": self.id, "handle": self.handle}),
+            Requested::Made(Made { substrate, .. }) => {
+                anyhow::bail!("factory `{}` already made the instance", substrate.by)
+            }
+            Requested::Settled => anyhow::bail!("the instance's `request` is over"),
+        }
+        let permit = match &binding.limit {
+            Some(limit) => Some(limit.clone().acquire_owned().await?),
+            None => None,
+        };
+        self.reached.store(true, Ordering::SeqCst);
+        let (id, placement) = (self.id, self.placement.clone());
+        let (by, factory) = (by.to_owned(), binding.factory.clone());
+        let requesting = tokio::spawn(async move {
+            let handle = factory
+                .request(id, &placement.name, &placement.world)
+                .await
+                .map_err(|error| anyhow::anyhow!("{}: {error:#}", factory.describe()))?;
+            *requested = Requested::Made(Made {
+                substrate: Substrate {
+                    by,
+                    factory,
+                    handle: handle.clone(),
+                },
+                _permit: permit,
+            });
+            anyhow::Ok(handle)
+        });
+        requesting.await?
+    }
+
+    /// Takes what it made, if anything, once it's done; it can't make more.
+    async fn settle(&self) -> Option<Made> {
+        match std::mem::replace(&mut *self.requested.lock().await, Requested::Settled) {
+            Requested::Made(made) => Some(made),
+            _ => None,
         }
     }
 
-    /// Makes the call for `instance`, inside the middleware selecting it.
-    async fn make(
-        self: &Arc<Self>,
-        minting: &Minting,
-        instance: &MintSpec,
-        ctx: &ActionContext,
-    ) -> anyhow::Result<Value> {
-        minting
-            .call_factory(
-                ctx,
-                instance,
-                self.id,
-                (FACTORY, FACTORY_INTERFACE),
-                self.clone(),
-                (self.tool.name(), self.arguments()),
-            )
-            .await
-    }
-
-    async fn call(&self) -> anyhow::Result<Value> {
-        self.reached.store(true, Ordering::SeqCst);
-        let (factory, id) = (&self.factory, self.id);
-        Ok(match self.tool {
-            FactoryTool::Request => {
-                json!({"handle": factory.request(id, &self.name, &self.world).await?})
-            }
-            FactoryTool::Ready => {
-                factory.ready(id, &self.handle).await?;
+    /// Calls the factory, or for `request`, the one named `by`.
+    async fn call(&self, by: &str) -> anyhow::Result<Value> {
+        Ok(match &self.tool {
+            FactoryTool::Request => json!({"handle": self.request(by).await?}),
+            FactoryTool::Ready(made) => {
+                made.factory.ready(self.id, &made.handle).await?;
                 json!({})
             }
-            FactoryTool::Dispose => {
-                factory.dispose(id, &self.handle).await?;
+            FactoryTool::Dispose(made) => {
+                self.reached.store(true, Ordering::SeqCst);
+                made.factory.dispose(self.id, &made.handle).await?;
                 json!({})
             }
         })
@@ -504,7 +656,12 @@ impl ToolImpl for FactoryCall {
                 self.id
             );
         }
-        self.call().await
+        let by = match arguments.get("factory") {
+            None => &self.placement.factory,
+            Some(Value::String(by)) => by,
+            Some(other) => anyhow::bail!("`factory` is a factory's name, not {other}"),
+        };
+        self.call(by).await
     }
 }
 
@@ -514,8 +671,11 @@ pub(crate) struct MintSpec {
     /// Its name in the image; an attachment goes by its parent's.
     pub(crate) name: String,
     pub(crate) world: String,
+    /// What the runner's names for those start with.
+    pub(crate) prefix: String,
     pub(crate) owner: InstanceOwner,
-    pub(crate) factory: Option<FactoryBinding>,
+    /// What makes it; without one, it's the host.
+    pub(crate) placement: Option<Arc<Placement>>,
     pub(crate) profiles: IndexMap<String, MintProfile>,
     /// For an instance of an imported module's world: the module.
     pub(crate) module: Option<Arc<ExportWorld>>,
@@ -524,6 +684,29 @@ pub(crate) struct MintSpec {
     pub(crate) inputs: IndexMap<String, String>,
     /// The worlds attached to it, in order.
     pub(crate) attachments: Vec<AttachSpec>,
+}
+
+impl MintSpec {
+    /// Wraps a profile of it in `stack`, pinned to instance `id` if it's
+    /// that one's.
+    pub(crate) fn wrap(&self, linked: &mut Linked, stack: &Stack, id: Option<InstanceId>) {
+        let qualified = |name| format!("{}{name}", self.prefix);
+        linked.wrap(stack, &qualified(&self.world), &qualified(&self.name), id);
+    }
+
+    /// Where a call of the harness's own to `tool` of `profile` goes, for
+    /// instance `id`.
+    fn site(&self, id: InstanceId, profile: &str, interface: &str, tool: &str) -> Site {
+        Site {
+            world: format!("{}{}", self.prefix, self.world),
+            instance: format!("{}{}", self.prefix, self.name),
+            profile: profile.to_owned(),
+            interface: interface.to_owned(),
+            tool: tool.to_owned(),
+            minted: Some(id),
+            factory: None,
+        }
+    }
 }
 
 /// A profile of an instance, and what its tools call.
@@ -895,7 +1078,7 @@ impl Core {
                     tool: tool.to_owned(),
                 })
             });
-            linked.wrap_pinned(&stack, &self.spec.world, &self.spec.name, Some(self.id));
+            self.spec.wrap(&mut linked, &stack, Some(self.id));
             profiles.insert(name.clone(), linked);
         }
         Ok(cell.get_or_init(|| LinkedWorld::new(profiles)).clone())
@@ -1007,7 +1190,7 @@ impl Core {
         }
     }
 
-    /// Makes its substrate, if its world has a factory, and what's minted
+    /// Makes its substrate, if a factory makes it, and what's minted
     /// with it, itself unminted.
     async fn make(self: &Arc<Self>, ctx: &ActionContext) -> anyhow::Result<Minted> {
         let spec = &self.spec;
@@ -1036,8 +1219,8 @@ impl Core {
             let export = module.instantiate_passing(id, &ctx.harness, inputs, importer);
             tracing::debug!(instance = %spec.name, %id, "instantiated a module");
             minted.export = Some(export);
-        } else if let Some(binding) = &spec.factory {
-            self.request(binding, &mut minted, agents).await?;
+        } else if let Some(placement) = &spec.placement {
+            self.request(placement, &mut minted, agents).await?;
         } else {
             tracing::debug!(instance = %spec.name, %id, "minted on the host");
         }
@@ -1076,46 +1259,54 @@ impl Core {
         }
     }
 
-    /// Asks its world's factory for its substrate, into `minted`.
+    /// Asks its factory, or the one middleware chooses, for its substrate,
+    /// into `minted`.
     async fn request(
         &self,
-        binding: &FactoryBinding,
+        placement: &Arc<Placement>,
         minted: &mut Minted,
         agents: &Arc<Agents>,
     ) -> anyhow::Result<()> {
         let (spec, id) = (&self.spec, self.id);
-        let permit = match &binding.limit {
-            Some(limit) => Some(limit.clone().acquire_owned().await?),
-            None => None,
+        let request = FactoryCall::new(placement, FactoryTool::Request, id);
+        // Disposes what `request` makes, if anything below fails.
+        let mut guard = DisposeOnDrop {
+            minted,
+            request: request.clone(),
+            made: None,
+            armed: true,
         };
-        let factory = &binding.factory;
-        let request = FactoryCall::new(factory, FactoryTool::Request, id, spec, Value::Null);
-        let handle = request
-            .make(&self.minting, spec, &minted.origin.ctx)
+        let result = request
+            .make(&guard.minted.origin.ctx)
             .await
             .map_err(|error| {
-                anyhow::anyhow!(
-                    "{} couldn't make instance `{}`: {error:#}",
-                    factory.describe(),
-                    spec.name
-                )
-            })?
-            .get("handle")
-            .cloned()
-            .unwrap_or(Value::Null);
-        // Disposed if anything below fails.
-        let made = Made {
-            factory: factory.clone(),
-            handle: handle.clone(),
-            _permit: permit,
+                anyhow::anyhow!("couldn't make instance `{}`: {error:#}", spec.name)
+            })?;
+        let mut made = match request.settle().await {
+            Some(made) => made,
+            // An intercept answered without continuing the call.
+            None => Made {
+                substrate: Substrate {
+                    by: placement.factory.clone(),
+                    factory: placement.factories.get(&placement.factory)?.factory.clone(),
+                    handle: Value::Null,
+                },
+                _permit: None,
+            },
         };
-        let guard = DisposeOnDrop {
-            minted,
-            made: Some(made),
-        };
-        FactoryCall::new(factory, FactoryTool::Ready, id, spec, handle.clone())
-            .make(&self.minting, spec, &guard.minted.origin.ctx)
+        if let Some(handle) = result.get("handle") {
+            made.substrate.handle = handle.clone();
+        }
+        let substrate = made.substrate.clone();
+        guard.made = Some(made);
+        FactoryCall::new(placement, FactoryTool::Ready(substrate.clone()), id)
+            .make(&guard.minted.origin.ctx)
             .await?;
+        let Substrate {
+            by,
+            factory,
+            handle,
+        } = &substrate;
         let mut profiles = IndexMap::new();
         for (name, profile) in &spec.profiles {
             if !matches!(profile.backing, Backing::Substrate) {
@@ -1123,14 +1314,14 @@ impl Core {
             }
             let profile = profile.linked.spec();
             let relinked = self
-                .relink(profile, factory.reach(id, &handle, profile), agents)
+                .relink(profile, factory.reach(id, handle, profile), agents)
                 .map_err(|error| {
                     anyhow::anyhow!("instance `{}` profile `{name}`: {error:#}", spec.name)
                 })?;
             profiles.insert(name.clone(), relinked);
         }
         guard.keep(profiles);
-        tracing::debug!(instance = %spec.name, %id, "minted by {}", factory.describe());
+        tracing::debug!(instance = %spec.name, %id, "minted by `{by}`, {}", factory.describe());
         Ok(())
     }
 
@@ -1175,22 +1366,19 @@ pub(crate) struct Minted {
     live: Mutex<Option<Vec<LiveToken>>>,
 }
 
-/// A substrate a factory made.
-struct Made {
-    factory: Arc<dyn InstanceFactory>,
-    handle: Value,
-    /// Held until it's disposed.
-    _permit: Option<OwnedSemaphorePermit>,
-}
-
-/// Disposes a substrate if it's dropped before it's kept.
+/// Disposes what `request` made, or is making, if it's dropped before it's
+/// kept.
 struct DisposeOnDrop<'a> {
     minted: &'a mut Minted,
+    request: Arc<FactoryCall>,
+    /// What `request` made, once it's settled.
     made: Option<Made>,
+    armed: bool,
 }
 
 impl DisposeOnDrop<'_> {
     fn keep(mut self, profiles: IndexMap<String, Linked>) {
+        self.armed = false;
         self.minted.factory = self.made.take();
         self.minted.profiles = profiles;
     }
@@ -1198,42 +1386,44 @@ impl DisposeOnDrop<'_> {
 
 impl Drop for DisposeOnDrop<'_> {
     fn drop(&mut self) {
-        let Some(made) = self.made.take() else {
+        let made = self.made.take();
+        // Kept, or refused or cancelled before a factory heard of it.
+        if !self.armed || (made.is_none() && !self.request.reached.load(Ordering::SeqCst)) {
             return;
-        };
+        }
         let live = self
             .minted
             .live
             .get_mut()
             .unwrap_or_else(|p| p.into_inner())
             .take();
-        let (spec, minting) = (self.minted.spec.clone(), self.minted.minting.clone());
+        let (request, minting) = (self.request.clone(), self.minted.minting.clone());
         let (id, origin) = (self.minted.id, self.minted.origin.clone());
         spawn_disposal(id, async move {
-            let under = origin.enter(&minting);
-            made.dispose(id, &spec, &minting, &under.ctx).await;
+            let made = match made {
+                Some(made) => Some(made),
+                None => request.settle().await,
+            };
+            if let Some(made) = made {
+                let under = origin.enter(&minting);
+                made.dispose(id, &request.placement, &under.ctx).await;
+            }
             drop(live);
         });
     }
 }
 
 impl Made {
-    async fn dispose(
-        &self,
-        id: InstanceId,
-        spec: &MintSpec,
-        minting: &Minting,
-        ctx: &ActionContext,
-    ) {
-        let handle = self.handle.clone();
-        let call = FactoryCall::new(&self.factory, FactoryTool::Dispose, id, spec, handle);
-        let mut result = call.make(minting, spec, ctx).await;
+    async fn dispose(&self, id: InstanceId, placement: &Arc<Placement>, ctx: &ActionContext) {
+        let dispose = FactoryTool::Dispose(self.substrate.clone());
+        let call = FactoryCall::new(placement, dispose, id);
+        let mut result = call.make(ctx).await;
         if !call.reached.load(Ordering::SeqCst) {
             // An intercept may watch a disposal, not stop it.
             if let Err(error) = &result {
                 tracing::warn!(%id, "middleware refused disposing an instance: {error:#}");
             }
-            result = call.call().await;
+            result = call.call(&self.substrate.by).await;
         }
         match result {
             Ok(_) => tracing::debug!(%id, "disposed"),
@@ -1408,9 +1598,8 @@ impl Minted {
                 );
             }
         }
-        if let Some(made) = &self.factory {
-            made.dispose(self.id, &self.spec, &self.minting, &under.ctx)
-                .await;
+        if let (Some(made), Some(placement)) = (&self.factory, &self.spec.placement) {
+            made.dispose(self.id, placement, &under.ctx).await;
         }
         drop(live);
     }
@@ -1447,16 +1636,10 @@ impl Lifecycle {
             hook,
             arguments: arguments.clone(),
         });
+        let site = parent.spec.site(parent.id, &self.profile, LIFECYCLE, hook);
         parent
             .minting
-            .call_factory(
-                ctx,
-                &parent.spec,
-                parent.id,
-                (&self.profile, LIFECYCLE),
-                call,
-                (hook, arguments),
-            )
+            .call_site(ctx, &site, call, arguments)
             .await?;
         Ok(())
     }

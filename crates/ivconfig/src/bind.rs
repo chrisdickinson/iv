@@ -200,30 +200,51 @@ pub(crate) struct Import<'s> {
     pub(crate) tools: Vec<&'s str>,
 }
 
-/// Returns the instance modules `source` imports. It reads the text, not
-/// the syntax, so a line that starts as a comment is skipped.
+/// Returns the instance modules `source` imports.
 pub(crate) fn imports(source: &str) -> Vec<Import<'_>> {
-    let mut imports = Vec::new();
+    modules(source)
+        .into_iter()
+        .filter_map(|(module, tools)| {
+            let (instance, profile) = module.split_once('/')?;
+            (instance != ".").then_some(Import {
+                instance,
+                profile,
+                tools,
+            })
+        })
+        .collect()
+}
+
+/// Returns the factories `source` imports from `iv:factories`, if it imports
+/// that.
+pub(crate) fn factories(source: &str) -> Option<Vec<&str>> {
+    let mut importing = modules(source)
+        .into_iter()
+        .filter(|(module, _)| *module == "factories")
+        .peekable();
+    importing.peek()?;
+    Some(importing.flat_map(|(_, names)| names).collect())
+}
+
+/// Returns each module `source` imports as `iv:<module>`, and the names in
+/// its `import { … }`. It reads the text, not the syntax, so a line that
+/// starts as a comment is skipped.
+fn modules(source: &str) -> Vec<(&str, Vec<&str>)> {
+    let mut modules = Vec::new();
     for quote in ['"', '\''] {
         for (at, opening) in source.match_indices(&format!("{quote}iv:")) {
             let before = &source[..at];
             let line = before.rsplit('\n').next().unwrap_or_default().trim_start();
             let rest = &source[at + opening.len()..];
-            let Some((instance, profile)) = rest
-                .split_once(quote)
-                .and_then(|(module, _)| module.split_once('/'))
-            else {
+            let Some((module, _)) = rest.split_once(quote) else {
                 continue;
             };
             let from = before.trim_end().strip_suffix("from").map(str::trim_end);
             let is_import = from.is_some() || before.trim_end().ends_with("import");
-            if !is_import
-                || instance == "."
-                || ["//", "*", "/*"].iter().any(|c| line.starts_with(c))
-            {
+            if !is_import || ["//", "*", "/*"].iter().any(|c| line.starts_with(c)) {
                 continue;
             }
-            let tools = from
+            let names = from
                 .and_then(|before| before.strip_suffix('}'))
                 .and_then(|before| before.rsplit_once('{'))
                 .map(|(_, names)| {
@@ -233,14 +254,10 @@ pub(crate) fn imports(source: &str) -> Vec<Import<'_>> {
                         .collect()
                 })
                 .unwrap_or_default();
-            imports.push(Import {
-                instance,
-                profile,
-                tools,
-            });
+            modules.push((module, names));
         }
     }
-    imports
+    modules
 }
 
 #[cfg(test)]
@@ -270,5 +287,14 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn test_factories_finds_what_a_script_chooses_from() {
+        let source = "import { next } from \"iv:middleware\";\n\
+                      // import { old } from \"iv:factories\";\n\
+                      import { vms, here as local } from \"iv:factories\";\n";
+        assert_eq!(factories(source), Some(vec!["vms", "here"]));
+        assert_eq!(factories("import { next } from \"iv:middleware\";"), None);
     }
 }

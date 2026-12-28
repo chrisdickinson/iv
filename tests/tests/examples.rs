@@ -1,5 +1,5 @@
 //! Every example in `examples/` builds, and links against each of its
-//! runners. Linking compiles scripts, so it needs the script toolchain
+//! runners, as the repo's own harness does. Linking compiles scripts, so it needs the script toolchain
 //! (`just script-toolchain`), and is skipped without it.
 
 use std::path::{Path, PathBuf};
@@ -43,14 +43,16 @@ async fn test_examples_build_and_link() {
     if !toolchain {
         eprintln!("not linking: no script toolchain");
     }
-    let examples = examples();
+    let mut examples = examples();
     assert!(!examples.is_empty());
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    examples.push((repo.clone(), vec![repo.join("runner.kdl")]));
     for (dir, runners) in examples {
         let config = Config::load(&dir.join("iv.kdl")).unwrap();
         build(&config).unwrap_or_else(|error| panic!("{}: {error}", dir.display()));
         assert!(!runners.is_empty(), "{} has no runner", dir.display());
         for path in runners {
-            let runner = RunnerConfig::load(&path).unwrap();
+            let runner = RunnerConfig::load_for(&path, ivtui::INTERFACES).unwrap();
             if !toolchain {
                 continue;
             }

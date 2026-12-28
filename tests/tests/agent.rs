@@ -401,6 +401,7 @@ patch r {
             providers: &providers,
             instances: &IndexMap::new(),
             factories: &IndexMap::new(),
+            runner: None,
             root: Path::new("."),
         })
         .unwrap();

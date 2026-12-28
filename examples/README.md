@@ -41,7 +41,7 @@ been recorded.
 ## triggers
 
 `ctrl-alt-t` rewrites the prompt you're typing, and `/title` names the topic of
-some text. Both run on Apple's on-device model (macOS 27; see
+some text. Both are patches the runner declares, not the harness, and run on Apple's on-device model (macOS 27; see
 [docs/apple.md](../docs/apple.md)), while the conversation runs on LM Studio.
 
 ![triggers](triggers/demo.gif)

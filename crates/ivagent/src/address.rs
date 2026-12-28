@@ -11,6 +11,12 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::agent::PATCH_INTERFACE;
+
+/// What the runner's names for its own instances and worlds start with, where
+/// it selects among them and the image's: `runner/<instance>`.
+pub const RUNNER_PREFIX: &str = "runner/";
+
 /// How far down an address goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Depth {
@@ -149,7 +155,9 @@ impl<'de> Deserialize<'de> for Address {
 
 /// Selects tools by address: each segment is a name or `*`, and segments
 /// left off match anything, so `code` selects every tool of instance `code`
-/// and `*/*/read_file` every `read_file`.
+/// and `*/*/read_file` every `read_file`. The runner's own instances are
+/// `runner/<instance>`, so `runner/voice/mic` is a profile of one, and
+/// `runner` selects them all.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Pattern {
     pub instance: Option<String>,
@@ -160,7 +168,13 @@ pub struct Pattern {
 impl Pattern {
     pub fn matches(&self, instance: &str, profile: &str, tool: &str) -> bool {
         let is = |want: &Option<String>, have: &str| want.as_deref().is_none_or(|w| w == have);
-        is(&self.instance, instance) && is(&self.profile, profile) && is(&self.tool, tool)
+        let instance = match self.instance.as_deref() {
+            Some(want) if want.strip_prefix(RUNNER_PREFIX) == Some("*") => {
+                instance.starts_with(RUNNER_PREFIX)
+            }
+            _ => is(&self.instance, instance),
+        };
+        instance && is(&self.profile, profile) && is(&self.tool, tool)
     }
 }
 
@@ -168,7 +182,11 @@ impl FromStr for Pattern {
     type Err = AddressError;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let segments = segments(text)?;
+        let own = match text {
+            _ if format!("{text}/") == RUNNER_PREFIX => Some("*"),
+            _ => text.strip_prefix(RUNNER_PREFIX),
+        };
+        let segments = segments(own.unwrap_or(text))?;
         let get = |i: usize| {
             segments
                 .get(i)
@@ -176,7 +194,10 @@ impl FromStr for Pattern {
                 .map(|segment| (*segment).to_owned())
         };
         Ok(Self {
-            instance: get(0),
+            instance: match own {
+                Some(_) => Some(format!("{RUNNER_PREFIX}{}", segments[0])),
+                None => get(0),
+            },
             profile: get(1),
             tool: get(2),
         })
@@ -193,6 +214,95 @@ impl fmt::Display for Pattern {
             segment(&self.profile),
             segment(&self.tool)
         )
+    }
+}
+
+// MARK: Patches
+
+/// Whose patch the runner names: the image's, or one of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Side {
+    /// One the image exports, as a profile of its incoming world.
+    Image,
+    /// One runner.kdl declares.
+    Runner,
+}
+
+/// A patch the runner calls, and the hook it enters through; without one,
+/// the patch's only hook. `./<profile>[/<hook>]` is one the image exports,
+/// and `patch:<name>[/<hook>]` one the runner declares.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PatchAddress {
+    pub side: Side,
+    /// The exported profile's name, or the patch's.
+    pub name: String,
+    pub hook: Option<String>,
+}
+
+impl PatchAddress {
+    /// The only hook of the patch the image exports as `profile`.
+    pub fn export(profile: impl Into<String>) -> Self {
+        Self {
+            side: Side::Image,
+            name: profile.into(),
+            hook: None,
+        }
+    }
+
+    /// The only hook of the runner's patch `name`.
+    pub fn runner(name: impl Into<String>) -> Self {
+        Self {
+            side: Side::Runner,
+            ..Self::export(name)
+        }
+    }
+}
+
+impl FromStr for PatchAddress {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let (side, path) = if let Some(path) = text.strip_prefix("./") {
+            (Side::Image, path)
+        } else if let Some(path) = text.strip_prefix(PATCH_INTERFACE) {
+            (Side::Runner, path)
+        } else {
+            return Err(unaddressed(text));
+        };
+        let segments: Vec<&str> = path.split('/').collect();
+        if segments.iter().any(|segment| segment.is_empty()) {
+            return Err(format!("`{text}` has an empty segment"));
+        }
+        let (name, hook) = match segments[..] {
+            [name] => (name, None),
+            [name, hook] => (name, Some(hook.to_owned())),
+            _ => return Err(unaddressed(text)),
+        };
+        Ok(Self {
+            side,
+            name: name.to_owned(),
+            hook,
+        })
+    }
+}
+
+fn unaddressed(text: &str) -> String {
+    format!(
+        "`{text}` isn't a patch's address: `{PATCH_INTERFACE}<name>[/<hook>]` for one of the \
+         runner's, or `./<profile>[/<hook>]` for one the image exports"
+    )
+}
+
+impl fmt::Display for PatchAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.side {
+            Side::Image => write!(f, "./{}", self.name)?,
+            Side::Runner => write!(f, "{PATCH_INTERFACE}{}", self.name)?,
+        }
+        match &self.hook {
+            Some(hook) => write!(f, "/{hook}"),
+            None => Ok(()),
+        }
     }
 }
 
@@ -242,5 +352,24 @@ mod tests {
         let reads: Pattern = "*/*/read_file".parse().unwrap();
         assert!(reads.matches("research", "reader", "read_file"));
         assert!(!reads.matches("research", "reader", "search"));
+    }
+
+    #[test]
+    fn patterns_select_the_runners_instances() {
+        let bash: Pattern = "runner/box/shell/bash".parse().unwrap();
+        assert!(bash.matches("runner/box", "shell", "bash"));
+        assert!(!bash.matches("box", "shell", "bash"));
+        assert_eq!(bash.to_string(), "runner/box/shell/bash");
+        let theirs: Pattern = "box".parse().unwrap();
+        assert!(!theirs.matches("runner/box", "shell", "bash"));
+        for text in ["runner", "runner/*"] {
+            let own: Pattern = text.parse().unwrap();
+            assert!(own.matches("runner/box", "shell", "bash"), "{text}");
+            assert!(!own.matches("box", "shell", "bash"), "{text}");
+        }
+        let any: Pattern = "*/shell".parse().unwrap();
+        assert!(any.matches("runner/box", "shell", "bash"));
+        assert!(any.matches("box", "shell", "bash"));
+        assert!("runner/a/b/c/d".parse::<Pattern>().is_err());
     }
 }

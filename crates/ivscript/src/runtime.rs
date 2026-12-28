@@ -137,6 +137,9 @@ impl Script {
             .exports()
             .map(|(profile, hooks)| (profile, hooks.keys().map(String::as_str).collect()))
             .collect();
+        imports.factories = agents
+            .factories()
+            .map(|names| names.iter().map(String::as_str).collect());
         let toolchain = Toolchain::shared()?;
         let wasm = toolchain.compile(source, &imports)?;
         let module = Module::new(toolchain.guests(), &wasm).map_err(anyhow::Error::from)?;

@@ -26,10 +26,13 @@ The first transcription in a language may download its speech model.
   other tool, `stop`, is called. A `transcribe` that's cancelled
   (`notifications/cancelled`, which iv sends when a call is cancelled) stops
   recording and answers nothing.
-- iv.kdl's `Voice` interface (from `ivcli import Voice`) and world expose
-  them. The `voice` patch calls `transcribe`; `voice-stop` calls `stop`.
-- runner.kdl's `trigger voice` binds `voice` to Alt+V and `/voice`, `into
-  "input"`, with `finish "voice-stop"`: firing the trigger while its call
+- The TUI defines the `Voice` interface they implement, in
+  `crates/ivtui/src/tui.kdl`. Dictation isn't part of the harness, so
+  runner.kdl declares the rest: a world and instance of it, and two
+  [patches](runner-kdl.md#patch). `voice` calls `transcribe`; `voice-stop`
+  calls `stop`.
+- Its `trigger voice` binds `voice` to Alt+V and `/voice`, `into
+  "input"`, with `finish "patch:voice-stop"`: firing the trigger while its call
   runs calls `voice-stop` instead. Esc cancels the call. A failure
   (`failed`) shows in the transcript.
 

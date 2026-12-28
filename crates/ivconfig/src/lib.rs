@@ -19,6 +19,10 @@
 //! the image, per instance. Each interface declares which of its keys are
 //! which. A runner instance's `implement <profile> { }` implements one of
 //! its profiles with an MCP server.
+//!
+//! `runner.kdl` may declare patches too, for its own triggers and middleware
+//! to call, with the worlds and instances those use. They build into an image
+//! of their own ([`RunnerConfig::image`]), linked beside the harness's.
 
 use std::collections::HashSet;
 use std::ops::Index;
@@ -33,9 +37,9 @@ use ivagent::{
     Address, AddressError, AgentSpec, CALL, CallArgs, Capability, Deployment, Depth,
     FactoryBinding, Image, ImageAttachment, ImageInstance, ImageProfile, ImageWorld, Implementer,
     InstanceConfig, InstanceFactory, InstanceOwner, Interface, LinkFailure, LocalFactory, NEXT,
-    OBJECT, ObjectArgs, PATCH_INTERFACE, PatchBinding, ProfileSpec, ProviderBinding, ProviderPath,
-    Registry, RemoteFactory, Rename, Runtime, SCRIPT, START, ScriptArgs, Services, Slot, Text,
-    Trigger, TriggerError, TriggerSpec,
+    NextArgs, OBJECT, ObjectArgs, PATCH_INTERFACE, PatchBinding, ProfileSpec, ProviderBinding,
+    ProviderPath, Registry, RemoteFactory, Rename, RunnerImage, Runtime, SCRIPT, START, ScriptArgs,
+    Services, Slot, Text, Trigger, TriggerError, TriggerSpec,
 };
 use ivcore::{Edge, IntrinsicRef, NodeSpec, PatchSpec, Schema};
 use ivllm::{
@@ -98,7 +102,7 @@ pub enum PatchNode {
     /// Runs an agent, named `<patch>/<node>`; its outputs are its exits.
     Agent(Box<AgentSpec>),
     /// Continues the call an intercepting patch is handling.
-    Next,
+    Next(NextArgs),
     Wait,
     Select,
 }
@@ -146,7 +150,10 @@ impl PatchConfig {
                         patch: agent.patch(),
                         hook: START.into(),
                     },
-                    PatchNode::Next => intrinsic(NEXT, serde_json::json!({})),
+                    PatchNode::Next(args) => intrinsic(
+                        NEXT,
+                        serde_json::to_value(args).expect("next's arguments serialize"),
+                    ),
                     PatchNode::Wait => NodeSpec::Wait,
                     PatchNode::Select => NodeSpec::Select,
                 };
@@ -237,9 +244,14 @@ pub struct RunnerConfig {
     /// Configuration by instance and profile; see
     /// [`RunnerConfig::instance_config`].
     pub(crate) instances: parse::RunnerInstances,
-    /// How it makes instances of each world, by world; see
-    /// [`RunnerConfig::factories`].
-    pub(crate) worlds: IndexMap<String, parse::RunnerWorld>,
+    /// What makes its instances, by name; see [`RunnerConfig::factories`].
+    pub(crate) factories: IndexMap<String, parse::RunnerFactory>,
+    /// The patches it declares, and what they use; see
+    /// [`RunnerConfig::image`].
+    pub(crate) own: Option<Config>,
+    pub(crate) own_instances: parse::RunnerInstances,
+    /// The interfaces the frontend defines.
+    pub(crate) frontend: IndexMap<String, Arc<Interface>>,
 }
 
 #[derive(Clone, Debug)]
@@ -375,6 +387,17 @@ pub enum ConfigError {
     Link(#[from] LinkFailure),
     #[error(transparent)]
     Trigger(#[from] TriggerError),
+    #[error(
+        "trigger `{trigger}`: its patch stands in for `{interface}`, which returns {wants}, but \
+         its `{terminal}` carries {returns}"
+    )]
+    Unfit {
+        trigger: String,
+        interface: String,
+        wants: String,
+        terminal: String,
+        returns: String,
+    },
 }
 
 impl Config {
@@ -395,13 +418,25 @@ impl Config {
 
 impl RunnerConfig {
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        Self::parse(&read(path)?, path)
+        Self::load_for(path, "")
+    }
+
+    /// Loads a runner whose patches may use the interfaces `frontend`
+    /// defines, in KDL, as `ivtui::INTERFACES` does.
+    pub fn load_for(path: &Path, frontend: &str) -> Result<Self, ConfigError> {
+        Self::parse_for(&read(path)?, path, frontend)
     }
 
     /// Parses `text` as if read from `path`. The `root` resolves against
     /// the file's directory, and is that directory when unset.
     pub fn parse(text: &str, path: &Path) -> Result<Self, ConfigError> {
-        let mut runner = parse::runner(text, path)?;
+        Self::parse_for(text, path, "")
+    }
+
+    /// Parses `text` as [`RunnerConfig::parse`] does, for a `frontend`, as
+    /// [`RunnerConfig::load_for`] does.
+    pub fn parse_for(text: &str, path: &Path, frontend: &str) -> Result<Self, ConfigError> {
+        let mut runner = parse::runner(text, path, frontend)?;
         let dir = path
             .parent()
             .map(Path::to_owned)
@@ -463,15 +498,57 @@ impl RunnerConfig {
         self.instances.config(image, &self.root, &self.browser)
     }
 
-    /// Binds the runner's triggers to the patches `runtime` linked, checking
-    /// each hook takes text.
-    /// Returns how the runner makes instances of each world, by world: the
-    /// `local` factory makes directories under `$IV_STATE_DIR/instances`.
+    /// Returns how the runner configures the instances it declares, whose
+    /// [`RunnerConfig::image`] is `image`.
+    pub fn own_instance_config(
+        &self,
+        image: &Image,
+    ) -> Result<IndexMap<String, InstanceConfig>, ConfigError> {
+        self.own_instances.config(image, &self.root, &self.browser)
+    }
+
+    /// Builds the patches the runner declares, if any: an image exporting
+    /// each by its name.
+    pub fn image(&self) -> Result<Option<Image>, ConfigError> {
+        self.own.as_ref().map(build).transpose()
+    }
+
+    /// Links `image`, and the runner's own patches, against the runner, with
+    /// `factories`, its [`RunnerConfig::factories`].
+    pub fn link(
+        &self,
+        image: &Image,
+        services: &Services,
+        registry: &Registry,
+        factories: &IndexMap<String, FactoryBinding>,
+    ) -> Result<Runtime, ConfigError> {
+        let own = match self.image()? {
+            Some(image) => {
+                let instances = self.own_instance_config(&image)?;
+                Some((image, instances))
+            }
+            None => None,
+        };
+        Ok(image.link(Deployment {
+            registry: &self.registry(registry),
+            services,
+            providers: &self.providers()?,
+            instances: &self.instance_config(image)?,
+            factories,
+            runner: own
+                .as_ref()
+                .map(|(image, instances)| RunnerImage { image, instances }),
+            root: &self.root,
+        })?)
+    }
+
+    /// Returns the runner's factories, by name: a `local` one makes
+    /// directories under `$IV_STATE_DIR/instances`.
     pub fn factories(&self) -> IndexMap<String, FactoryBinding> {
-        self.worlds
+        self.factories
             .iter()
-            .map(|(world, spec)| {
-                let factory: Arc<dyn InstanceFactory> = match &spec.factory {
+            .map(|(name, spec)| {
+                let factory: Arc<dyn InstanceFactory> = match &spec.spec {
                     parse::FactorySpec::Local { seed } => Arc::new(LocalFactory {
                         seed: seed.as_ref().map(|seed| self.root.join(seed)),
                         dir: ivagent::mcp::oauth::state_dir().join("instances"),
@@ -485,13 +562,42 @@ impl RunnerConfig {
                         Arc::new(RemoteFactory::new(Arc::new(server)))
                     }
                 };
-                (world.clone(), FactoryBinding::new(factory, spec.max))
+                let binding = FactoryBinding::new(factory, spec.max, spec.makes.clone());
+                (name.clone(), binding)
             })
             .collect()
     }
 
+    /// Binds the runner's triggers to the patches `runtime` linked, checking
+    /// each hook takes text.
     pub fn triggers(&self, runtime: &Runtime) -> Result<Vec<Trigger>, ConfigError> {
-        Ok(runtime.triggers(&self.triggers)?)
+        let triggers = runtime.triggers(&self.triggers)?;
+        for trigger in &triggers {
+            let Some(interface) = trigger
+                .delivery
+                .interface()
+                .and_then(|name| self.frontend.get(name))
+            else {
+                continue;
+            };
+            let target = &trigger.target;
+            let result = runtime
+                .world(target.side)
+                .and_then(|world| world.profiles().get(&target.profile)?.terminals().next());
+            let wants = &interface.tools[0].returns;
+            if let Some((terminal, schema)) = result
+                && !wants.accepts(schema)
+            {
+                return Err(ConfigError::Unfit {
+                    trigger: trigger.name.clone(),
+                    interface: interface.name.clone(),
+                    wants: wants.brief().to_string(),
+                    terminal: terminal.to_string(),
+                    returns: schema.brief().to_string(),
+                });
+            }
+        }
+        Ok(triggers)
     }
 
     /// Builds each provider, reading API keys from the environment.
@@ -923,19 +1029,7 @@ pub fn assemble(
     services: &Services,
     registry: &Registry,
 ) -> Result<Runtime, ConfigError> {
-    let image = build(config)?;
-    let providers = runner.providers()?;
-    let instances = runner.instance_config(&image)?;
-    let registry = runner.registry(registry);
-    let factories = runner.factories();
-    Ok(image.link(Deployment {
-        registry: &registry,
-        services,
-        providers: &providers,
-        instances: &instances,
-        factories: &factories,
-        root: &runner.root,
-    })?)
+    runner.link(&build(config)?, services, registry, &runner.factories())
 }
 
 fn build_provider(name: &str, kind: &ProviderKind) -> Result<Arc<dyn Provider>, ConfigError> {
@@ -1052,8 +1146,9 @@ mod tests {
     use std::sync::Arc;
 
     use ivagent::{
-        Caller, Capability, ExportAddress, Image, ImageError, LayerKind, LinkProblem, MemoryStore,
-        Pattern, ProviderPath, Registry, SCRIPT, ScriptArgs, Selector, Services, tools,
+        Caller, Capability, Image, ImageError, LayerKind, LinkProblem, Makes, MemoryStore,
+        PatchAddress, Pattern, ProviderPath, Registry, Runtime, SCRIPT, ScriptArgs, Selector,
+        Services, Trigger, tools,
     };
     use serde_json::{Value, json};
 
@@ -1062,6 +1157,12 @@ mod tests {
     use ivcore::{PatchSpec, Schema};
 
     use super::{Config, ConfigError, ProviderKind, RunnerConfig, assemble, build};
+
+    /// The repo's own runner, which uses the TUI's interfaces.
+    fn repo_runner() -> RunnerConfig {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runner.kdl");
+        RunnerConfig::load_for(&path, include_str!("../../ivtui/src/tui.kdl")).unwrap()
+    }
 
     /// Returns the agent of short-form patch `patch`.
     fn agent<'c>(config: &'c Config, patch: &str) -> &'c ivagent::AgentSpec {
@@ -2322,9 +2423,7 @@ patch a {
     fn test_iv_kdl_assembles() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../iv.kdl");
         let config = Config::load(&path).unwrap();
-        let runner =
-            RunnerConfig::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runner.kdl"))
-                .unwrap();
+        let runner = repo_runner();
         let services = Services {
             store: Arc::new(MemoryStore::default()),
             events: tokio::sync::broadcast::channel(1).0,
@@ -2333,7 +2432,7 @@ patch a {
         let runtime = assemble(&config, &runner, &services, &Registry::builtin()).unwrap();
         assert_eq!(
             runtime.exports.profiles().keys().collect::<Vec<_>>(),
-            ["chat", "voice", "voice-stop"]
+            ["chat"]
         );
         runner.triggers(&runtime).unwrap();
     }
@@ -2344,9 +2443,7 @@ patch a {
     fn test_assembled_patches_are_their_specs() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../iv.kdl");
         let config = Config::load(&path).unwrap();
-        let runner =
-            RunnerConfig::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runner.kdl"))
-                .unwrap();
+        let runner = repo_runner();
         let services = Services {
             store: Arc::new(MemoryStore::default()),
             events: tokio::sync::broadcast::channel(1).0,
@@ -2813,9 +2910,7 @@ patch a {
     fn test_linked_patches_record_their_image() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../iv.kdl");
         let config = Config::load(&path).unwrap();
-        let runner =
-            RunnerConfig::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runner.kdl"))
-                .unwrap();
+        let runner = repo_runner();
         let services = Services {
             store: Arc::new(MemoryStore::default()),
             events: tokio::sync::broadcast::channel(1).0,
@@ -3106,7 +3201,7 @@ patch pair {
         assert!(
             error
                 .to_string()
-                .contains("profile `nope`, which the image doesn't export"),
+                .contains("calls `./nope`, but the image doesn't export that profile"),
             "{error}"
         );
 
@@ -3126,6 +3221,251 @@ patch pair {
         assert!(runner("trigger a {\n    call \"./ask\"\n    into \"stdout\"\n}\n").is_err());
         let error = link("trigger a {\n    call \"./ask\"\n}\n").unwrap_err();
         assert!(error.to_string().contains("nothing can fire it"), "{error}");
+    }
+
+    /// A frontend's interfaces, one of which a trigger's patch stands in for.
+    const FRONTEND: &str = r#"
+interface Mic {
+    tool listen {
+        returns "string"
+    }
+}
+interface Refine {
+    tool refine {
+        param text "string"
+        returns "object" {
+            param text "string"
+        }
+    }
+}
+"#;
+
+    /// A runner's patch taking an instance of the frontend's interface, and
+    /// one with an agent.
+    const OWN: &str = r#"
+provider small {
+    kind "apple"
+    capabilities "tools" "structured_output"
+}
+world Dictation {
+    profile mic "Mic"
+}
+instance dictation "Dictation" {
+    implement mic {
+        command "listen"
+    }
+}
+patch voice {
+    input dictation "Dictation"
+    hook start {
+        out "empty"
+    }
+    render empty {
+        out "listen"
+    }
+    call listen "dictation/mic/listen" {
+        success "success"
+        error "error"
+    }
+    terminal success {
+        returns "string"
+    }
+    terminal error {
+        param error "string"
+    }
+}
+patch refine {
+    hook start {
+        param text "string"
+        out "refine"
+    }
+    agent refine {
+        provider "small"
+        prompt "{{text}}"
+        reply "reply"
+    }
+    terminal reply {
+        param text "string"
+    }
+}
+"#;
+
+    /// Links the harness that exports `ask` on the runner `text`, and binds
+    /// its triggers.
+    fn run_own(text: &str) -> Result<(Runtime, Vec<Trigger>), ConfigError> {
+        let config = Config::parse(
+            "export {\n    profile ask \"patch:ask\"\n}\npatch ask {\n    hook start {\n        \
+             param text \"string\"\n        out \"done\"\n    }\n    terminal done {\n        \
+             param text \"string\"\n    }\n}\n",
+            Path::new("iv.kdl"),
+        )?;
+        let runner = RunnerConfig::parse_for(text, Path::new("runner.kdl"), FRONTEND)?;
+        let services = Services {
+            store: Arc::new(MemoryStore::default()),
+            events: tokio::sync::broadcast::channel(1).0,
+            middleware: runner.middleware.clone().into(),
+        };
+        let runtime = assemble(&config, &runner, &services, &Registry::builtin())?;
+        let triggers = runner.triggers(&runtime)?;
+        Ok((runtime, triggers))
+    }
+
+    #[test]
+    fn test_triggers_call_the_runners_patches() {
+        let (runtime, triggers) = run_own(&format!(
+            "{OWN}trigger refine {{\n    call \"patch:refine\"\n    command \"refine\"\n    into \
+             \"replace\"\n}}\ntrigger ask {{\n    call \"./ask\"\n    command \"ask\"\n}}\n"
+        ))
+        .unwrap();
+        let sides: Vec<_> = triggers.iter().map(|t| t.target.side).collect();
+        assert_eq!(sides, [ivagent::Side::Runner, ivagent::Side::Image]);
+        // Apart from the image's.
+        let names = |world: &ivagent::ExportWorld| world.profiles().keys().cloned().collect();
+        let (image, own): (Vec<_>, Vec<_>) = (
+            names(&runtime.exports),
+            names(runtime.runner.as_ref().unwrap()),
+        );
+        assert_eq!(
+            (image, own),
+            (vec!["ask".into()], vec!["voice".into(), "refine".into()])
+        );
+        assert!(run_own("").unwrap().0.runner.is_none());
+    }
+
+    #[test]
+    fn test_a_trigger_that_replaces_stands_in_for_refine() {
+        let error = run_own(&format!(
+            "{OWN}trigger voice {{\n    call \"patch:voice\"\n    command \"v\"\n    into \
+             \"replace\"\n}}\n"
+        ));
+        // It takes no text, which is said first.
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains("a trigger passes text"), "{error}");
+        let text = format!(
+            "{OWN}trigger voice {{\n    call \"patch:voice\"\n    command \"v\"\n    into \
+             \"replace\"\n}}\n"
+        )
+        .replacen(
+            "hook start {",
+            "hook start {\n        param text \"string\"",
+            1,
+        );
+        let error = run_own(&text).unwrap_err().to_string();
+        assert!(
+            error.contains(
+                "trigger `voice`: its patch stands in for `Refine`, which returns {text}, but its \
+                 `success` carries string"
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn test_runner_patches_say_what_is_missing() {
+        for (from, to, message) in [
+            (
+                "instance dictation \"Dictation\"",
+                "instance other \"Dictation\"",
+                "patch `voice` is passed the runner's instance `dictation`, and there's none: \
+                 declare `instance dictation \"Dictation\"`",
+            ),
+            (
+                "provider \"small\"",
+                "provider \"large\"",
+                "agent `refine/refine` uses unknown provider slot `large`",
+            ),
+            (
+                "\"structured_output\"\n",
+                "\"structured_output\"\n}\ninterface Mic {\n    tool x\n",
+                "interface `Mic` is already defined by the frontend",
+            ),
+            (
+                "implement mic",
+                "implement nope",
+                "the runner's patches: the runner configures profile `nope` in instance \
+                 `dictation`",
+            ),
+        ] {
+            assert!(OWN.contains(from), "{from}");
+            let error = run_own(&OWN.replacen(from, to, 1)).unwrap_err().to_string();
+            assert!(error.contains(message), "{message}: {error}");
+        }
+        let error = |text: &str| run_own(text).unwrap_err().to_string();
+        let unused = error("world Dictation {\n    profile mic \"Mic\"\n}\n");
+        assert!(
+            unused.contains(
+                "line 1: `world` here is for the runner's own patches, and it declares none"
+            ),
+            "{unused}"
+        );
+    }
+
+    #[test]
+    fn test_runner_is_a_reserved_name() {
+        for text in [
+            "world w {\n    profile time\n}\ninstance runner \"w\"\n",
+            "world w {\n    profile time\n}\ninput runner \"w\"\n",
+            "import runner \"./lib.kdl\"\n",
+            "patch p {\n    instance runner \"w\"\n}\n",
+        ] {
+            let error = Config::parse(text, Path::new("iv.kdl")).unwrap_err();
+            assert!(error.to_string().contains("`runner` is taken"), "{error}");
+        }
+    }
+
+    #[test]
+    fn test_an_image_chooses_no_factory() {
+        let error = Config::parse(
+            "patch p {\n    next on {\n        factory \"vms\"\n    }\n}\n",
+            Path::new("iv.kdl"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("line 3: factories are the runner's, so only a patch in runner.kdl"),
+            "{error}"
+        );
+        let error = Config::parse(&choosing_script("vms"), Path::new("iv.kdl"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("factories are the runner's, so only a patch in runner.kdl"),
+            "{error}"
+        );
+    }
+
+    /// A patch whose script imports `factory` from `iv:factories`.
+    fn choosing_script(factory: &str) -> String {
+        format!(
+            "patch p {{\n    hook start {{\n        out \"run\"\n    }}\n    script run {{\n        \
+             source \"import {{ {factory} }} from 'iv:factories'; export default () => 1;\"\n        \
+             success \"done\"\n        error \"failed\"\n    }}\n    terminal done {{\n        \
+             returns \"any\"\n    }}\n    terminal failed {{\n        param error \"string\"\n    \
+             }}\n}}\n"
+        )
+    }
+
+    #[test]
+    fn test_a_runners_script_imports_factories_it_has() {
+        let factories = "factory vms {\n    command \"x\"\n    makes \"a\"\n}\n\
+                         factory here \"local\" {\n    makes \"b\"\n}\n";
+        let parse = |factories: &str, name: &str| {
+            let text = format!("{factories}{}", choosing_script(name));
+            RunnerConfig::parse(&text, Path::new("runner.kdl"))
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        };
+        parse(factories, "vms, here as local").unwrap();
+        let error = parse(factories, "vms, vmz").unwrap_err();
+        assert!(
+            error.contains(
+                "line 13: patch `p` imports `vmz` from `iv:factories`, but the runner has `vms`, \
+                 `here`"
+            ),
+            "{error}"
+        );
+        let error = parse("", "vms").unwrap_err();
+        assert!(error.contains("the runner has no factories"), "{error}");
     }
 
     #[test]
@@ -3311,42 +3651,92 @@ provider main {
     }
 
     #[test]
-    fn test_runner_worlds_name_their_factories() {
+    fn test_runner_factories_say_what_they_make() {
         let runner = RunnerConfig::parse(
-            "world box {\n    factory \"local\" {\n        seed \"seed\"\n    }\n    max 2\n}\n\
-             world vm {\n    factory {\n        command \"make-vm\" \"--fast\"\n    }\n}\n",
+            r#"
+factory here "local" {
+    seed "seed"
+    max 2
+    makes "own"
+    makes world="box"
+}
+factory vms {
+    command "make-vm" "--fast"
+    env KEY="value"
+}
+middleware {
+    intercept "*/factory/request" caller="factory" invoke="./place"
+}
+"#,
             Path::new("deploy/runner.kdl"),
         )
         .unwrap();
+        let here = &runner.factories["here"];
         assert!(matches!(
-            &runner.worlds["box"],
-            crate::parse::RunnerWorld {
-                factory: crate::parse::FactorySpec::Local { seed: Some(seed) },
-                max: Some(2),
-            } if seed == Path::new("seed")
+            &here.spec,
+            crate::parse::FactorySpec::Local { seed: Some(seed) } if seed == Path::new("seed")
         ));
+        assert_eq!(here.max, Some(2));
+        assert_eq!(
+            here.makes,
+            [Makes::Instance("own".into()), Makes::World("box".into())]
+        );
         assert!(matches!(
-            &runner.worlds["vm"].factory,
-            crate::parse::FactorySpec::Remote(Transport::Stdio { command, .. }) if command == "make-vm"
+            &runner.factories["vms"].spec,
+            crate::parse::FactorySpec::Remote(Transport::Stdio { command, args, env, .. })
+                if command == "make-vm" && args == &["--fast"] && env["KEY"] == "value"
         ));
         let factories = runner.factories();
-        assert_eq!(
-            factories["box"].factory.describe(),
-            "local copies of deploy/seed"
-        );
-        let error = |text: &str| {
-            RunnerConfig::parse(text, Path::new("runner.kdl"))
-                .unwrap_err()
-                .to_string()
-        };
-        assert_eq!(
-            error("world box {\n    max 2\n}\n"),
-            "parsing `runner.kdl`: line 1: world `box` needs a `factory` to make its instances"
-        );
-        assert_eq!(
-            error("world box {\n    factory \"local\"\n    max 0\n}\n"),
-            "parsing `runner.kdl`: line 3: world `box`: `max` is a positive integer"
-        );
+        let describe = |name: &str| factories[name].factory.describe();
+        assert_eq!(describe("here"), "local copies of deploy/seed");
+    }
+
+    #[test]
+    fn test_runner_refuses_factories_that_say_too_little_or_much() {
+        for (text, message) in [
+            (
+                "world box {\n    factory \"local\"\n}\n",
+                "line 1: a factory has a name now, and says what it makes: in place of `world \
+                 \"box\"`, write `factory <name> { …; makes world=\"box\" }`, or `factory <name> \
+                 \"local\" { … }` for the `local` one",
+            ),
+            (
+                "factory here \"local\" {\n    makes \"a\"\n    max 0\n}\n",
+                "line 3: factory `here`: `max` is a positive integer",
+            ),
+            (
+                "factory here \"local\"\n",
+                "factory `here` makes nothing: give it a `makes \"<instance>\"` or `makes \
+                 world=\"<World>\"`, or choose it with an `intercept caller=\"factory\"`",
+            ),
+            (
+                "factory here \"local\" {\n    command \"x\"\n    makes \"a\"\n}\n",
+                "line 2: factory `here`: a `local` factory doesn't take `command`",
+            ),
+            (
+                "factory vms {\n    makes \"a\"\n}\n",
+                "line 1: factory `vms` needs exactly one of `command` or `mcp`",
+            ),
+            (
+                "factory vms {\n    seed \"x\"\n    makes \"a\"\n}\n",
+                "line 2: factory `vms`: a factory that isn't `local` doesn't take `seed`",
+            ),
+            (
+                "factory vms {\n    command \"x\"\n    makes \"a\" world=\"b\"\n}\n",
+                "line 3: factory `vms`: `makes` takes an instance's name, or `world=`",
+            ),
+            (
+                "factory a \"local\" { makes \"x\"; }\nfactory a \"local\" { makes \"y\"; }\n",
+                "line 2: factory `a` is defined twice",
+            ),
+        ] {
+            let error = RunnerConfig::parse(text, Path::new("runner.kdl")).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("parsing `runner.kdl`: {message}"),
+                "{text}"
+            );
+        }
     }
 
     #[test]
@@ -4253,7 +4643,7 @@ patch inner {
         );
         assert_eq!(
             link_problems(MODULE, &runner),
-            ["intercept `inner`: the image doesn't export it"]
+            ["intercept `./inner`: the image doesn't export it"]
         );
         let runner =
             intercepted_runner("trigger t {\n    call \"./inner\"\n    command \"t\"\n}\n");
@@ -4270,7 +4660,7 @@ patch inner {
         );
         assert_eq!(
             runner.triggers(&runtime).unwrap_err().to_string(),
-            "trigger `t` calls profile `inner`, which the image doesn't export"
+            "trigger `t` calls `./inner`, but the image doesn't export that profile"
         );
     }
 
@@ -4898,7 +5288,7 @@ patch report {{
                 .to_string();
         assert!(runner.contains("line 2: trigger `t`"), "{runner}");
         assert!(
-            runner.contains("`call \"./<profile>[/<tool>]\"`, in place of `patch`"),
+            runner.contains("for one the image exports, in place of `patch`"),
             "{runner}"
         );
         let call = |address: &str| {
@@ -4911,17 +5301,22 @@ patch report {{
         };
         assert_eq!(
             call("./voice/start").unwrap(),
-            ExportAddress {
-                profile: "voice".into(),
-                tool: Some("start".into())
+            PatchAddress {
+                hook: Some("start".into()),
+                ..PatchAddress::export("voice")
             }
         );
-        assert_eq!(call("./voice").unwrap().tool, None);
+        assert_eq!(call("./voice").unwrap(), PatchAddress::export("voice"));
+        assert_eq!(call("patch:voice").unwrap(), PatchAddress::runner("voice"));
+        assert_eq!(
+            call("patch:voice/start").unwrap().to_string(),
+            "patch:voice/start"
+        );
         assert_eq!(call("./voice/start").unwrap().to_string(), "./voice/start");
-        for bad in ["voice", "./a/b/c", "code/voice/start"] {
+        for bad in ["voice", "./a/b/c", "patch:a/b/c", "code/voice/start"] {
             let e = call(bad).unwrap_err();
             assert!(
-                e.contains("isn't an address in the incoming world, `./<profile>[/<tool>]`"),
+                e.contains("isn't a patch's address: `patch:<name>[/<hook>]`"),
                 "{e}"
             );
         }
@@ -4944,7 +5339,7 @@ middleware {
             .middleware
             .iter()
             .map(|layer| match &layer.kind {
-                LayerKind::Patch { profile, .. } => profile.as_str(),
+                LayerKind::Patch(address) => address.name.as_str(),
                 LayerKind::Custom(_) => "custom",
                 LayerKind::Background { .. } => "background",
             })
@@ -5019,11 +5414,11 @@ middleware {
         );
         assert!(
             error("middleware {\n    intercept world=\"w\"\n}\n")
-                .contains("needs `invoke=\"./<profile>[/<hook>]\"`"),
+                .contains("needs `invoke=`, the patch whose hook"),
             "no invoke"
         );
         let e = error("middleware {\n    intercept invoke=\"approve\"\n}\n");
-        assert!(e.contains("isn't an address in the incoming world"), "{e}");
+        assert!(e.contains("isn't a patch's address"), "{e}");
         let runner = RunnerConfig::parse(
             "middleware {\n    intercept invoke=\"./approve/check\"\n}\n",
             Path::new("runner.kdl"),
@@ -5031,7 +5426,7 @@ middleware {
         .unwrap();
         assert!(matches!(
             &runner.middleware[0].kind,
-            LayerKind::Patch { profile, hook: Some(hook) } if profile == "approve" && hook == "check"
+            LayerKind::Patch(address) if address.to_string() == "./approve/check"
         ));
         assert!(
             error("middleware {\n    intercept caller=\"robot\" invoke=\"./p\"\n}\n")
@@ -5054,10 +5449,10 @@ middleware {
         assert_eq!(
             link_problems(INTERCEPTED, &runner),
             [
-                "intercept `narrow`: hook `start` can't take an intercepted call `{tool, \
+                "intercept `./narrow`: hook `start` can't take an intercepted call `{tool, \
                  world, instance, instance_id, profile, interface, arguments}` (at `$`: missing required property `path`)",
-                "intercept `narrow`: its terminals must be `success` and `error`; it has `success`",
-                "intercept `nobody`: the image doesn't export it",
+                "intercept `./narrow`: its terminals must be `success` and `error`; it has `success`",
+                "intercept `./nobody`: the image doesn't export it",
             ]
         );
     }

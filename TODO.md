@@ -86,7 +86,7 @@ the answer follows the arrow.
 
 ## Middleware
 
-- [x] Where it lives → the runner names intercepts; the patches they call are the image's
+- [x] Where it lives → the runner names intercepts; the patches they call are its own (`patch:<name>`) or the image's (`./<profile>`)
 - [x] Ordering → listing order, outermost first
 - [x] Disposition → none: the patch is the tool; `success` is the result, `error` a failure
 - [x] Typing → `success` must satisfy the tool's `returns`; `caller=` keeps model-only shaping (e.g. truncation) away from patches
@@ -103,6 +103,7 @@ the answer follows the arrow.
 - [x] `caller="factory"`: middleware over a factory's `request`/`ready`/`dispose` (#40); `dispose` is watched, not refusable
 - [ ] Let an image require an intercept, as it requires a provider slot, so an unattended image won't link without review
 - [ ] Record a fingerprint of the runner's middleware on Root Frames, beside the image hash
+  - [x] A frame running one of the runner's own patches records the hash of the image they build into
 - [ ] Cache approvals (tool + arguments); record them in the log so resumed leaves don't re-ask
 - [ ] Fold in other policy: Cached Action, budgets (turns, depth, tokens), retries, credential injection
 - [ ] Undeclared tools (a model's invented names): a dispatch step in the Facilitator that repairs names before middleware
@@ -134,9 +135,9 @@ the answer follows the arrow.
 - [x] Factory interface in the prelude: `request`, `ready`, `dispose`
 - [x] Where an instance is declared says who owns it, replacing `scope=` (#32): in a patch, minted per entry into it; at the top level, per instance of the exported world; `input`, passed by the instantiator (the TUI and `ivcli` pass the runner's own)
 - [x] Bind instances on `Frame`: tools resolve their instance when called, through the calling frame (`Resolve`); jobs inherit the frame, so they share its patch entry's instances
-- [x] Runner `world <name> { factory …; max N }`: the built-in `local` factory (a seed copied per instance, profiles on the host rooted there) or an MCP server implementing `factory`; `max` makes a use wait
-  - [x] The factory's world is the runner's
-  - [ ] A factory written as a patch the image exports (`factory "./<profile>"`), kept out of what consumers see
+- [x] Runner `factory <name> { …; max N; makes … }` (#55): the built-in `local` factory (a seed copied per instance, profiles on the host rooted there) or an MCP server implementing `Factory`, for the instances it selects by name or world; `max` makes a use wait
+  - [x] Middleware chooses among them: a runner's patch continues `request` with another (`next vms { factory "vms"; … }`, or `next({ factory: vms })` in a script, from `iv:factories`)
+  - [ ] When a factory is full: a use waits forever, even if what it waits for is waiting on it
   - [ ] Link refuses a factory that's itself instanced by a factory, and a non-deterministic `dispose` (an agent)
 - [x] Route a minted instance's calls through its factory's connection, by signed instance id (#49), replacing the servers `ready` returned; built-in profiles run in the box under `ivcli serve`
   - [ ] Attach with `Scope::Instance(id)`, and OAuth grants per instance

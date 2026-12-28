@@ -24,6 +24,7 @@ iv-microvm.workspace = true
 ivagent.workspace = true
 ivconfig.workspace = true
 ivscript.workspace = true
+ivtui.workspace = true
 reqwest.workspace = true
 tokio.workspace = true
 

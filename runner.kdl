@@ -107,27 +107,30 @@ provider main {
 //     capabilities "tools" "structured_output" "image" context_size=4096
 // }
 
-// A trigger calls a tool of the image's `export` from the TUI: as a command
-// (`/tidy some text`) or with keys, which pass the prompt's contents. `call`
-// names it by address in that incoming world, `./<profile>[/<tool>]`; a tool
-// is a hook of the profile's patch, its only hook if left off. The hook
-// takes `{text}`, or an object with one string property. `into` says where the result
+// A trigger calls a patch from the TUI: as a command (`/refine some text`) or
+// with keys, which pass the prompt's contents. `call` names a hook of it by
+// address, its only hook if left off. The hook takes `{text}`, or an object
+// with one string property. `into` says where the result
 // goes: "input" (the prompt, at the cursor), "replace" (the prompt, in place
-// of the text it took, unless that changed), "send" (as your message), or
+// of the text it took, unless that changed; the patch stands in for the TUI's
+// `Refine`, so it returns `{text}`), "send" (as your message), or
 // "note" (the transcript; the default). Only a result through the patch's
 // first terminal is delivered; another (e.g. `error`) shows as an error.
 // Esc cancels a trigger's call (when no agent turn is running), and nothing
-// is delivered. `finish` names a tool, the same way, that the trigger calls
+// is delivered. `finish` names a hook, the same way, that the trigger calls
 // instead when it fires again while its call runs, to tell it to finish.
 // Keys need `ctrl-` or `alt-` (or are `f3` to `f24`), and can't be ones the
 // TUI uses; F1 lists triggers.
-//
-// trigger tidy {
-//     call "./tidy"
-//     command "/tidy"
-//     keys "ctrl-alt-t"
-//     into "replace"
-// }
+
+// The runner's own patches: what its triggers and middleware call that isn't
+// the harness's. They're written as iv.kdl's are, with worlds and instances of
+// their own (an `instance` naming a world declares one; its children configure
+// it), and agents that name this file's providers. Each may use the prelude's
+// interfaces and the TUI's, `Voice` and `Refine`
+// (crates/ivtui/src/tui.kdl). An `input` gets the instance of that name. A
+// trigger or an intercept calls one by address, `patch:<name>[/<hook>]`; one
+// the image exports is `./<profile>[/<hook>]`. Middleware and factories cover
+// them as they do the harness, naming their instances `runner/<name>`.
 
 // Dictation into the prompt, with iv-voice (`just voice` builds it; macOS 26
 // or later). It's spawned when first used: the first time, macOS asks to let
@@ -137,12 +140,88 @@ implement Voice {
     command "target/iv-voice"
 }
 
+world Voice {
+    profile mic "Voice"
+}
+
+instance voice "Voice"
+
+// Dictates into the TUI's prompt. `trigger voice` calls it with the prompt's
+// text, which listening doesn't need.
+patch voice {
+    input voice "Voice"
+    hook start {
+        param text "string"
+        out "options"
+    }
+    render options {
+        out "listen"
+    }
+    call listen "voice/mic/transcribe" {
+        success "success"
+        error "error"
+    }
+    terminal success {
+        param text "string"
+    }
+    terminal error {
+        param error "string"
+    }
+}
+
+// Ends `voice`'s recording, which then transcribes what it heard: the
+// trigger's `finish`, called when Alt+V is pressed again while it listens.
+patch voice-stop {
+    input voice "Voice"
+    hook start {
+        param text "string"
+        out "options"
+    }
+    render options {
+        out "stop"
+    }
+    call stop "voice/mic/stop" {
+        success "success"
+        error "error"
+    }
+    terminal success {
+        param stopped "boolean"
+    }
+    terminal error {
+        param error "string"
+    }
+}
+
 trigger voice {
-    call "./voice"
+    call "patch:voice"
     command "/voice"
     keys "alt-v"
     into "input"
-    finish "./voice-stop"
+    finish "patch:voice-stop"
+}
+
+// Rewrites the prompt you're typing.
+patch refine {
+    hook start {
+        param text "string"
+        out "refine"
+    }
+    agent refine {
+        provider "main"
+        system "Rewrite the user's text to be shorter and clearer, keeping its meaning. If it asks a question, keep it a question; never answer it. Reply with only the rewrite."
+        prompt "Rewrite this:\n\n{{text}}"
+        reply "reply"
+    }
+    terminal reply {
+        param text "string"
+    }
+}
+
+trigger refine {
+    call "patch:refine"
+    command "/refine"
+    keys "ctrl-alt-t"
+    into "replace"
 }
 
 // An MCP server can implement an interface in place of the built-in one, in
@@ -169,9 +248,8 @@ trigger voice {
 // `<instance>/<profile>/<tool>` with `*` for any segment and later segments
 // optional (`"code"` is every tool of `code`), and by `world=` (every
 // instance of a world), `interface=` and `caller=` ("agent" or "patch"),
-// unset matching anything, and `invoke=`s a hook of a profile of the image's
-// `export`, `./<profile>[/<hook>]`, in place of the tool (see iv.kdl's
-// `approve`). They wrap in the order listed, outermost first. Whatever the
+// unset matching anything, and `invoke=`s a patch in place of the tool, by the
+// same addresses a trigger's `call` takes (see iv.kdl's `approve`). They wrap in the order listed, outermost first. Whatever the
 // patch's `success` gets must satisfy the tool's declared `returns`.
 //
 // A `background` selects the same way, for agents' calls only: an agent
@@ -184,4 +262,10 @@ trigger voice {
 //     intercept "code/cargo" invoke="./approve"
 //     intercept caller="agent" interface="ReadFs" invoke="./truncate"
 //     background interface="Shell" yield_secs=10
+//     intercept "*/factory/request" caller="factory" invoke="patch:place"
 // }
+//
+// That last covers the runner's factories, and may choose which makes an
+// instance: `patch place`'s `next vms { factory "vms"; … }` continues the
+// `request` with factory `vms`, and a script's `await next({ factory: vms })`
+// does too, with `vms` imported from `iv:factories`. See docs/runner-kdl.md.

@@ -2,11 +2,10 @@
 // deletes the copy when the instance ends. It's a fresh directory, not
 // isolation: `bash` still runs on this machine as you. For a real boundary,
 // name an MCP server that implements the prelude's `Factory` instead.
-world Sandbox {
-    factory "local" {
-        seed "./seed"
-    }
+factory copies "local" {
+    seed "./seed"
     max 2
+    makes world="Sandbox"
 }
 
 provider main {
