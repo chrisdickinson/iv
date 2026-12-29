@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use indexmap::IndexMap;
-use iv_tests::{ScriptedProvider, scratch};
+use iv_tests::{ScriptedProvider, host, scratch};
 use ivagent::{
     Caller, Capability, Deployment, InstanceConfig, Layer, MemoryStore, Middleware,
     ProviderBinding, ProviderPath, Registry, Runtime, START, Selector, Services, Site, ToolImpl,
@@ -315,7 +315,7 @@ fn link_with(
             services: &services,
             providers: &providers,
             instances: &worlds,
-            factories: &IndexMap::new(),
+            factories: &host(root),
             runner: None,
             root,
         })
@@ -330,7 +330,8 @@ fn idle() -> Arc<ScriptedProvider> {
 async fn read(runtime: &Runtime) -> (String, Value) {
     outcome(
         runtime
-            .instantiate(&ivcore::spawn(None))
+            .instantiate(&ivcore::spawn(None), IndexMap::new())
+            .unwrap()
             .call(
                 "read",
                 START,
@@ -375,7 +376,8 @@ fn reading() -> Arc<ScriptedProvider> {
 async fn read_with_agent(runtime: &Runtime, provider: &ScriptedProvider) -> String {
     let (terminal, _) = outcome(
         runtime
-            .instantiate(&ivcore::spawn(None))
+            .instantiate(&ivcore::spawn(None), IndexMap::new())
+            .unwrap()
             .call(
                 "reader",
                 START,

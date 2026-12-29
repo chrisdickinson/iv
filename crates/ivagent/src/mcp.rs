@@ -21,12 +21,14 @@ use anyhow::Context;
 use async_trait::async_trait;
 use indexmap::IndexMap;
 use ivcore::Schema;
+use rustix::process::{Pid, Signal, kill_process};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex, oneshot, watch};
 
 use crate::attach::{Connection, Offer, Remote, Route, Scope};
+use crate::jobs::{self, Output};
 
 use self::oauth::{Browser, Challenge, Credential, MAX_CHALLENGES, OAuth, SystemBrowser};
 
@@ -239,7 +241,16 @@ impl Session {
         timeout: Duration,
     ) -> anyhow::Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        let mut message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        // An instance's tool writes to the job it's called for, wherever it
+        // runs. Other servers' progress isn't their tools' output.
+        if matches!(self.channel, Channel::Stdio(_))
+            && jobs::output().is_some()
+            && let Some(meta) = message.pointer_mut("/params/_meta")
+            && meta.get(Route::INSTANCE).is_some()
+        {
+            meta["progressToken"] = json!(id);
+        }
         let response = match &self.channel {
             Channel::Stdio(stdio) => stdio.request(id, &message, timeout).await?,
             // The timeout applies to each exchange, not to the user's time
@@ -391,11 +402,27 @@ pub struct RpcError {
 
 type Response = Result<Value, RpcError>;
 
+/// Where a request asks to be told of its progress.
+const PROGRESS_TOKEN: &str = "/params/_meta/progressToken";
+
 /// What a received message is.
 enum Incoming {
-    Response { id: u64, response: Response },
-    Request { id: Value, method: String },
-    Notification { method: String },
+    Response {
+        id: u64,
+        response: Response,
+    },
+    Request {
+        id: Value,
+        method: String,
+    },
+    Notification {
+        method: String,
+    },
+    /// What the call it's a token of wrote since the last.
+    Progress {
+        token: u64,
+        message: String,
+    },
     Unknown,
 }
 
@@ -408,6 +435,17 @@ impl From<Value> for Incoming {
         let id = message.get_mut("id").map(Value::take);
         match (method, id) {
             (Some(method), Some(id)) => Incoming::Request { id, method },
+            (Some(method), None) if method == "notifications/progress" => {
+                let token = message.pointer("/params/progressToken");
+                let text = message.pointer("/params/message");
+                match (token.and_then(Value::as_u64), text.and_then(Value::as_str)) {
+                    (Some(token), Some(message)) => Incoming::Progress {
+                        token,
+                        message: message.to_owned(),
+                    },
+                    _ => Incoming::Unknown,
+                }
+            }
             (Some(method), None) => Incoming::Notification { method },
             (None, Some(id)) => {
                 let Some(id) = id.as_u64() else {
@@ -533,18 +571,37 @@ fn strip_annotations(schema: &mut Value) {
 
 // MARK: Stdio
 
-type Pending = Arc<SyncMutex<HashMap<u64, oneshot::Sender<Response>>>>;
+type Pending = Arc<SyncMutex<HashMap<u64, Waiting>>>;
+
+/// A request waiting for its response.
+struct Waiting {
+    response: oneshot::Sender<Response>,
+    /// Where the server's progress on it goes: the output of the job it's
+    /// made for.
+    progress: Option<Arc<Output>>,
+}
 
 /// How many of the last lines a server wrote to stderr explain its exit.
 const LAST_WORDS: usize = 8;
 
-/// A server spawned as a child process, killed when the session drops.
+/// A server spawned as a child process, asked to end when the session drops:
+/// one serving tools may have processes of its own to end first.
 struct Stdio {
     stdin: Arc<Mutex<ChildStdin>>,
     pending: Pending,
     /// The last lines it wrote to stderr, once that's closed.
     last_words: watch::Receiver<Option<String>>,
-    _child: Child,
+    child: Child,
+}
+
+impl Drop for Stdio {
+    fn drop(&mut self) {
+        // It has no id once it's exited.
+        let pid = self.child.id();
+        if let Some(pid) = pid.and_then(|id| Pid::from_raw(id.cast_signed())) {
+            let _ = kill_process(pid, Signal::TERM);
+        }
+    }
 }
 
 impl Stdio {
@@ -562,7 +619,6 @@ impl Stdio {
             .stdin(Piped::piped())
             .stdout(Piped::piped())
             .stderr(Piped::piped())
-            .kill_on_drop(true)
             .spawn()
             .with_context(|| format!("spawning `{command}`"))?;
         let stdin = Arc::new(Mutex::new(child.stdin.take().expect("stdin is piped")));
@@ -593,10 +649,17 @@ impl Stdio {
                     continue;
                 };
                 match Incoming::from(message) {
+                    Incoming::Progress { token, message } => {
+                        let waiting = waiting.lock().expect("unpoisoned");
+                        let request = waiting.get(&token);
+                        if let Some(output) = request.and_then(|r| r.progress.as_ref()) {
+                            output.write(message.as_bytes());
+                        }
+                    }
                     Incoming::Response { id, response } => {
-                        let sender = waiting.lock().expect("unpoisoned").remove(&id);
-                        if let Some(sender) = sender {
-                            let _ = sender.send(response);
+                        let request = waiting.lock().expect("unpoisoned").remove(&id);
+                        if let Some(request) = request {
+                            let _ = request.response.send(response);
                         }
                     }
                     Incoming::Request { id, method } => {
@@ -614,7 +677,7 @@ impl Stdio {
             stdin,
             pending,
             last_words,
-            _child: child,
+            child,
         })
     }
 
@@ -625,7 +688,12 @@ impl Stdio {
         timeout: Duration,
     ) -> anyhow::Result<Response> {
         let (sender, receiver) = oneshot::channel();
-        self.pending.lock().expect("unpoisoned").insert(id, sender);
+        let asks = message.pointer(PROGRESS_TOKEN).is_some();
+        let request = Waiting {
+            response: sender,
+            progress: jobs::output().filter(|_| asks),
+        };
+        self.pending.lock().expect("unpoisoned").insert(id, request);
         // Dropped unanswered, e.g. when the call is cancelled or times out,
         // it tells the server to stop: a tool may be holding a resource,
         // such as the microphone.
@@ -854,6 +922,7 @@ impl Http {
         for message in messages {
             match Incoming::from(message) {
                 Incoming::Notification { method } => state.notified(&method),
+                Incoming::Progress { .. } => {}
                 Incoming::Request { id, method } => {
                     // Best effort: a reply that fails only loses the ping.
                     let _ = Box::pin(self.post(&reply(id, &method), state, LIST_TIMEOUT)).await;
@@ -948,5 +1017,45 @@ mod tests {
     fn test_sse_data_joins_lines_per_event() {
         let body = "event: message\ndata: {\"a\":\ndata: 1}\n\n: comment\ndata: {}\n";
         assert_eq!(sse_data(body), ["{\"a\":\n1}", "{}"]);
+    }
+
+    /// A server that answers `initialize`, then one call, telling what its tool
+    /// writes on the way if it's asked to.
+    const TELLS: &str = r#"
+        read -r _; echo '{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"tools":{}}}}'
+        read -r _; read -r call
+        case "$call" in *progressToken*)
+            echo '{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":2,"progress":3,"message":"one"}}'
+            echo '{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":2,"progress":6,"message":"two"}}'
+        esac
+        echo '{"jsonrpc":"2.0","id":2,"result":{"structuredContent":{}}}'
+        read -r _
+    "#;
+
+    #[tokio::test]
+    async fn test_an_instances_tool_writes_to_the_job_calling_it() {
+        for (instance, written) in [(true, "onetwo"), (false, "")] {
+            let server = McpServer::new(Transport::Stdio {
+                command: "sh".to_owned(),
+                args: vec!["-c".to_owned(), TELLS.to_owned()],
+                env: IndexMap::new(),
+                dir: ".".into(),
+            });
+            let mut connection = server.connect(&Scope::Runner).await.unwrap();
+            if instance {
+                connection = connection.routed(Route {
+                    instance: ivcore::InstanceId::generate(),
+                    handle: Value::Null,
+                    profile: "shell".to_owned(),
+                    interface: "Shell".to_owned(),
+                    binding: json!({}),
+                    config: json!({}),
+                });
+            }
+            let output = Arc::new(Output::default());
+            let call = connection.call("bash", json!({}));
+            jobs::capture(output.clone(), call).await.unwrap();
+            assert_eq!(output.read(0, 100), written);
+        }
     }
 }

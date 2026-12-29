@@ -2,6 +2,13 @@ instance library {
     profile docs { root "../../docs" }
 }
 
+// This machine, as you: `ivsrv tools`, which comes with ivcli, acts on the
+// files here.
+factory here {
+    command "ivsrv" "tools"
+    makes "*"
+}
+
 provider main {
     kind "openai"
     capabilities "tools" "structured_output"

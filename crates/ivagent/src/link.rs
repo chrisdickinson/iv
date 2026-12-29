@@ -151,6 +151,8 @@ pub struct Registry {
     profiles: IndexMap<String, Arc<dyn Factory>>,
     world_profiles: IndexMap<String, Arc<dyn WorldFactory>>,
     remotes: IndexMap<String, Arc<dyn Remote>>,
+    /// The interfaces whose profile factories act on the machine they run on.
+    machine: IndexSet<String>,
     intrinsics: IndexMap<String, Arc<dyn IntrinsicFactory>>,
 }
 
@@ -186,11 +188,11 @@ impl Registry {
     pub fn builtin() -> Self {
         let mut registry = Self::default();
         registry
-            .register("ReadFs", tools::fs::provide)
-            .register("WriteFs", tools::fs::provide)
-            .register("Command", tools::command::provide)
-            .register("Shell", tools::shell::provide)
-            .register("Neovim", tools::nvim::provide)
+            .register_machine("ReadFs", tools::fs::provide)
+            .register_machine("WriteFs", tools::fs::provide)
+            .register_machine("Command", tools::command::provide)
+            .register_machine("Shell", tools::shell::provide)
+            .register_machine("Neovim", tools::nvim::provide)
             .register("Time", tools::time::provide)
             .register_world(MIDDLEWARE_INTERFACE, middleware::provide)
             .register_world(HISTORY_INTERFACE, history::provide)
@@ -202,14 +204,38 @@ impl Registry {
         registry
     }
 
-    /// Registers the profile factory for `interface`.
+    /// Registers the profile factory for `interface`, which runs in the
+    /// harness whatever makes the instance.
     pub fn register(
         &mut self,
         interface: impl Into<String>,
         factory: impl Factory + 'static,
     ) -> &mut Self {
-        self.profiles.insert(interface.into(), Arc::new(factory));
+        let interface = interface.into();
+        self.machine.shift_remove(&interface);
+        self.profiles.insert(interface, Arc::new(factory));
         self
+    }
+
+    /// Registers the profile factory for `interface`, whose tools act on the
+    /// machine they run on: an instance with a profile of it is made by one
+    /// of the runner's factories, which says what implements it. The harness
+    /// links with this one only to check the profile.
+    pub fn register_machine(
+        &mut self,
+        interface: impl Into<String>,
+        factory: impl Factory + 'static,
+    ) -> &mut Self {
+        let interface = interface.into();
+        self.register(interface.clone(), factory);
+        self.machine.insert(interface);
+        self
+    }
+
+    /// Whether what implements `interface` acts on the machine it runs on,
+    /// and no remote implements it instead.
+    pub fn needs_machine(&self, interface: &str) -> bool {
+        self.machine.contains(interface) && !self.remotes.contains_key(interface)
     }
 
     /// Registers the world factory for `interface`, in place of any profile
@@ -221,6 +247,7 @@ impl Registry {
     ) -> &mut Self {
         let interface = interface.into();
         self.profiles.shift_remove(&interface);
+        self.machine.shift_remove(&interface);
         self.world_profiles.insert(interface, Arc::new(factory));
         self
     }

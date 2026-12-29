@@ -122,8 +122,6 @@ pub struct Agents {
     instances: OnceLock<IndexMap<String, LinkedWorld>>,
     /// What instances are minted from, once linked.
     minting: OnceLock<Arc<Minting>>,
-    /// The instances calls outside an export instance use, minted once.
-    detached: OnceLock<Arc<Mints>>,
     /// What the runtime shares with the modules it imports.
     shared: Arc<Shared>,
     /// The runner's own patches, which its middleware calls.
@@ -261,13 +259,19 @@ impl Frame {
         }
     }
 
-    /// The export instance of `agents`' own image it runs in: its own, the
-    /// one that imported it, or that of a call it's intercepting.
+    /// The export instance of `agents`' own patches it runs in: its own, the
+    /// one that imported it, the runner's beside either, or that of a call
+    /// it's intercepting.
     pub(crate) fn home(&self, agents: &Agents) -> Option<Arc<ExportInstance>> {
         let mut export = self.export.clone();
         while let Some(instance) = export {
             if instance.world().is_of(agents) {
                 return Some(instance);
+            }
+            if let Some(runner) = instance.runner()
+                && runner.world().is_of(agents)
+            {
+                return Some(runner);
             }
             export = instance.importer();
         }
@@ -287,7 +291,6 @@ impl Agents {
             patches: OnceLock::new(),
             instances: OnceLock::new(),
             minting: OnceLock::new(),
-            detached: OnceLock::new(),
             shared: Arc::default(),
             runner: None,
             factories: None,
@@ -352,7 +355,7 @@ impl Agents {
     }
 
     /// Returns the instances exported profile `profile` passes its patch, as
-    /// `home` holds them, or the runtime's own.
+    /// `home` holds them.
     pub(crate) fn slots(
         &self,
         home: Option<&Arc<ExportInstance>>,
@@ -377,24 +380,11 @@ impl Agents {
 
     /// Fills what instances are minted from. Later calls are ignored.
     pub(crate) fn fill_minting(&self, minting: Arc<Minting>) {
-        let _ = self.detached.set(Mints::new(
-            minting.clone(),
-            None,
-            Slots::new(),
-            Live::default(),
-        ));
         let _ = self.minting.set(minting);
     }
 
     pub(crate) fn minting(&self) -> anyhow::Result<&Arc<Minting>> {
         self.minting
-            .get()
-            .ok_or_else(|| anyhow::anyhow!("instances aren't linked"))
-    }
-
-    /// The instances calls outside an export instance use.
-    pub(crate) fn detached(&self) -> anyhow::Result<&Arc<Mints>> {
-        self.detached
             .get()
             .ok_or_else(|| anyhow::anyhow!("instances aren't linked"))
     }
@@ -411,12 +401,8 @@ impl Agents {
         Some(Mints::new(minting, home.map(Arc::downgrade), slots, live))
     }
 
-    /// Lets go of the instances calls outside an export instance use, and
-    /// waits until every instance let go of is disposed.
+    /// Waits until every instance is disposed, once its owner let go of it.
     pub(crate) async fn close(&self) {
-        if let Some(detached) = self.detached.get() {
-            detached.clear();
-        }
         self.shared.live.ended().await;
     }
 

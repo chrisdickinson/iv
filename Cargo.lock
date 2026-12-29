@@ -2247,7 +2247,6 @@ name = "ivcli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "axum",
  "clap",
  "futures",
  "indexmap",
@@ -2339,6 +2338,19 @@ dependencies = [
 [[package]]
 name = "ivsrv"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "clap",
+ "indexmap",
+ "ivagent",
+ "ivconfig",
+ "ivcore",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
 
 [[package]]
 name = "ivstore"

@@ -17,6 +17,17 @@ instance code {
     }
 }
 
+// What makes the instances that act on a machine (with a `ReadFs`, `WriteFs`,
+// `Command`, `Shell` or `Neovim` profile): here, this one, as you. `ivsrv
+// tools` serves its files, commands and Neovim, and comes with ivcli; `cargo
+// install --path apps/ivsrv` puts a checkout's on your PATH. Another factory
+// may make some of them somewhere else, by name or by world; see
+// docs/runner-kdl.md.
+factory here {
+    command "ivsrv" "tools"
+    makes "*"
+}
+
 // Fills iv.kdl's `main` slot. The image records what the slot requires;
 // linking checks it against `capabilities`: `tools`, `structured_output`,
 // `image` (user messages may carry images, e.g. pasted into the TUI with

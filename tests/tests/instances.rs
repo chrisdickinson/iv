@@ -9,11 +9,12 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use indexmap::IndexMap;
-use iv_tests::scratch;
+use iv_tests::{host, instantiate, scratch, serve};
+use ivagent::serve::{Copies, Workspace};
 use ivagent::{
-    Caller, Deployment, ExportInstance, FactoryBinding, InstanceFactory, Layer, LayerKind,
-    LocalFactory, Makes, MemoryStore, Middleware, ProfileSpec, Reach, Registry, Runtime, Selector,
-    Services, Site, ToolImpl,
+    Caller, Deployment, ExportInstance, FactoryBinding, InstanceConfig, InstanceFactory, Layer,
+    LayerKind, LinkFailure, Makes, MemoryStore, Middleware, ProfileSpec, Reach, Registry,
+    RemoteFactory, Runtime, Selector, Services, Site, ToolImpl,
 };
 use ivconfig::{Config, build};
 use ivcore::{ActionContext, CallOptions, CallOutcome, HarnessHandle, InstanceId};
@@ -251,7 +252,7 @@ fn setup(name: &str, max: Option<usize>) -> (Arc<Counting>, Runtime, HarnessHand
 #[tokio::test]
 async fn test_a_patch_mints_its_instance_per_entry() {
     let (factory, runtime, harness) = setup("instances-patch", None);
-    let export = runtime.instantiate(&harness);
+    let export = instantiate(&runtime, &harness);
     let first = read(&export, "mine", "who.txt").await;
     factory.until_disposed(1).await;
     let second = read(&export, "mine", "who.txt").await;
@@ -263,11 +264,11 @@ async fn test_a_patch_mints_its_instance_per_entry() {
 #[tokio::test]
 async fn test_the_image_mints_its_instance_per_export_instance() {
     let (factory, runtime, harness) = setup("instances-export", None);
-    let export = runtime.instantiate(&harness);
+    let export = instantiate(&runtime, &harness);
     let first = read(&export, "shared", "who.txt").await;
     assert_eq!(read(&export, "shared", "who.txt").await, first);
     assert!(factory.disposed().is_empty());
-    let other = runtime.instantiate(&harness);
+    let other = instantiate(&runtime, &harness);
     let second = read(&other, "shared", "who.txt").await;
     assert_ne!(first, second);
     export.dispose();
@@ -286,9 +287,9 @@ async fn test_inputs_are_the_instantiators() {
     let inputs = IndexMap::from([("given".to_owned(), given.clone())]);
     let a = runtime
         .exports
-        .instantiate_with(&harness, inputs.clone())
+        .instantiate(&harness, inputs.clone())
         .unwrap();
-    let b = runtime.exports.instantiate_with(&harness, inputs).unwrap();
+    let b = runtime.exports.instantiate(&harness, inputs).unwrap();
     let id = read(&a, "given", "who.txt").await;
     assert_eq!(read(&b, "given", "who.txt").await, id);
     assert_eq!(given.id().to_string(), id);
@@ -302,7 +303,7 @@ async fn test_inputs_are_the_instantiators() {
     factory.until_disposed(1).await;
     assert_eq!(factory.disposed(), [id]);
     // Every input must be passed.
-    let missing = runtime.exports.instantiate_with(&harness, IndexMap::new());
+    let missing = runtime.exports.instantiate(&harness, IndexMap::new());
     assert!(
         matches!(&missing, Err(error) if error.to_string().contains("input `given`")),
         "{missing:?}"
@@ -310,7 +311,7 @@ async fn test_inputs_are_the_instantiators() {
 }
 
 #[tokio::test]
-async fn test_a_world_without_a_factory_is_the_host() {
+async fn test_the_factory_serving_this_machine_makes_what_needs_one() {
     let root = scratch("instances-host");
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("who.txt"), "host").unwrap();
@@ -327,29 +328,31 @@ async fn test_a_world_without_a_factory_is_the_host() {
             services: &services,
             providers: &IndexMap::new(),
             instances: &IndexMap::new(),
-            factories: &IndexMap::new(),
+            factories: &host(&root),
             runner: None,
             root: &root,
         })
         .unwrap();
-    let export = runtime.instantiate(&ivcore::spawn(None));
+    let export = instantiate(&runtime, &ivcore::spawn(None));
     for profile in ["mine", "shared", "given"] {
         assert_eq!(read(&export, profile, "who.txt").await, "host");
     }
 }
 
 #[tokio::test]
-async fn test_the_local_factory_copies_its_seed() {
+async fn test_each_instance_gets_a_copy() {
     let seed = scratch("instances-seed");
     std::fs::create_dir_all(&seed).unwrap();
     std::fs::write(seed.join("who.txt"), "seed").unwrap();
-    let dir = scratch("instances-local");
-    let factory = Arc::new(LocalFactory {
-        seed: Some(seed.clone()),
+    let dir = scratch("instances-copies");
+    let copies = Copies {
+        seed: seed.clone(),
         dir: dir.clone(),
-    });
-    let runtime = link(factory, Some(1));
-    let export = runtime.instantiate(&ivcore::spawn(None));
+    };
+    let workspace = Workspace::new(&ivconfig::prelude().unwrap(), std::env::temp_dir()).unwrap();
+    let server = serve(Arc::new(workspace.copying(copies)));
+    let runtime = link(Arc::new(RemoteFactory::new(Arc::new(server))), Some(1));
+    let export = instantiate(&runtime, &ivcore::spawn(None));
     assert_eq!(read(&export, "mine", "who.txt").await, "seed");
     // Each entry's copy is gone once the entry ends.
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -396,7 +399,7 @@ async fn test_intercepts_see_the_instance_before_its_minted() {
         kind: LayerKind::Patch("./deny/check".parse().unwrap()),
     };
     let runtime = link_with(factory.clone(), None, Arc::new([deny]));
-    let export = runtime.instantiate(&ivcore::spawn(None));
+    let export = instantiate(&runtime, &ivcore::spawn(None));
     // A patch's instance is new per entry, and named before it's minted.
     let first = refused(&export, "mine").await;
     let second = refused(&export, "mine").await;
@@ -457,7 +460,7 @@ async fn test_a_factory_intercept_can_refuse_minting() {
         kind: LayerKind::Patch("./deny/check".parse().unwrap()),
     };
     let runtime = link_with(factory.clone(), None, Arc::new([deny]));
-    let export = runtime.instantiate(&ivcore::spawn(None));
+    let export = instantiate(&runtime, &ivcore::spawn(None));
     let error = refused(&export, "mine").await;
     assert!(
         error.contains("couldn't make instance `own`: own "),
@@ -516,7 +519,7 @@ fn watched(name: &str, caller: Option<Caller>) -> (Arc<Counting>, Arc<Watching>,
 #[tokio::test]
 async fn test_a_factory_intercept_watches_disposal_without_stopping_it() {
     let (factory, watching, runtime) = watched("instances-factory-watch", Some(Caller::Factory));
-    let export = runtime.instantiate(&ivcore::spawn(None));
+    let export = instantiate(&runtime, &ivcore::spawn(None));
     let id = read(&export, "mine", "who.txt").await;
     factory.until_disposed(1).await;
     assert_eq!(factory.disposed(), std::slice::from_ref(&id));
@@ -540,7 +543,7 @@ async fn test_a_factory_intercept_watches_disposal_without_stopping_it() {
 #[tokio::test]
 async fn test_only_a_factory_intercept_sees_a_factorys_calls() {
     let (factory, watching, runtime) = watched("instances-factory-unseen", None);
-    let export = runtime.instantiate(&ivcore::spawn(None));
+    let export = instantiate(&runtime, &ivcore::spawn(None));
     read(&export, "mine", "who.txt").await;
     factory.until_disposed(1).await;
     assert_eq!(watching.tools(), ["own/files/read_file"]);
@@ -558,7 +561,7 @@ async fn test_a_use_cancelled_during_request_disposes_what_was_made() {
     let slow = factory.slow.as_ref().unwrap();
     let runtime = link(factory.clone(), Some(1));
     let harness = ivcore::spawn(None);
-    let export = runtime.instantiate(&harness);
+    let export = instantiate(&runtime, &harness);
     let input = json!({"path": "who.txt"});
     let call = export
         .call("mine", "start", input, CallOptions::default())
@@ -619,9 +622,168 @@ async fn test_an_intercept_refusing_a_made_instance_disposes_it() {
         ..Layer::custom(Arc::new(Regretting))
     };
     let runtime = link_with(factory.clone(), None, Arc::new([layer]));
-    let export = runtime.instantiate(&ivcore::spawn(None));
+    let export = instantiate(&runtime, &ivcore::spawn(None));
     let error = refused(&export, "mine").await;
     assert!(error.contains("on reflection, no"), "{error}");
     assert_eq!(factory.made.load(Ordering::SeqCst), 1);
     factory.until_disposed(1).await;
+}
+
+/// Reads `where.txt` with a profile the runner configures, and tells the time.
+const DESK: &str = r#"
+world desk {
+    profile files "ReadFs"
+    profile time
+}
+world clock {
+    profile time
+}
+instance desk "desk"
+instance clock "clock"
+export {
+    profile look "patch:look" { passing desk "desk" }
+    profile now "patch:now" { passing clock "clock" }
+}
+patch look {
+    input desk "desk"
+    hook start {
+        param path "string"
+        out "read"
+    }
+    hook time {
+        out "now"
+    }
+    call read "desk/files/read_file" {
+        success "done"
+        error "failed"
+    }
+    call now "desk/time/now" {
+        success "done"
+        error "failed"
+    }
+    terminal done {
+        returns "any"
+    }
+    terminal failed {
+        param error "string"
+    }
+}
+patch now {
+    input clock "clock"
+    hook start {
+        out "now"
+    }
+    call now "clock/time/now" {
+        success "done"
+        error "failed"
+    }
+    terminal done {
+        returns "any"
+    }
+    terminal failed {
+        param error "string"
+    }
+}
+"#;
+
+fn link_desk(
+    factories: &IndexMap<String, FactoryBinding>,
+    root: &str,
+) -> Result<Runtime, LinkFailure> {
+    let config = Config::parse(DESK, Path::new("iv.kdl")).unwrap();
+    let services = Services {
+        store: Arc::new(MemoryStore::default()),
+        events: broadcast::channel(64).0,
+        middleware: Arc::new([]),
+    };
+    let profiles = IndexMap::from([("files".to_owned(), json!({"root": root}))]);
+    let desk = InstanceConfig {
+        profiles,
+        ..InstanceConfig::default()
+    };
+    build(&config).unwrap().link(Deployment {
+        registry: &Registry::builtin(),
+        services: &services,
+        providers: &IndexMap::new(),
+        instances: &IndexMap::from([("desk".to_owned(), desk)]),
+        factories,
+        runner: None,
+        root: Path::new("."),
+    })
+}
+
+/// The factory's server gets the runner's config for a profile, resolves its
+/// paths where it runs, and isn't asked to tell the time.
+#[tokio::test]
+async fn test_only_what_needs_a_machine_goes_to_the_factory() {
+    let root = scratch("instances-config");
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    std::fs::write(root.join("sub/where.txt"), "here").unwrap();
+    let runtime = link_desk(&host(&root), "sub").unwrap();
+    let export = instantiate(&runtime, &ivcore::spawn(None));
+    assert_eq!(read(&export, "look", "where.txt").await, "here");
+    // One beside a profile the factory serves, and one in a world with none.
+    for (profile, hook) in [("look", "time"), ("now", "start")] {
+        let call = export.call(profile, hook, json!({}), CallOptions::default());
+        match call.unwrap().outcome().await {
+            CallOutcome::Returned { terminal, .. } if terminal.as_str() == "done" => {}
+            other => panic!("`{profile}` failed: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn test_linking_needs_a_factory_for_what_needs_a_machine() {
+    let failure = link_desk(&IndexMap::new(), ".").unwrap_err();
+    // Nothing in `clock` does.
+    assert_eq!(failure.problems.len(), 1, "{failure}");
+    let message = failure.to_string();
+    let expected = "instance `desk` of world `desk` needs a machine, for its profile `files` \
+                    (`ReadFs`), and no factory makes it";
+    assert!(message.contains(expected), "{message}");
+    let add = r#"  factory here {
+      command "ivsrv" "tools"
+      makes "*"
+  }"#;
+    assert!(message.ends_with(add), "{message}");
+}
+
+#[tokio::test]
+async fn test_a_call_outside_an_export_instance_has_no_instances() {
+    let (factory, runtime, harness) = setup("instances-outside", None);
+    let input = json!({"path": "who.txt"});
+    let patch = &runtime.exports.profiles()["mine"];
+    let call = harness
+        .call(patch, "start", input, CallOptions::default())
+        .unwrap();
+    match call.outcome().await {
+        CallOutcome::Returned { terminal, data } => {
+            assert_eq!(terminal.as_str(), "failed");
+            let error = data["error"].as_str().unwrap();
+            assert!(
+                error.contains("instance `own` is patch `mine`'s"),
+                "{error}"
+            );
+        }
+        other => panic!("it didn't fail: {other:?}"),
+    }
+    assert_eq!(factory.made.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn test_export_instances_share_only_what_theyre_passed() {
+    let (_factory, runtime, harness) = setup("instances-apart", None);
+    let given = runtime.exports.mint("given").unwrap();
+    let inputs = IndexMap::from([("given".to_owned(), given)]);
+    let one = runtime.instantiate(&harness, inputs.clone()).unwrap();
+    let two = runtime.instantiate(&harness, inputs).unwrap();
+    let three = instantiate(&runtime, &harness);
+    let mut ids = Vec::new();
+    for export in [&one, &two, &three] {
+        let shared = read(export, "shared", "who.txt").await;
+        ids.push((shared, read(export, "given", "who.txt").await));
+    }
+    assert_eq!(ids[0].1, ids[1].1);
+    assert_ne!(ids[0].1, ids[2].1);
+    assert!(ids[0].0 != ids[1].0 && ids[1].0 != ids[2].0, "{ids:?}");
 }

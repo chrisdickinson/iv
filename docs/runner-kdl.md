@@ -33,45 +33,62 @@ database_url "postgres://iv:iv@localhost:54329/iv"
 
 Names a [**Factory**](../taxonomy.md#factory), which mints
 [**Instances**](../taxonomy.md#instance) when they're first used and disposes
-of them when their owner ends. An instance that no factory makes is minted on
-the runner's host.
+of them when their owner ends. An instance needs one if any of its profiles
+acts on a machine: `ReadFs`, `WriteFs`, `Command`, `Shell` or `Neovim`, unless
+an MCP server [implements](#implement) it. Without one the image doesn't link.
+Profiles that need no machine, such as `Time`, stay in the harness.
 
-- `makes "<instance>"` or `makes world="<World>"`, as many as it needs: what
-  it makes. A name beats a world, and no two factories may select the same
-  one. An imported module's are `<import>/<instance>` and
-  `<import>/<World>`, and the runner's own are `runner/<instance>` and
-  `runner/<World>`. An instance's name doesn't select what its world
-  [attaches](iv-kdl.md#world-attachment), only that one's world does. A world
-  that only patches implement has nothing to make, and takes no factory. One
-  that `makes` nothing is allowed if an intercept selects `caller="factory"`,
-  which may [choose](#next-factory) it.
+- `makes "<instance>"`, `makes world="<World>"` or `makes "*"`, as many as it
+  needs: what it makes. A name beats a world, and `"*"` is everything no other
+  factory makes, an imported module's and the runner's own included. No two
+  factories may select the same one. An imported module's are
+  `<import>/<instance>` and `<import>/<World>`, and the runner's own are
+  `runner/<instance>` and `runner/<World>`. An instance's name doesn't select
+  what its world [attaches](iv-kdl.md#world-attachment), only that one's world
+  does. A world that needs no machine takes no factory. A factory that `makes`
+  nothing is allowed if an intercept selects `caller="factory"`, which may
+  [choose](#next-factory) it.
 - `max`: how many of its instances may be alive at once, whichever worlds
   they're of. Past it, a use waits for one to be disposed, however long that
   takes: iv doesn't notice if the one waiting is what holds the last place.
 
-`"local"` after the name copies `seed` (relative to the root; an empty directory
-without one) under `$IV_STATE_DIR/instances` per instance, cloning on APFS,
-and runs the instance's profiles on the host with `root` there. Otherwise the
-factory is an MCP server implementing the prelude's `Factory` interface,
+A factory is an MCP server implementing the prelude's `Factory` interface,
 written as an [`implement`](#implement)'s children. ivcli connects to each
 when it starts, and doesn't start if that fails: a server that can't make
 instances should refuse to initialize, saying why.
 
+`ivsrv tools`, which comes with ivcli, is one for the machine it runs on, as the
+user it runs as:
+
+- `command "ivsrv" "tools"`: every instance is this machine. Paths, such as a
+  profile's `root`, are relative to the runner's root, or to `--root <dir>`.
+- `command "ivsrv" "tools" "--copy" "<seed>"`: each instance gets its own copy
+  of `seed` under `$IV_STATE_DIR/instances`, cloned on APFS and deleted with
+  the instance. Relative paths are within it. A copy isn't isolation:
+  commands still run as you.
+- `--listen <addr>` serves HTTP rather than stdio, for a VM or container. It
+  authenticates no one, so the way in has to.
+
 iv holds one connection to a factory's server, and calls the instances' tools
 through it. Such a `tools/list` or `tools/call` has the instance in its
 `_meta`, as `iv/instance`, with the `iv/handle` that `request` returned and the
-profile's `iv/profile`, `iv/interface` and `iv/binding`; the server passes it
-on to the instance. The server never tells iv a command to run or an address
-to connect to. In a VM or container, `ivcli serve --root <dir> --listen <addr>`
-answers these for `ReadFs`, `WriteFs`, `Command`, `Shell` and `Time`; it
-authenticates no one, so the way in has to.
+profile's `iv/profile`, `iv/interface`, `iv/binding` (the image's) and
+`iv/config` (this file's); the server passes it on to the instance. The server
+never tells iv a command to run or an address to connect to. Over stdio, iv
+also asks for `notifications/progress`, whose `message`s a background job
+shows as its output.
 
 `iv-microvm` is such a server, for AWS Lambda MicroVMs; see
 [`examples/microvm`](../examples/README.md#microvm).
 
 ```kdl
-factory here "local" {
-    seed "./sandbox-seed"
+factory here {
+    command "ivsrv" "tools"
+    makes "*"
+}
+
+factory copies {
+    command "ivsrv" "tools" "--copy" "./sandbox-seed"
     makes world="Sandbox"
 }
 
@@ -328,8 +345,8 @@ An agent chooses by its exits, each leading to a `next` of its own.
 The first to succeed makes the instance, and gets its `ready`, `dispose` and
 tool calls. If the patch fails after that, what it made is disposed of. A
 factory's `max` is waited for when it's asked, so another can't be tried
-because one is full. An instance no factory `makes` is the host's, and no
-`request` is made for it: give it a default to choose for it.
+because one is full. No `request` is made for an instance that needs no
+machine.
 
 A patch that uses an instance can't choose what makes that same instance: if
 the instance is first used elsewhere, the patch waits for itself. Select only

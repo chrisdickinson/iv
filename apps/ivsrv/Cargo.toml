@@ -1,5 +1,6 @@
 [package]
 name = "ivsrv"
+description = "iv as a server: for now, a machine's tools, which a runner's factory serves."
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
@@ -7,6 +8,20 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+anyhow.workspace = true
+# Answers a MicroVM's lifecycle hooks beside the tools.
+axum.workspace = true
+clap.workspace = true
+ivagent.workspace = true
+ivconfig.workspace = true
+tokio = { workspace = true, features = ["io-std", "signal"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+indexmap.workspace = true
+ivcore.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

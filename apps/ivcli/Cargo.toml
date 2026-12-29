@@ -9,8 +9,6 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-# Answers a MicroVM's lifecycle hooks beside the tools `serve` serves.
-axum.workspace = true
 clap.workspace = true
 futures.workspace = true
 indexmap.workspace = true

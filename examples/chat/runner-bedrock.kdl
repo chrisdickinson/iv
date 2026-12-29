@@ -4,6 +4,13 @@ instance garden {
     profile notes { root "./garden" }
 }
 
+// This machine, as you: `ivsrv tools`, which comes with ivcli, acts on the
+// files here.
+factory here {
+    command "ivsrv" "tools"
+    makes "*"
+}
+
 provider main {
     kind "bedrock"
     capabilities "tools" "structured_output"

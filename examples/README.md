@@ -2,7 +2,9 @@
 
 Each directory is a whole harness: `iv.kdl` says what it is, and each
 `runner*.kdl` says where it runs. They need no database. Most use
-`thinkingmachines/inkling-2-mini`, served by LM Studio on `localhost:1234`.
+`thinkingmachines/inkling-2-mini`, served by LM Studio on `localhost:1234`, and
+`ivsrv`, which has to be on your `PATH` beside `ivcli`; `just example` sees to
+that.
 
 ```sh
 just example sandbox             # opens the TUI

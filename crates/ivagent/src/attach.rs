@@ -96,6 +96,8 @@ pub struct Route {
     pub interface: String,
     /// The profile's binding.
     pub binding: Value,
+    /// How the runner configures the profile.
+    pub config: Value,
 }
 
 impl Route {
@@ -104,6 +106,7 @@ impl Route {
     pub const PROFILE: &str = "iv/profile";
     pub const INTERFACE: &str = "iv/interface";
     pub const BINDING: &str = "iv/binding";
+    pub const CONFIG: &str = "iv/config";
 
     /// Returns the route as an MCP request's `_meta`.
     pub fn meta(&self) -> Map<String, Value> {
@@ -113,6 +116,7 @@ impl Route {
             (Self::PROFILE, json!(self.profile)),
             (Self::INTERFACE, json!(self.interface)),
             (Self::BINDING, self.binding.clone()),
+            (Self::CONFIG, self.config.clone()),
         ]
         .into_iter()
         .map(|(key, value)| (key.to_owned(), value))

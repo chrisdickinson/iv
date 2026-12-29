@@ -1,4 +1,4 @@
-//! `ivcli serve`: the harness's end inside a VM.
+//! `ivsrv tools`: the end of the harness on the machine its tools act on.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -8,13 +8,38 @@ use anyhow::Context;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::any;
+use clap::Args;
+use ivagent::mcp::oauth::state_dir;
 use ivagent::mcp::server;
-use ivagent::serve::Workspace;
+use ivagent::serve::{Copies, Workspace};
 use tokio::io::BufReader;
 use tokio::net::TcpListener;
 use tokio::process::Command;
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
+
+#[derive(Args)]
+pub struct Options {
+    /// The directory the tools work in, which the relative paths in a
+    /// profile's config resolve against.
+    #[arg(long, default_value = ".")]
+    root: PathBuf,
+    /// Gives each instance a copy of this directory to work in instead, until
+    /// it's disposed. Copies go under `$IV_STATE_DIR/instances`.
+    #[arg(long, value_name = "SEED", conflicts_with = "root")]
+    copy: Option<PathBuf>,
+    /// Serves streamable HTTP at `/mcp` on this address, rather than stdio,
+    /// e.g. `0.0.0.0:8080`.
+    #[arg(long)]
+    listen: Option<SocketAddr>,
+    /// Runs this with `sh` in `--root` when AWS validates a new MicroVM
+    /// image, which it does in a VM of its own. AWS then has what the command
+    /// read at hand when a VM starts, rather than fetching it on first use.
+    /// The image fails to build if the command does.
+    #[arg(long, requires = "listen")]
+    warm: Option<String>,
+}
 
 /// Where AWS Lambda MicroVMs post lifecycle hooks: `ready` while building an
 /// image, `validate` in a VM started from it, `run` and the rest in every other.
@@ -76,19 +101,38 @@ async fn hook(State(warm): State<Arc<Warm>>, Path(hook): Path<String>) -> Status
     }
 }
 
-/// Serves the tools of `root` at `listen`, or over stdio without one.
-pub async fn run(
-    root: PathBuf,
-    listen: Option<SocketAddr>,
-    warm: Option<String>,
-) -> anyhow::Result<()> {
+/// Serves the machine's tools at `--listen`, or over stdio without it.
+pub async fn run(options: Options) -> anyhow::Result<()> {
+    let Options {
+        root,
+        copy,
+        listen,
+        warm,
+    } = options;
     let root = root
         .canonicalize()
         .with_context(|| format!("`--root {}`", root.display()))?;
-    let workspace = Arc::new(Workspace::new(&ivconfig::prelude()?, root.clone()));
+    let mut workspace = Workspace::new(&ivconfig::prelude()?, root.clone())?;
+    if let Some(seed) = copy {
+        workspace = workspace.copying(Copies {
+            seed: seed
+                .canonicalize()
+                .with_context(|| format!("`--copy {}`", seed.display()))?,
+            dir: state_dir().join("instances"),
+        });
+    }
+    let workspace = Arc::new(workspace);
     let Some(listen) = listen else {
+        // Ctrl-c at the terminal reaches it with the harness that started it,
+        // which decides what to end: only that going away ends this.
+        let mut interrupted = signal(SignalKind::interrupt())?;
+        tokio::spawn(async move { while interrupted.recv().await.is_some() {} });
+        let mut terminated = signal(SignalKind::terminate())?;
         let input = BufReader::new(tokio::io::stdin());
-        return Ok(server::serve(workspace, input, tokio::io::stdout()).await?);
+        return tokio::select! {
+            served = server::serve(workspace, input, tokio::io::stdout()) => Ok(served?),
+            _ = terminated.recv() => Ok(()),
+        };
     };
     let listener = TcpListener::bind(listen)
         .await
@@ -130,7 +174,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_validate_runs_the_command_once_and_answers_when_it_ends() {
-        let root = std::env::temp_dir().join(format!("iv-serve-warm-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("ivsrv-warm-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         assert_eq!(validate(None, &root).await, StatusCode::OK);
         assert_eq!(

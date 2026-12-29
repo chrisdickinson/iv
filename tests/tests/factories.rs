@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use indexmap::IndexMap;
-use iv_tests::scratch;
+use iv_tests::{host, scratch};
 use ivagent::{
     Deployment, ExportInstance, FactoryBinding, InstanceFactory, Layer, Makes, MemoryStore,
     Middleware, ProfileSpec, Reach, Registry, RunnerImage, Runtime, Selector, Services, Site,
@@ -342,6 +342,14 @@ fn try_link(
         let instances = runner.own_instance_config(&image).unwrap();
         (image, instances)
     });
+    let mut factories: IndexMap<_, _> = factories.into_iter().collect();
+    // Unless one makes everything, what the others don't make is this directory.
+    if !factories
+        .values()
+        .any(|factory| factory.makes.contains(&Makes::Everything))
+    {
+        factories.extend(host(&dir));
+    }
     let mut registry = Registry::builtin();
     ivscript::register(&mut registry);
     build(&Config::load(&dir.join("iv.kdl")).unwrap())
@@ -351,7 +359,7 @@ fn try_link(
             services: &services,
             providers: &IndexMap::new(),
             instances: &IndexMap::new(),
-            factories: &factories.into_iter().collect(),
+            factories: &factories,
             runner: own
                 .as_ref()
                 .map(|(image, instances)| RunnerImage { image, instances }),
@@ -366,7 +374,9 @@ fn export(
     runner: &str,
 ) -> (Runtime, Arc<ExportInstance>) {
     let runtime = try_link(name, factories, runner, &[]).unwrap();
-    let export = runtime.instantiate(&ivcore::spawn(None));
+    let export = runtime
+        .instantiate(&ivcore::spawn(None), IndexMap::new())
+        .unwrap();
     (runtime, export)
 }
 
@@ -412,7 +422,9 @@ async fn test_worlds_share_their_factorys_max() {
     let (runtime, first) = export("max", factories, "");
     assert_eq!(who(&first, "a").await, "vms made a of box");
     // `c`'s of another world, and waits for `a` to be disposed.
-    let second = runtime.instantiate(&ivcore::spawn(None));
+    let second = runtime
+        .instantiate(&ivcore::spawn(None), IndexMap::new())
+        .unwrap();
     let mut waiting = std::pin::pin!(who(&second, "c"));
     assert!(tokio::time::timeout(SOON, &mut waiting).await.is_err());
     first.dispose();
@@ -483,10 +495,12 @@ async fn test_a_script_chooses_the_factory() {
     }
     let runner = r##"
 // Declared for the script to import; the test links its own in their place.
-factory here "local" {
+factory here {
+    command "here"
     makes "a"
 }
-factory vms "local" {
+factory vms {
+    command "vms"
     makes "b"
 }
 patch place {
@@ -570,7 +584,9 @@ async fn test_the_factory_chosen_disposes_what_it_made() {
             choosing(r#"    intercept "*/factory/request" caller="factory" invoke="patch:fall""#);
         let outer: Vec<Layer> = outer.map(requests).into_iter().collect();
         let runtime = try_link(&format!("dispose-{name}"), factories, &runner, &outer).unwrap();
-        let export = runtime.instantiate(&ivcore::spawn(None));
+        let export = runtime
+            .instantiate(&ivcore::spawn(None), IndexMap::new())
+            .unwrap();
         let who = who(&export, "a").await;
         if made {
             assert_eq!(who, "vms made a of box");
@@ -668,8 +684,10 @@ patch guard {
 
 /// Calls the runner's own patch `read`.
 async fn read_own(runtime: &Runtime) -> String {
-    let own = runtime.runner.as_ref().unwrap();
-    who(&own.instantiate(&ivcore::spawn(None)), "read").await
+    let export = runtime
+        .instantiate(&ivcore::spawn(None), IndexMap::new())
+        .unwrap();
+    who(&export.runner().unwrap(), "read").await
 }
 
 #[tokio::test]
@@ -703,6 +721,69 @@ async fn test_factories_make_the_runners_instances() {
         read_own(&runtime).await,
         "vms made runner/box of runner/box"
     );
+}
+
+/// The runner's patches keep an instance per export instance, which its
+/// triggers and its middleware share.
+#[tokio::test]
+async fn test_export_instances_share_none_of_the_runners_instances() {
+    let alive = Arc::new(Mutex::new(0));
+    let making = Arc::new(Making {
+        name: "vms",
+        dir: scratch("factories-paired-made"),
+        fails: false,
+        alive: alive.clone(),
+    });
+    let factories = [(
+        "vms".to_owned(),
+        FactoryBinding::new(making, None, [by_name("runner/box")]),
+    )];
+    let intercept = r#"    intercept "a" invoke="patch:guard""#;
+    let (runtime, one) = export("paired", factories, &boxed(intercept));
+    let two = runtime
+        .instantiate(&ivcore::spawn(None), IndexMap::new())
+        .unwrap();
+    for (export, expected) in [(&one, 1), (&two, 2)] {
+        who(export, "a").await;
+        who(&export.runner().unwrap(), "read").await;
+        assert_eq!(*alive.lock().unwrap(), expected);
+    }
+    one.close().await;
+    // Its triggers call nothing more, and the other's go on.
+    assert!(one.runner().is_none());
+    who(&two.runner().unwrap(), "read").await;
+    two.close().await;
+    tokio::time::timeout(Duration::from_secs(5), runtime.close())
+        .await
+        .expect("every instance is disposed");
+    assert_eq!(*alive.lock().unwrap(), 0);
+}
+
+/// By name, or else by world, or else the one making everything, a module's
+/// and the runner's own included.
+#[tokio::test]
+async fn test_a_factory_makes_everything_no_other_does() {
+    let factories = [
+        factory("rest", None, [Makes::Everything]),
+        factory("vms", None, [by_world("box")]),
+        factory("here", None, [by_name("b")]),
+    ];
+    let (runtime, export) = export("everything", factories, &boxed(""));
+    assert_eq!(who(&export, "a").await, "vms made a of box");
+    assert_eq!(who(&export, "b").await, "here made b of box");
+    assert_eq!(who(&export, "c").await, "rest made c of crate");
+    assert_eq!(who(&export, "theirs").await, "rest made lib/own of lib/box");
+    assert_eq!(
+        read_own(&runtime).await,
+        "rest made runner/box of runner/box"
+    );
+    let twice = [
+        factory("rest", None, [Makes::Everything]),
+        factory("more", None, [Makes::Everything]),
+    ];
+    let error = try_link("everything-twice", twice, "", &[]).unwrap_err();
+    let expected = "factory `more`: it makes everything, and so does factory `rest`";
+    assert_eq!(error.matches(expected).count(), 1, "{error}");
 }
 
 #[tokio::test]
@@ -760,8 +841,8 @@ async fn test_an_intercept_skips_its_own_calls() {
     assert_eq!(read.unwrap(), "here made a of box");
 }
 
-#[test]
-fn test_a_runner_without_patches_has_nothing_to_make() {
+#[tokio::test]
+async fn test_a_runner_without_patches_has_nothing_to_make() {
     let factories = [factory("vms", None, [by_name("runner/box")])];
     let error = try_link("own-none", factories, "", &[]).unwrap_err();
     assert!(
@@ -796,7 +877,13 @@ async fn test_only_one_factory_makes_an_instance() {
         ];
         let trying = requests(Layer::custom(Arc::new(Trying(factories))));
         let runtime = try_link(name, all, "", &[trying]).unwrap();
-        who(&runtime.instantiate(&ivcore::spawn(None)), "a").await
+        who(
+            &runtime
+                .instantiate(&ivcore::spawn(None), IndexMap::new())
+                .unwrap(),
+            "a",
+        )
+        .await
     };
     let made = "vms made a of box";
     assert_eq!(try_each("again", &["vms", "vms"]).await, made);
@@ -828,7 +915,9 @@ async fn test_an_intercept_is_told_the_factory() {
         ("told-chosen", vec![chosen, deny], "vms"),
     ] {
         let runtime = try_link(name, factories(), "", &layers).unwrap();
-        let export = runtime.instantiate(&ivcore::spawn(None));
+        let export = runtime
+            .instantiate(&ivcore::spawn(None), IndexMap::new())
+            .unwrap();
         let error = who(&export, "a").await;
         assert!(error.contains(&format!("{told} mayn't make a")), "{error}");
     }
@@ -836,14 +925,14 @@ async fn test_an_intercept_is_told_the_factory() {
 
 /// Only a factory's calls have a `factory`, so a hook needing one can't take
 /// others.
-#[test]
-fn test_an_intercept_of_other_calls_has_no_factory() {
+#[tokio::test]
+async fn test_an_intercept_of_other_calls_has_no_factory() {
     let error = try_link("untold", [], "", &[Layer::patch("deny")]).unwrap_err();
     assert!(error.contains("can't take an intercepted call"), "{error}");
 }
 
-#[test]
-fn test_what_a_patch_chooses_is_checked() {
+#[tokio::test]
+async fn test_what_a_patch_chooses_is_checked() {
     let error = |name, intercept: &str| {
         let factories = [factory("vms", None, [by_name("a")])];
         try_link(name, factories, &choosing(intercept), &[]).unwrap_err()
@@ -874,8 +963,8 @@ fn test_what_a_patch_chooses_is_checked() {
     );
 }
 
-#[test]
-fn test_factories_make_what_the_image_has_once() {
+#[tokio::test]
+async fn test_factories_make_what_the_image_has_once() {
     let error = |name, factories: Vec<(String, FactoryBinding)>| {
         try_link(name, factories, "", &[]).unwrap_err()
     };
@@ -887,8 +976,8 @@ fn test_factories_make_what_the_image_has_once() {
     for expected in [
         "factory `here`: it makes instance `nope`, which the image doesn't have",
         "factory `here`: it makes world `nope`, which the image doesn't have",
-        "factory `vms`: it makes world `pure`, but only patches implement that",
-        "factory `vms`: it makes instance `module`, but only patches implement that",
+        "factory `vms`: it makes world `pure`, but nothing in that needs a machine",
+        "factory `vms`: it makes instance `module`, but nothing in that needs a machine",
     ] {
         assert!(message.contains(expected), "{expected}: {message}");
     }
