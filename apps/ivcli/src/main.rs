@@ -217,6 +217,7 @@ async fn main() -> anyhow::Result<()> {
     let factories = runner.factories();
     let mut builtin = Registry::builtin();
     ivscript::register(&mut builtin);
+    ivtui::register(&mut builtin);
     let runtime = runner.link(&image, &services, &builtin, &factories)?;
     tracing::info!(image = %runtime.image, "linked");
 
