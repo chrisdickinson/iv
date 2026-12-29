@@ -19,7 +19,7 @@ use indexmap::IndexMap;
 use ivagent::inbox::Inbox;
 use ivagent::{
     AgentEvent, Capability, ConversationStore, Delivery, ExportInstance, IMAGES, Key, Keys, REPLY,
-    Session, Side, Trigger,
+    Registry, Session, Side, Trigger,
 };
 use ivcore::{
     CallOptions, CallOutcome, HarnessHandle, NodeId, Patch, RecordId, RecordState, RecordView,
@@ -42,6 +42,7 @@ mod attach;
 mod help;
 mod input;
 mod menu;
+mod rex;
 mod transcript;
 mod tty;
 mod view;
@@ -52,6 +53,11 @@ const WHEEL_LINES: usize = 3;
 /// The interfaces the TUI defines, in KDL, for the patches a runner declares:
 /// what its triggers dictate and rewrite the prompt with.
 pub const INTERFACES: &str = include_str!("tui.kdl");
+
+/// Registers the TUI's implementations of its [`INTERFACES`].
+pub fn register(registry: &mut Registry) {
+    rex::register(registry);
+}
 
 pub struct Options {
     pub harness: HarnessHandle,

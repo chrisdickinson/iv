@@ -63,6 +63,7 @@ async fn test_examples_build_and_link() {
             };
             let mut registry = Registry::builtin();
             ivscript::register(&mut registry);
+            ivtui::register(&mut registry);
             let runtime = assemble(&config, &runner, &services, &registry)
                 .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
             runner

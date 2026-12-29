@@ -2372,6 +2372,7 @@ name = "ivtui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "base64 0.23.1",
  "chrono",
  "crossterm",
@@ -2381,6 +2382,7 @@ dependencies = [
  "ivcore",
  "ivllm",
  "ratatui",
+ "serde",
  "serde_json",
  "signal-hook 0.4.6",
  "tokio",

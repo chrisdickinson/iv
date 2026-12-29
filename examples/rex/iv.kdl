@@ -1,35 +1,29 @@
-// An assistant that can see the terminal it runs in. Start it in a Rex pane.
+// A chat over some files. It knows nothing of the terminal it runs in: that's
+// the runner's.
 
 export {
-    profile chat "patch:helper" { passing desk "desk" }
+    profile chat "patch:helper" { passing code "code" }
 }
 
 provider main
 
-world Desk {
+world Code {
     profile files "ReadFs"
-    // Every pane of the session: look and point, but not touch.
-    profile rex "Rex" { as "rex_*" }
-    // Commands in panes the user can watch.
-    profile servers "RexCommand" {
-        as "server_*"
-        binding { allow "python3 -m http.server --bind 127.0.0.1" }
-    }
 }
 
-input desk "Desk"
+input code "Code"
 
 patch helper {
-    input desk "Desk"
+    input code "Code"
     hook start {
         param message "string"
         out "helper"
     }
     agent helper {
         provider "main"
-        system "You help a programmer at their terminal. Look at their panes rather than asking what they see. Answer in at most three short sentences."
+        system "You help a programmer with the files in their workspace. Answer in at most three short sentences."
         prompt "{{message}}"
-        using "desk"
+        using "code"
         max_turns 12
         reply "reply"
     }

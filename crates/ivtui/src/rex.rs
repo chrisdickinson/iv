@@ -19,8 +19,8 @@ use ivcore::{ActionContext, Schema};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::interface::{Provided, Request};
-use crate::world::ToolImpl;
+use ivagent::interface::{Provided, Request};
+use ivagent::{Registry, ToolImpl};
 
 /// How long one `rex` command may take.
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -43,14 +43,25 @@ struct Settings {
     /// `$REX_BLOCK` if unset, read at each call.
     #[serde(default)]
     block: Option<String>,
-    #[serde(default = "crate::tools::here")]
+    #[serde(default = "here")]
     root: PathBuf,
     /// The prefixes a command must start with, as in `Command`.
     #[serde(default)]
     allow: Vec<String>,
 }
 
-pub fn provide(request: &Request<'_>) -> anyhow::Result<Vec<Provided>> {
+fn here() -> PathBuf {
+    PathBuf::from(".")
+}
+
+/// Registers the implementations with `registry`.
+pub(crate) fn register(registry: &mut Registry) {
+    registry
+        .register("Rex", provide)
+        .register("RexCommand", provide);
+}
+
+fn provide(request: &Request<'_>) -> anyhow::Result<Vec<Provided>> {
     let settings: Settings = request.config()?;
     let rex = Arc::new(Rex {
         block: settings.block,

@@ -204,7 +204,10 @@ Defines an interface for the runner's own [patches](#patch), as [iv.kdl's
 does](iv-kdl.md#interface). They may use the prelude's without that, and the
 TUI's, in
 [`crates/ivtui/src/tui.kdl`](../crates/ivtui/src/tui.kdl): `Voice`, which
-listens to you, and `Refine`, which rewrites your prompt.
+listens to you, `Refine`, which rewrites your prompt, and `Rex` and
+`RexCommand`, which see and run commands in the panes of the
+[Rex](https://www.superlogical.com/rex) session you're in. The TUI implements
+those two itself, unless an [`implement`](#implement) names a server for them.
 
 ---
 
