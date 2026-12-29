@@ -1,0 +1,56 @@
+// Memory from trivia, an MCP server that isn't written for iv. `ivcli import Trivia` wrote the
+// interface below, with two of the server's ten tools; runner.kdl says how to
+// start it.
+
+export {
+    profile chat "patch:assistant" { passing memory "memory" }
+}
+
+provider main
+
+// The tools of mcp `trivia`, from `ivcli import Trivia`; run it again to update them.
+interface Trivia {
+    tool memorize {
+        description "Store a fact or context for later recall. Use a mnemonic (file path, concept, phrase) plus the content to remember. Good examples include \"project design\"; \"feedback on src/files/foo.rs\"; \"implementation of the Frobnicator Component\". You're looking to capture what the memory was about with the mnemonic rather than the content of the memory. Mnemonics that are very similar to existing ones may be auto-merged. The response will note nearby memories and warn about close collisions."
+        param mnemonic "string" description="Short identifier: a file path, concept name, or phrase"
+        param content "string" description="The fact or context to remember"
+        param tags "array" items="string" optional=#true description="Optional categorization tags"
+        returns "object" open=#true
+    }
+    tool recall {
+        description "Retrieve previously memorized facts by semantic similarity. Provide a natural language query describing what you're looking for. Use `full_text_search` alongside it to boost results that contain a specific keyword or phrase — this is useful when you know the exact term but want semantic ranking too. Use min_score to filter low-relevance results. Use exclude_tags to hide irrelevant categories."
+        param query "string" description="Natural language query — matched by meaning, not keywords. Describe what you're looking for."
+        param limit "integer" optional=#true description="Maximum number of results (default: 5, max: 10)"
+        param tags "array" items="string" optional=#true description="Optional tag filter — only return memories with at least one matching tag"
+        param min_score "number" optional=#true description="Minimum composite score threshold — filter out low-relevance results"
+        param full_text_search "string" optional=#true description="Boost results containing this text in mnemonic or body. Prefer short, specific strings."
+        param exclude_tags "array" items="string" optional=#true description="Exclude memories with any of these tags"
+        param truncate "integer" optional=#true description="Maximum body characters to return per memory (truncates with \"... (N more chars)\")"
+        returns "object" open=#true
+    }
+}
+
+world Memory {
+    profile trivia
+}
+
+instance memory "Memory"
+
+patch assistant {
+    input memory "Memory"
+    hook start {
+        param message "string"
+        out "assistant"
+    }
+    agent assistant {
+        provider "main"
+        system "You remember things for the user, across conversations. Recall before you answer a question about them, their people or their plans; memorize what they tell you that will matter later. Answer in one or two short sentences."
+        prompt "{{message}}"
+        using "memory"
+        max_turns 16
+        reply "reply"
+    }
+    terminal reply {
+        param text "string"
+    }
+}

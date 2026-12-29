@@ -8,3 +8,5 @@
 .terraform/
 *.tfstate*
 *.tfvars
+# examples/trivia's memories.
+/examples/trivia/trivia.db*

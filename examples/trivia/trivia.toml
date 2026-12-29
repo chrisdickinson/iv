@@ -1,0 +1,4 @@
+# trivia's server drops results that score below 0, which is most of them while a
+# store is small and nothing in it has been recalled.
+[recall]
+min_score = -1.0
