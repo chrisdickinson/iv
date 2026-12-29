@@ -6,6 +6,7 @@
 //! menus of sessions and of running patches.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -42,6 +43,7 @@ mod attach;
 mod help;
 mod input;
 mod menu;
+mod nvim;
 mod rex;
 mod transcript;
 mod tty;
@@ -50,13 +52,20 @@ mod view;
 /// How far one wheel notch scrolls the transcript.
 const WHEEL_LINES: usize = 3;
 
-/// The interfaces the TUI defines, in KDL, for the patches a runner declares:
-/// what its triggers dictate and rewrite the prompt with.
+/// The interfaces the TUI defines, in KDL, for harnesses and runners to use:
+/// its editor and terminal, and what triggers dictate and rewrite the prompt
+/// with.
 pub const INTERFACES: &str = include_str!("tui.kdl");
 
 /// Registers the TUI's implementations of its [`INTERFACES`].
 pub fn register(registry: &mut Registry) {
+    nvim::register(registry);
     rex::register(registry);
+}
+
+/// The default `root` of its tools: `.`, which resolves to the runner's root.
+fn here() -> PathBuf {
+    PathBuf::from(".")
 }
 
 pub struct Options {

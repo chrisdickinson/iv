@@ -10,43 +10,15 @@ provider main {
     send_reasoning "always"
 }
 
-// `Rex` and `RexCommand` are the TUI's interfaces, as `Voice` is, so only the
-// runner's own patches can use them.
-world Desk {
-    // Every pane of the session: look and point, but not touch.
-    profile rex "Rex" { as "rex_*" }
-    // Commands in panes you can watch.
-    profile servers "RexCommand" {
-        as "server_*"
-        binding { allow "python3 -m http.server --bind 127.0.0.1" }
-    }
+factory here {
+    command "ivsrv" "tools"
+    makes "*"
 }
 
-instance desk "Desk"
-
-patch look {
-    input desk "Desk"
-    hook start {
-        param text "string"
-        out "look"
+// `RexCommand` runs in the TUI's terminal, not on what the factory makes, so
+// it's allowed nothing until you say so here.
+instance code {
+    profile servers {
+        allow "python3 -m http.server --bind 127.0.0.1"
     }
-    agent look {
-        provider "main"
-        system "You act on a programmer's terminal for them. Look at their panes rather than asking what they see. Quote the lines that matter exactly. Answer in at most three short sentences."
-        prompt "{{text}}"
-        using "desk"
-        max_turns 12
-        reply "reply"
-    }
-    terminal reply {
-        param text "string"
-    }
-}
-
-// `/look why did my tests fail?` puts what it finds in your prompt, so you
-// see what leaves your terminal before the conversation does.
-trigger look {
-    call "patch:look"
-    command "/look"
-    into "input"
 }

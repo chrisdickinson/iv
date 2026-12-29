@@ -402,12 +402,25 @@ pub enum ConfigError {
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        Self::parse(&read(path)?, path)
+        Self::load_for(path, "")
+    }
+
+    /// Loads a harness that may use the interfaces `frontend` defines, in
+    /// KDL, as `ivtui::INTERFACES` does. Its image holds those it uses, and
+    /// links only where something implements them.
+    pub fn load_for(path: &Path, frontend: &str) -> Result<Self, ConfigError> {
+        Self::parse_for(&read(path)?, path, frontend)
     }
 
     /// Parses `text` as if read from `path`.
     pub fn parse(text: &str, path: &Path) -> Result<Self, ConfigError> {
-        parse::config(text, path)
+        Self::parse_for(text, path, "")
+    }
+
+    /// Parses `text` as [`Config::parse`] does, for a `frontend`, as
+    /// [`Config::load_for`] does.
+    pub fn parse_for(text: &str, path: &Path, frontend: &str) -> Result<Self, ConfigError> {
+        parse::config(text, path, frontend)
     }
 
     /// Returns each patch's agents, named `<patch>/<node>`.
@@ -1149,10 +1162,23 @@ mod tests {
 
     use super::{Config, ConfigError, ProviderKind, RunnerConfig, assemble, build};
 
-    /// The repo's own runner, which uses the TUI's interfaces.
+    /// The repo's own harness, which uses the TUI's interfaces.
+    fn repo_config() -> Config {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../iv.kdl");
+        Config::load_for(&path, ivtui::INTERFACES).unwrap()
+    }
+
+    /// The repo's own runner, which does too.
     fn repo_runner() -> RunnerConfig {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runner.kdl");
-        RunnerConfig::load_for(&path, include_str!("../../ivtui/src/tui.kdl")).unwrap()
+        RunnerConfig::load_for(&path, ivtui::INTERFACES).unwrap()
+    }
+
+    /// The built-ins, and what the TUI implements.
+    fn repo_registry() -> Registry {
+        let mut registry = Registry::builtin();
+        ivtui::register(&mut registry);
+        registry
     }
 
     /// Returns the agent of short-form patch `patch`.
@@ -2412,15 +2438,14 @@ patch a {
 
     #[test]
     fn test_iv_kdl_assembles() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../iv.kdl");
-        let config = Config::load(&path).unwrap();
+        let config = repo_config();
         let runner = repo_runner();
         let services = Services {
             store: Arc::new(MemoryStore::default()),
             events: tokio::sync::broadcast::channel(1).0,
             middleware: Arc::new([]),
         };
-        let runtime = assemble(&config, &runner, &services, &Registry::builtin()).unwrap();
+        let runtime = assemble(&config, &runner, &services, &repo_registry()).unwrap();
         assert_eq!(
             runtime.exports.profiles().keys().collect::<Vec<_>>(),
             ["chat"]
@@ -2432,15 +2457,14 @@ patch a {
 
     #[test]
     fn test_assembled_patches_are_their_specs() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../iv.kdl");
-        let config = Config::load(&path).unwrap();
+        let config = repo_config();
         let runner = repo_runner();
         let services = Services {
             store: Arc::new(MemoryStore::default()),
             events: tokio::sync::broadcast::channel(1).0,
             middleware: Arc::new([]),
         };
-        let runtime = assemble(&config, &runner, &services, &Registry::builtin()).unwrap();
+        let runtime = assemble(&config, &runner, &services, &repo_registry()).unwrap();
         for (profile, patch) in runtime.exports.profiles() {
             let name = &build(&config).unwrap().exports[profile].patch;
             let spec = config.patches[name].spec(name);
@@ -2509,8 +2533,7 @@ provider local {
 
     #[test]
     fn test_image_round_trips_through_json() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../iv.kdl");
-        let image = build(&Config::load(&path).unwrap()).unwrap();
+        let image = build(&repo_config()).unwrap();
         let text = image.to_json();
         let read = Image::from_json(&text).unwrap();
         assert_eq!(read, image);
@@ -2522,8 +2545,7 @@ provider local {
 
     #[test]
     fn test_edited_image_fails_its_hash() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../iv.kdl");
-        let image = build(&Config::load(&path).unwrap()).unwrap();
+        let image = build(&repo_config()).unwrap();
         let text = image
             .to_json()
             .replace("\"max_turns\": 80", "\"max_turns\": 81");
@@ -2899,15 +2921,14 @@ patch a {
 
     #[test]
     fn test_linked_patches_record_their_image() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../iv.kdl");
-        let config = Config::load(&path).unwrap();
+        let config = repo_config();
         let runner = repo_runner();
         let services = Services {
             store: Arc::new(MemoryStore::default()),
             events: tokio::sync::broadcast::channel(1).0,
             middleware: Arc::new([]),
         };
-        let runtime = assemble(&config, &runner, &services, &Registry::builtin()).unwrap();
+        let runtime = assemble(&config, &runner, &services, &repo_registry()).unwrap();
         assert_eq!(runtime.image, build(&config).unwrap().hash());
         for patch in runtime.exports.profiles().values() {
             assert_eq!(patch.image(), Some(runtime.image));

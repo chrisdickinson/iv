@@ -182,7 +182,7 @@ impl fmt::Debug for Registry {
 
 impl Registry {
     /// Returns a registry of the built-ins: the `ReadFs`, `WriteFs`, `Command`, `Shell`,
-    /// `Neovim`, and `Time` profile factories, the `Middleware` and `History`
+    /// and `Time` profile factories, the `Middleware` and `History`
     /// world factories, and the [`RENDER`], [`FACILITATOR`],
     /// [`CALL`], and [`OBJECT`] intrinsics.
     pub fn builtin() -> Self {
@@ -192,7 +192,6 @@ impl Registry {
             .register_machine("WriteFs", tools::fs::provide)
             .register_machine("Command", tools::command::provide)
             .register_machine("Shell", tools::shell::provide)
-            .register_machine("Neovim", tools::nvim::provide)
             .register("Time", tools::time::provide)
             .register_world(MIDDLEWARE_INTERFACE, middleware::provide)
             .register_world(HISTORY_INTERFACE, history::provide)

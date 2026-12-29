@@ -34,9 +34,10 @@ database_url "postgres://iv:iv@localhost:54329/iv"
 Names a [**Factory**](../taxonomy.md#factory), which mints
 [**Instances**](../taxonomy.md#instance) when they're first used and disposes
 of them when their owner ends. An instance needs one if any of its profiles
-acts on a machine: `ReadFs`, `WriteFs`, `Command`, `Shell` or `Neovim`, unless
+acts on a machine: `ReadFs`, `WriteFs`, `Command` or `Shell`, unless
 an MCP server [implements](#implement) it. Without one the image doesn't link.
-Profiles that need no machine, such as `Time`, stay in the harness.
+Profiles that need no machine, such as `Time`, stay in the harness, as do
+`Neovim`, `Rex` and `RexCommand`, which act on the terminal the TUI is in.
 
 - `makes "<instance>"`, `makes world="<World>"` or `makes "*"`, as many as it
   needs: what it makes. A name beats a world, and `"*"` is everything no other
@@ -201,13 +202,14 @@ instance research {
 ## interface
 
 Defines an interface for the runner's own [patches](#patch), as [iv.kdl's
-does](iv-kdl.md#interface). They may use the prelude's without that, and the
-TUI's, in
+does](iv-kdl.md#interface). They, like iv.kdl, may use the prelude's without
+that, and the TUI's, in
 [`crates/ivtui/src/tui.kdl`](../crates/ivtui/src/tui.kdl): `Voice`, which
-listens to you, `Refine`, which rewrites your prompt, and `Rex` and
-`RexCommand`, which see and run commands in the panes of the
-[Rex](https://www.superlogical.com/rex) session you're in. The TUI implements
-those two itself, unless an [`implement`](#implement) names a server for them.
+listens to you, `Refine`, which rewrites your prompt, `Neovim`, the editor
+you're in, and `Rex` and `RexCommand`, which see and run commands in the panes
+of the [Rex](https://www.superlogical.com/rex) session you're in. The TUI
+implements the last three itself, unless an [`implement`](#implement) names a
+server for them. `RexCommand` runs nothing until its `allow` config lists it.
 
 ---
 

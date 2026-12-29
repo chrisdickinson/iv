@@ -1,5 +1,6 @@
-// A chat over some files. It knows nothing of the terminal it runs in: that's
-// the runner's.
+// An assistant that can see the terminal it runs in. Start it in a Rex pane.
+// `Rex` and `RexCommand` are the TUI's interfaces: they act where the TUI is,
+// wherever the files are.
 
 export {
     profile chat "patch:helper" { passing code "code" }
@@ -9,6 +10,10 @@ provider main
 
 world Code {
     profile files "ReadFs"
+    // Every pane of the session: look and point, but not touch.
+    profile rex "Rex" { as "rex_*" }
+    // Commands in panes the user can watch. runner.kdl says which.
+    profile servers "RexCommand" { as "server_*" }
 }
 
 input code "Code"
@@ -21,7 +26,7 @@ patch helper {
     }
     agent helper {
         provider "main"
-        system "You help a programmer with the files in their workspace. Answer in at most three short sentences."
+        system "You help a programmer at their terminal. Look at their panes rather than asking what they see. Quote the lines that matter exactly. Answer in at most three short sentences."
         prompt "{{message}}"
         using "code"
         max_turns 12

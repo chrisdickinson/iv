@@ -70,16 +70,23 @@ fn interfaces(text: &str, path: &Path) -> Result<IndexMap<String, Arc<Interface>
     Ok(interfaces)
 }
 
-/// Parses `text`, read from `path`, into a configuration.
-pub(crate) fn config(text: &str, path: &Path) -> Result<Config, ConfigError> {
-    config_importing(text, path, &mut Vec::new())
+/// Parses `text`, read from `path`, into a configuration, which may use the
+/// interfaces `frontend` defines besides the prelude's.
+pub(crate) fn config(text: &str, path: &Path, frontend: &str) -> Result<Config, ConfigError> {
+    let mut known = prelude()?;
+    known.extend(interfaces(
+        frontend,
+        Path::new("the frontend's interfaces"),
+    )?);
+    config_importing(text, path, &known, &mut Vec::new())
 }
 
 /// Parses `text`, read from `path`, which the files in `importing` import,
-/// each the one before it.
+/// each the one before it, with the interfaces `known` to all of them.
 fn config_importing(
     text: &str,
     path: &Path,
+    known: &IndexMap<String, Arc<Interface>>,
     importing: &mut Vec<PathBuf>,
 ) -> Result<Config, ConfigError> {
     let source = Source { path, text };
@@ -115,7 +122,7 @@ fn config_importing(
             ));
         }
     }
-    harness(source, &doc, prelude()?, importing)
+    harness(source, &doc, known.clone(), importing)
 }
 
 /// Parses `doc`, the harness `source` describes, which may use `interfaces`.
@@ -126,7 +133,7 @@ fn harness(
     importing: &mut Vec<PathBuf>,
 ) -> Result<Config, ConfigError> {
     let path = source.path;
-    let builtin = interfaces.len();
+    let known = interfaces.clone();
     // Interfaces come first, so a profile can use one defined below it.
     for node in doc.nodes() {
         if node.name().value() != "interface" {
@@ -143,7 +150,7 @@ fn harness(
             ));
         }
         match interfaces.get_index_of(&interface.name) {
-            Some(index) if index < builtin => {
+            Some(index) if index < known.len() => {
                 return Err(source.error(
                     node,
                     format!(
@@ -217,7 +224,7 @@ fn harness(
             )
         })?;
         importing.push(path.canonicalize().unwrap_or_else(|_| path.to_owned()));
-        let module = config_importing(&text, &file, importing);
+        let module = config_importing(&text, &file, &known, importing);
         importing.pop();
         let module = module?;
         let mut world = World::default();

@@ -18,8 +18,8 @@ instance code {
 }
 
 // What makes the instances that act on a machine (with a `ReadFs`, `WriteFs`,
-// `Command`, `Shell` or `Neovim` profile): here, this one, as you. `ivsrv
-// tools` serves its files, commands and Neovim, and comes with ivcli; `cargo
+// `Command` or `Shell` profile): here, this one, as you. `ivsrv tools` serves
+// its files and commands, and comes with ivcli; `cargo
 // install --path apps/ivsrv` puts a checkout's on your PATH. Another factory
 // may make some of them somewhere else, by name or by world; see
 // docs/runner-kdl.md.
@@ -137,7 +137,7 @@ provider main {
 // the harness's. They're written as iv.kdl's are, with worlds and instances of
 // their own (an `instance` naming a world declares one; its children configure
 // it), and agents that name this file's providers. Each may use the prelude's
-// interfaces and the TUI's, `Voice` and `Refine`
+// interfaces and the TUI's, such as `Voice` and `Refine`
 // (crates/ivtui/src/tui.kdl). An `input` gets the instance of that name. A
 // trigger or an intercept calls one by address, `patch:<name>[/<hook>]`; one
 // the image exports is `./<profile>[/<hook>]`. Middleware and factories cover
