@@ -477,8 +477,7 @@ pub(crate) fn runner(text: &str, path: &Path, frontend: &str) -> Result<RunnerCo
                     node,
                     format!(
                         "a factory has a name now, and says what it makes: in place of `world \
-                         \"{name}\"`, write `factory <name> {{ …; makes world=\"{name}\" }}`, or \
-                         `factory <name> \"local\" {{ … }}` for the `local` one"
+                         \"{name}\"`, write `factory <name> {{ command …; makes world=\"{name}\" }}`"
                     ),
                 ));
             }
@@ -521,8 +520,8 @@ pub(crate) fn runner(text: &str, path: &Path, frontend: &str) -> Result<RunnerCo
         return Err(ConfigError::Parse {
             path: path.to_owned(),
             message: format!(
-                "factory `{name}` makes nothing: give it a `makes \"<instance>\"` or `makes \
-                 world=\"<World>\"`, or choose it with an `intercept caller=\"factory\"`"
+                "factory `{name}` makes nothing: give it a `makes \"<instance>\"`, `makes \
+                 world=\"<World>\"` or `makes \"*\"`, or choose it with an `intercept caller=\"factory\"`"
             ),
         });
     }
@@ -563,21 +562,11 @@ pub(crate) struct RunnerInstances {
 /// A runner's `factory` node.
 #[derive(Clone, Debug)]
 pub(crate) struct RunnerFactory {
-    pub(crate) spec: FactorySpec,
+    /// The MCP server implementing the prelude's `Factory` interface.
+    pub(crate) server: Transport,
     /// The most of its instances alive at once.
     pub(crate) max: Option<usize>,
     pub(crate) makes: Vec<Makes>,
-}
-
-/// The built-in `local` factory, or an MCP server implementing the prelude's
-/// `Factory` interface.
-#[derive(Clone, Debug)]
-pub(crate) enum FactorySpec {
-    /// Directories on the host, copies of `seed` (relative to the root).
-    Local {
-        seed: Option<PathBuf>,
-    },
-    Remote(Transport),
 }
 
 /// A runner's `instance` node: its profiles' config nodes and the MCP
@@ -1805,22 +1794,27 @@ impl Source<'_> {
 // MARK: Instances
 
 impl Source<'_> {
-    /// Parses `factory <name> ["local"] { …; max N; makes … }`: `seed
-    /// "<dir>"` for the `local` one, or `command …` or `mcp "<url>"` for an
-    /// MCP server implementing the `Factory` interface.
+    /// Parses `factory <name> { …; max N; makes … }`: `command …` or `mcp
+    /// "<url>"` for an MCP server implementing the `Factory` interface.
     fn factory(&self, node: &KdlNode, name: &str) -> Result<RunnerFactory, ConfigError> {
         let owner = format!("factory `{name}`");
         let (args, _) = self.entries(node, &[])?;
-        let local = match args[1..] {
-            [] => false,
-            [kind] if kind.as_string() == Some("local") => true,
-            _ => {
+        match args[1..] {
+            [] => {}
+            // Until there was `ivsrv tools`, one was built in.
+            [kind] if kind.as_string() == Some("local") => {
                 return Err(self.error(
                     node,
-                    format!("{owner}: only \"local\" goes after a factory's name"),
+                    format!(
+                        "{owner}: \"local\" is a command now: `command \"ivsrv\" \"tools\" \
+                         \"--copy\" \"<seed>\"`"
+                    ),
                 ));
             }
-        };
+            _ => {
+                return Err(self.error(node, format!("{owner}: nothing goes after its name")));
+            }
+        }
         let mut makes = Vec::new();
         for child in node
             .iter_children()
@@ -1840,44 +1834,29 @@ impl Source<'_> {
                     })
             })
             .transpose()?;
-        let only = |keys: &[&str], what: &str| {
-            let mut children = node.iter_children();
-            match children.find(|child| !keys.contains(&child.name().value())) {
-                Some(child) => {
-                    let key = child.name().value();
-                    Err(self.error(child, format!("{owner}: {what} doesn't take `{key}`")))
-                }
-                None => Ok(()),
-            }
-        };
-        let spec = if local {
-            only(&["seed", "max", "makes"], "a `local` factory")?;
-            let seed = self.child(node, "seed")?;
-            FactorySpec::Local {
-                seed: seed
-                    .map(|seed| self.string(seed).map(PathBuf::from))
-                    .transpose()?,
-            }
-        } else {
-            let known = ["command", "env", "mcp", "auth", "max", "makes"];
-            only(&known, "a factory that isn't `local`")?;
-            let mut server = node.clone();
-            if let Some(children) = server.children_mut() {
-                let ours = |child: &KdlNode| matches!(child.name().value(), "max" | "makes");
-                children.nodes_mut().retain(|child| !ours(child));
-            }
-            FactorySpec::Remote(self.server(&server, &owner)?)
-        };
-        Ok(RunnerFactory { spec, max, makes })
+        let known = ["command", "env", "mcp", "auth", "max", "makes"];
+        let mut children = node.iter_children();
+        if let Some(child) = children.find(|child| !known.contains(&child.name().value())) {
+            let key = child.name().value();
+            return Err(self.error(child, format!("{owner} doesn't take `{key}`")));
+        }
+        let mut server = node.clone();
+        if let Some(children) = server.children_mut() {
+            let ours = |child: &KdlNode| matches!(child.name().value(), "max" | "makes");
+            children.nodes_mut().retain(|child| !ours(child));
+        }
+        let server = self.server(&server, &owner)?;
+        Ok(RunnerFactory { server, max, makes })
     }
 
-    /// Parses `makes "<instance>"` or `makes world="<World>"`.
+    /// Parses `makes "<instance>"`, `makes world="<World>"`, or `makes "*"`.
     fn makes(&self, node: &KdlNode, owner: &str) -> Result<Makes, ConfigError> {
         let (args, props) = self.entries(node, &["world"])?;
         let makes = match (args.as_slice(), props.get("world")) {
-            ([name], None) => name
-                .as_string()
-                .map(|name| Makes::Instance(name.to_owned())),
+            ([name], None) => name.as_string().map(|name| match name {
+                "*" => Makes::Everything,
+                name => Makes::Instance(name.to_owned()),
+            }),
             ([], Some(world)) => world
                 .as_string()
                 .map(|world| Makes::World(world.to_owned())),
@@ -1886,7 +1865,7 @@ impl Source<'_> {
         makes.ok_or_else(|| {
             self.error(
                 node,
-                format!("{owner}: `makes` takes an instance's name, or `world=`"),
+                format!("{owner}: `makes` takes an instance's name, `world=`, or `\"*\"`"),
             )
         })
     }

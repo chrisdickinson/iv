@@ -135,13 +135,16 @@ the answer follows the arrow.
 - [x] Factory interface in the prelude: `request`, `ready`, `dispose`
 - [x] Where an instance is declared says who owns it, replacing `scope=` (#32): in a patch, minted per entry into it; at the top level, per instance of the exported world; `input`, passed by the instantiator (the TUI and `ivcli` pass the runner's own)
 - [x] Bind instances on `Frame`: tools resolve their instance when called, through the calling frame (`Resolve`); jobs inherit the frame, so they share its patch entry's instances
-- [x] Runner `factory <name> { …; max N; makes … }` (#55): the built-in `local` factory (a seed copied per instance, profiles on the host rooted there) or an MCP server implementing `Factory`, for the instances it selects by name or world; `max` makes a use wait
+- [x] Runner `factory <name> { …; max N; makes … }` (#55): an MCP server implementing `Factory`, for the instances it selects by name or world; `max` makes a use wait
   - [x] Middleware chooses among them: a runner's patch continues `request` with another (`next vms { factory "vms"; … }`, or `next({ factory: vms })` in a script, from `iv:factories`)
   - [ ] When a factory is full: a use waits forever, even if what it waits for is waiting on it
   - [ ] Link refuses a factory that's itself instanced by a factory, and a non-deterministic `dispose` (an agent)
-- [x] Route a minted instance's calls through its factory's connection, by signed instance id (#49), replacing the servers `ready` returned; built-in profiles run in the box under `ivcli serve`
+- [x] Route a minted instance's calls through its factory's connection, by signed instance id (#49), replacing the servers `ready` returned; built-in profiles run in the box under `ivsrv tools`
   - [ ] Attach with `Scope::Instance(id)`, and OAuth grants per instance
-  - [ ] Stream a routed call's output, so a background job's progress shows before it ends
+  - [x] Stream a routed call's output over stdio, so a background job's progress shows before it ends
+  - [ ] Stream it over HTTP too, e.g. from `iv-microvm`
+- [x] Make instances explicit (#60): the runner's machine is a factory (`ivsrv tools`), inputs are passed, and export instances share nothing else
+  - [ ] Run the harness as a server (`ivsrv`), whose clients lend and are lent instances
 - [ ] Back instances with AWS Lambda MicroVMs (#49): `apps/iv-microvm`, `examples/microvm`
   - [ ] Run it on AWS, and compare a clean and an incremental build with the laptop's
   - [ ] Getting work out of a VM: it returns a diff, and the host pushes, so no VM holds git credentials

@@ -27,6 +27,9 @@ pub struct ExportWorld {
     profiles: IndexMap<String, Arc<Patch>>,
     capabilities: IndexMap<String, IndexSet<Capability>>,
     agents: Arc<Agents>,
+    /// The runner's own patches, for the image the runner links. Each
+    /// instance of this world gets an instance of them beside it.
+    runner: Option<Arc<ExportWorld>>,
 }
 
 impl ExportWorld {
@@ -34,12 +37,20 @@ impl ExportWorld {
         profiles: IndexMap<String, Arc<Patch>>,
         capabilities: IndexMap<String, IndexSet<Capability>>,
         agents: Arc<Agents>,
+        runner: Option<Arc<ExportWorld>>,
     ) -> Self {
         Self {
             profiles,
             capabilities,
             agents,
+            runner,
         }
+    }
+
+    /// The runner's own patches, each a profile by its name, if it declares
+    /// any.
+    pub fn runner(&self) -> Option<&Arc<ExportWorld>> {
+        self.runner.as_ref()
     }
 
     /// Each profile's patch, by profile name, in export order.
@@ -72,7 +83,7 @@ impl ExportWorld {
     }
 
     /// Returns a new instance for input `name`, minted when first used, to
-    /// pass to [`ExportWorld::instantiate_with`]; whoever holds it owns it.
+    /// pass to [`ExportWorld::instantiate`]; whoever holds it owns it.
     pub fn mint(&self, name: &str) -> anyhow::Result<Arc<Mint>> {
         Mint::unowned(self.agents.minting()?, name)
     }
@@ -82,37 +93,21 @@ impl ExportWorld {
         std::ptr::eq(&*self.agents, agents)
     }
 
-    /// Lets go of the instances calls outside an export instance use, and
-    /// waits until every instance whose owner is gone is disposed.
+    /// Waits until every instance is disposed, once its owner let go of it.
     pub(crate) async fn close(&self) {
         self.agents.close().await;
     }
 
-    /// Mints an instance of the world, whose calls `harness` runs, passing
-    /// it the runtime's own instance for each input: inputs shared by every
-    /// instance of the world.
-    pub fn instantiate(self: &Arc<Self>, harness: &HarnessHandle) -> Arc<ExportInstance> {
-        let inputs = match self.agents.detached() {
-            Ok(detached) => self
-                .inputs()
-                .into_iter()
-                .filter_map(|(name, _)| Some((name.to_owned(), detached.get(name).ok()?)))
-                .collect(),
-            Err(_) => IndexMap::new(),
-        };
-        self.instantiate_with(harness, inputs)
-            .expect("the runtime's own instances are the world's inputs")
-    }
-
     /// Mints an instance of the world, as an importer's instance of it,
     /// passing it `inputs`, which the image's build checked. `importer` is
-    /// the export instance it's made in.
+    /// the export instance it's made in. The runner's own patches get an
+    /// instance made in this one.
     pub(crate) fn instantiate_passing(
         self: &Arc<Self>,
         id: InstanceId,
         harness: &HarnessHandle,
         inputs: Slots,
-        importer: Option<Arc<ExportInstance>>,
+        importer: Option<Weak<ExportInstance>>,
     ) -> Arc<ExportInstance> {
         Arc::new_cyclic(|this| {
             let live = Live::default();
@@ -120,22 +115,28 @@ impl ExportWorld {
                 let home = Some(this.clone());
                 Mints::new(minting.clone(), home, Slots::new(), live.clone())
             });
+            let runner = self.runner.as_ref().map(|runner| {
+                let importer = Some(this.clone());
+                runner.instantiate_passing(InstanceId::generate(), harness, Slots::new(), importer)
+            });
             ExportInstance {
                 id,
                 world: self.clone(),
                 harness: harness.clone(),
                 mints: Mutex::new(mints),
                 live,
-                inputs,
-                importer: importer.as_ref().map(Arc::downgrade),
+                inputs: Mutex::new(inputs),
+                importer,
+                runner: Mutex::new(runner),
                 state: Mutex::default(),
             }
         })
     }
 
     /// Mints an instance of the world, whose calls `harness` runs, passing
-    /// it `inputs`: an instance for each of its inputs, by name.
-    pub fn instantiate_with(
+    /// it `inputs`: an instance for each of its inputs, by name. Instances of
+    /// the world share only what's passed to both.
+    pub fn instantiate(
         self: &Arc<Self>,
         harness: &HarnessHandle,
         inputs: IndexMap<String, Arc<Mint>>,
@@ -202,9 +203,13 @@ pub struct ExportInstance {
     /// Counts the instances minted in it until they're disposed.
     live: Live,
     /// The instances passed in; what it's attached to among them, if anything.
-    inputs: Slots,
-    /// The export instance it was made in, if it's one of a module.
+    inputs: Mutex<Slots>,
+    /// The export instance it was made in, if it's one of a module or of the
+    /// runner's own patches.
     importer: Option<Weak<ExportInstance>>,
+    /// The instance of the runner's own patches beside it, which triggers
+    /// call, and the middleware around its calls. Gone once it's closed.
+    runner: Mutex<Option<Arc<ExportInstance>>>,
     state: Mutex<State>,
 }
 
@@ -213,6 +218,12 @@ struct State {
     disposed: bool,
     /// The Root Frames running under the instance.
     running: HashSet<RecordId>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl std::fmt::Debug for ExportInstance {
@@ -234,9 +245,7 @@ impl ExportInstance {
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        lock(&self.state)
     }
 
     /// Calls `hook` of profile `profile`'s patch, under a frame bound to
@@ -253,7 +262,14 @@ impl ExportInstance {
             .profiles
             .get(profile)
             .ok_or_else(|| ExportError::UnknownProfile(profile.to_owned()))?;
-        if self.disposed() {
+        // The runner's patches take no calls once what they're beside is
+        // disposed, though the middleware around its disposals still runs.
+        let orphaned = |importer: &Weak<ExportInstance>| {
+            importer
+                .upgrade()
+                .is_none_or(|importer| importer.disposed())
+        };
+        if self.disposed() || self.importer.as_ref().is_some_and(orphaned) {
             return Err(ExportError::Disposed(self.id));
         }
         let slots = self
@@ -304,7 +320,7 @@ impl ExportInstance {
     /// Returns the instance the image calls `name`: one passed in, or its
     /// own.
     pub(crate) fn instance(&self, name: &str) -> anyhow::Result<Handle> {
-        if let Some(passed) = self.inputs.get(name) {
+        if let Some(passed) = lock(&self.inputs).get(name) {
             return Ok(passed.clone());
         }
         let spec = self.world.agents.minting()?.instances.get(name);
@@ -314,8 +330,21 @@ impl ExportInstance {
         Ok(self.mints()?.get(name)?.into())
     }
 
-    /// The export instance it was made in, if it's one of a module, while
-    /// that lasts.
+    /// The instance of the runner's own patches beside it, or beside the one
+    /// that imported it, until that's closed.
+    pub fn runner(&self) -> Option<Arc<ExportInstance>> {
+        let own = lock(&self.runner).clone();
+        // The runner's patches' own importer has it beside it.
+        let importers = || {
+            self.importer()?
+                .runner()
+                .filter(|runner| runner.id != self.id)
+        };
+        own.or_else(importers)
+    }
+
+    /// The export instance it was made in, if it's one of a module or of the
+    /// runner's own patches, while that lasts.
     pub(crate) fn importer(&self) -> Option<Arc<ExportInstance>> {
         self.importer.as_ref()?.upgrade()
     }
@@ -324,30 +353,46 @@ impl ExportInstance {
         &self.live
     }
 
-    /// Disposes the instance and waits until every instance minted in it is
-    /// disposed too.
+    /// Disposes the instance, waits until every instance minted in it is
+    /// disposed too, then lets go of those it was passed, and of the runner's
+    /// patches' instance: the middleware around those disposals used it.
     pub async fn close(&self) {
         self.dispose();
         self.live.ended().await;
+        // Dropped outside the locks.
+        let inputs = std::mem::take(&mut *lock(&self.inputs));
+        drop(inputs);
+        let runner = lock(&self.runner).take();
+        drop(runner);
     }
 
-    /// Cancels everything running under the instance and refuses new
-    /// calls. Disposing twice does nothing more.
+    /// Cancels everything running under the instance, and what triggers
+    /// started beside it, and refuses new calls. Disposing twice does nothing
+    /// more.
     pub fn dispose(&self) {
-        let running: Vec<RecordId> = {
+        {
             let mut state = self.state();
             if state.disposed {
                 return;
             }
             state.disposed = true;
-            state.running.iter().copied().collect()
-        };
+        }
         // Its instances are disposed once nothing running holds them.
-        drop(self.mints.lock().unwrap_or_else(|p| p.into_inner()).take());
+        drop(lock(&self.mints).take());
+        self.cancel_running();
+        // Not disposed: middleware around the disposals runs in it.
+        let runner = lock(&self.runner).clone();
+        if let Some(runner) = runner {
+            runner.cancel_running();
+        }
+        tracing::debug!(instance = %self.id, "disposed the exported world");
+    }
+
+    fn cancel_running(&self) {
+        let running: Vec<RecordId> = self.state().running.iter().copied().collect();
         for root in running {
             self.harness.cancel(root);
         }
-        tracing::debug!(instance = %self.id, "disposed the exported world");
     }
 
     /// Whether the instance is disposed.
@@ -375,9 +420,7 @@ impl ExportInstance {
 
     /// The image's own instances, until it's disposed.
     fn mints(&self) -> anyhow::Result<Arc<Mints>> {
-        self.mints
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+        lock(&self.mints)
             .clone()
             .ok_or_else(|| anyhow::anyhow!(ExportError::Disposed(self.id)))
     }
@@ -500,7 +543,7 @@ mod tests {
                 .map(|(name, run)| (name.to_owned(), patch(name, run)))
                 .collect();
         agents.fill(profiles.clone());
-        Arc::new(ExportWorld::new(profiles, IndexMap::new(), agents))
+        Arc::new(ExportWorld::new(profiles, IndexMap::new(), agents, None))
     }
 
     async fn returned(call: ExportCall) -> Value {
@@ -514,7 +557,10 @@ mod tests {
     async fn test_calls_run_under_a_frame_bound_to_the_instance() {
         let harness = ivcore::spawn(None);
         let world = world();
-        let (a, b) = (world.instantiate(&harness), world.instantiate(&harness));
+        let (a, b) = (
+            world.instantiate(&harness, IndexMap::new()).unwrap(),
+            world.instantiate(&harness, IndexMap::new()).unwrap(),
+        );
         assert_ne!(a.id(), b.id());
         let options = CallOptions::default;
         let direct = a.call("who", "start", json!(null), options()).unwrap();
@@ -539,7 +585,7 @@ mod tests {
     #[tokio::test]
     async fn test_disposing_cancels_what_runs_under_the_instance() {
         let harness = ivcore::spawn(None);
-        let export = world().instantiate(&harness);
+        let export = world().instantiate(&harness, IndexMap::new()).unwrap();
         let call = export
             .call("outer", "start", json!("wait"), CallOptions::default())
             .unwrap();

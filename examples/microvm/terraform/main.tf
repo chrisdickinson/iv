@@ -140,7 +140,7 @@ resource "awscc_lambda_microvm_image" "workspace" {
   cpu_configurations = [{ architecture = "ARM_64" }]
   resources          = [{ minimum_memory_in_mi_b = var.memory_mib }]
 
-  # `ivcli serve` answers `ready` once it's listening, so the snapshot has it
+  # `ivsrv tools` answers `ready` once it's listening, so the snapshot has it
   # running. It answers `validate` when `--warm` in the Dockerfile finishes.
   hooks = {
     port = 8080

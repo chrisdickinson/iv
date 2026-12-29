@@ -30,7 +30,7 @@ use ivcore::{
 };
 use ivllm::ToolDefinition;
 use serde_json::{Value, json};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{Notify, oneshot, watch};
 
 use crate::agent::START;
 use crate::call::SUCCESS;
@@ -48,17 +48,43 @@ pub fn output() -> Option<Arc<Output>> {
     OUTPUT.try_with(Arc::clone).ok()
 }
 
+/// Runs `call` with `sink` as its output sink: a call made for a job that runs
+/// in another process.
+pub(crate) async fn capture<T>(sink: Arc<Output>, call: impl Future<Output = T>) -> T {
+    OUTPUT.scope(sink, call).await
+}
+
 /// What a job has written so far.
 // TODO: spill to `$IV_STATE_DIR/jobs/<id>.log` past a threshold, so a dev
 // server's output doesn't grow without bound in memory.
 #[derive(Debug, Default)]
 pub struct Output {
     bytes: Mutex<Vec<u8>>,
+    written: Notify,
 }
 
 impl Output {
     pub fn write(&self, bytes: &[u8]) {
         self.lock().extend_from_slice(bytes);
+        self.written.notify_one();
+    }
+
+    /// Waits until there's been a write since the last wait.
+    pub(crate) async fn written(&self) {
+        self.written.notified().await;
+    }
+
+    /// Returns what was written from `offset` on, as text, moving `offset`
+    /// past it. A character written only in part is left for later.
+    pub(crate) fn advance(&self, offset: &mut usize) -> String {
+        let bytes = self.lock();
+        let rest = &bytes[(*offset).min(bytes.len())..];
+        let end = match std::str::from_utf8(rest) {
+            Err(error) if error.error_len().is_none() => error.valid_up_to(),
+            _ => rest.len(),
+        };
+        *offset += end;
+        String::from_utf8_lossy(&rest[..end]).into_owned()
     }
 
     pub fn len(&self) -> usize {

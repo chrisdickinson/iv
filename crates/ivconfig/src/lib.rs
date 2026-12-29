@@ -36,10 +36,10 @@ use ivagent::mcp::{McpServer, Transport};
 use ivagent::{
     Address, AddressError, AgentSpec, CALL, CallArgs, Capability, Deployment, Depth,
     FactoryBinding, Image, ImageAttachment, ImageInstance, ImageProfile, ImageWorld, Implementer,
-    InstanceConfig, InstanceFactory, InstanceOwner, Interface, LinkFailure, LocalFactory, NEXT,
-    NextArgs, OBJECT, ObjectArgs, PATCH_INTERFACE, PatchBinding, ProfileSpec, ProviderBinding,
-    ProviderPath, Registry, RemoteFactory, Rename, RunnerImage, Runtime, SCRIPT, START, ScriptArgs,
-    Services, Slot, Text, Trigger, TriggerError, TriggerSpec,
+    InstanceConfig, InstanceOwner, Interface, LinkFailure, NEXT, NextArgs, OBJECT, ObjectArgs,
+    PATCH_INTERFACE, PatchBinding, ProfileSpec, ProviderBinding, ProviderPath, Registry,
+    RemoteFactory, Rename, RunnerImage, Runtime, SCRIPT, START, ScriptArgs, Services, Slot, Text,
+    Trigger, TriggerError, TriggerSpec,
 };
 use ivcore::{Edge, IntrinsicRef, NodeSpec, PatchSpec, Schema};
 use ivllm::{
@@ -542,26 +542,17 @@ impl RunnerConfig {
         })?)
     }
 
-    /// Returns the runner's factories, by name: a `local` one makes
-    /// directories under `$IV_STATE_DIR/instances`.
+    /// Returns the runner's factories, by name, each an MCP server.
     pub fn factories(&self) -> IndexMap<String, FactoryBinding> {
         self.factories
             .iter()
             .map(|(name, spec)| {
-                let factory: Arc<dyn InstanceFactory> = match &spec.spec {
-                    parse::FactorySpec::Local { seed } => Arc::new(LocalFactory {
-                        seed: seed.as_ref().map(|seed| self.root.join(seed)),
-                        dir: ivagent::mcp::oauth::state_dir().join("instances"),
-                    }),
-                    parse::FactorySpec::Remote(transport) => {
-                        let mut transport = transport.clone();
-                        if let Transport::Stdio { dir, .. } = &mut transport {
-                            self.root.clone_into(dir);
-                        }
-                        let server = McpServer::new(transport).with_browser(self.browser.clone());
-                        Arc::new(RemoteFactory::new(Arc::new(server)))
-                    }
-                };
+                let mut transport = spec.server.clone();
+                if let Transport::Stdio { dir, .. } = &mut transport {
+                    self.root.clone_into(dir);
+                }
+                let server = McpServer::new(transport).with_browser(self.browser.clone());
+                let factory = Arc::new(RemoteFactory::new(Arc::new(server)));
                 let binding = FactoryBinding::new(factory, spec.max, spec.makes.clone());
                 (name.clone(), binding)
             })
@@ -3323,13 +3314,13 @@ patch refine {
         let names = |world: &ivagent::ExportWorld| world.profiles().keys().cloned().collect();
         let (image, own): (Vec<_>, Vec<_>) = (
             names(&runtime.exports),
-            names(runtime.runner.as_ref().unwrap()),
+            names(runtime.exports.runner().unwrap()),
         );
         assert_eq!(
             (image, own),
             (vec!["ask".into()], vec!["voice".into(), "refine".into()])
         );
-        assert!(run_own("").unwrap().0.runner.is_none());
+        assert!(run_own("").unwrap().0.exports.runner().is_none());
     }
 
     #[test]
@@ -3448,7 +3439,7 @@ patch refine {
     #[test]
     fn test_a_runners_script_imports_factories_it_has() {
         let factories = "factory vms {\n    command \"x\"\n    makes \"a\"\n}\n\
-                         factory here \"local\" {\n    makes \"b\"\n}\n";
+                         factory here {\n    command \"y\"\n    makes \"b\"\n}\n";
         let parse = |factories: &str, name: &str| {
             let text = format!("{factories}{}", choosing_script(name));
             RunnerConfig::parse(&text, Path::new("runner.kdl"))
@@ -3459,7 +3450,7 @@ patch refine {
         let error = parse(factories, "vms, vmz").unwrap_err();
         assert!(
             error.contains(
-                "line 13: patch `p` imports `vmz` from `iv:factories`, but the runner has `vms`, \
+                "line 14: patch `p` imports `vmz` from `iv:factories`, but the runner has `vms`, \
                  `here`"
             ),
             "{error}"
@@ -3654,11 +3645,12 @@ provider main {
     fn test_runner_factories_say_what_they_make() {
         let runner = RunnerConfig::parse(
             r#"
-factory here "local" {
-    seed "seed"
+factory here {
+    command "ivsrv" "tools"
     max 2
     makes "own"
     makes world="box"
+    makes "*"
 }
 factory vms {
     command "make-vm" "--fast"
@@ -3672,23 +3664,23 @@ middleware {
         )
         .unwrap();
         let here = &runner.factories["here"];
-        assert!(matches!(
-            &here.spec,
-            crate::parse::FactorySpec::Local { seed: Some(seed) } if seed == Path::new("seed")
-        ));
         assert_eq!(here.max, Some(2));
         assert_eq!(
             here.makes,
-            [Makes::Instance("own".into()), Makes::World("box".into())]
+            [
+                Makes::Instance("own".into()),
+                Makes::World("box".into()),
+                Makes::Everything
+            ]
         );
         assert!(matches!(
-            &runner.factories["vms"].spec,
-            crate::parse::FactorySpec::Remote(Transport::Stdio { command, args, env, .. })
+            &runner.factories["vms"].server,
+            Transport::Stdio { command, args, env, .. }
                 if command == "make-vm" && args == &["--fast"] && env["KEY"] == "value"
         ));
         let factories = runner.factories();
         let describe = |name: &str| factories[name].factory.describe();
-        assert_eq!(describe("here"), "local copies of deploy/seed");
+        assert_eq!(describe("here"), "mcp `ivsrv`");
     }
 
     #[test]
@@ -3697,21 +3689,21 @@ middleware {
             (
                 "world box {\n    factory \"local\"\n}\n",
                 "line 1: a factory has a name now, and says what it makes: in place of `world \
-                 \"box\"`, write `factory <name> { …; makes world=\"box\" }`, or `factory <name> \
-                 \"local\" { … }` for the `local` one",
+                 \"box\"`, write `factory <name> { command …; makes world=\"box\" }`",
             ),
             (
-                "factory here \"local\" {\n    makes \"a\"\n    max 0\n}\n",
+                "factory here {\n    makes \"a\"\n    max 0\n}\n",
                 "line 3: factory `here`: `max` is a positive integer",
             ),
             (
-                "factory here \"local\"\n",
-                "factory `here` makes nothing: give it a `makes \"<instance>\"` or `makes \
-                 world=\"<World>\"`, or choose it with an `intercept caller=\"factory\"`",
+                "factory here {\n    command \"x\"\n}\n",
+                "factory `here` makes nothing: give it a `makes \"<instance>\"`, `makes \
+                 world=\"<World>\"` or `makes \"*\"`, or choose it with an `intercept caller=\"factory\"`",
             ),
             (
-                "factory here \"local\" {\n    command \"x\"\n    makes \"a\"\n}\n",
-                "line 2: factory `here`: a `local` factory doesn't take `command`",
+                "factory here \"local\" {\n    seed \"x\"\n    makes \"a\"\n}\n",
+                "line 1: factory `here`: \"local\" is a command now: `command \"ivsrv\" \
+                 \"tools\" \"--copy\" \"<seed>\"`",
             ),
             (
                 "factory vms {\n    makes \"a\"\n}\n",
@@ -3719,14 +3711,14 @@ middleware {
             ),
             (
                 "factory vms {\n    seed \"x\"\n    makes \"a\"\n}\n",
-                "line 2: factory `vms`: a factory that isn't `local` doesn't take `seed`",
+                "line 2: factory `vms` doesn't take `seed`",
             ),
             (
                 "factory vms {\n    command \"x\"\n    makes \"a\" world=\"b\"\n}\n",
-                "line 3: factory `vms`: `makes` takes an instance's name, or `world=`",
+                "line 3: factory `vms`: `makes` takes an instance's name, `world=`, or `\"*\"`",
             ),
             (
-                "factory a \"local\" { makes \"x\"; }\nfactory a \"local\" { makes \"y\"; }\n",
+                "factory a { command \"c\"; makes \"x\"; }\nfactory a { command \"c\"; makes \"y\"; }\n",
                 "line 2: factory `a` is defined twice",
             ),
         ] {

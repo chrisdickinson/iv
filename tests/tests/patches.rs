@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
-use iv_tests::{ScriptedProvider, scratch};
+use iv_tests::{ScriptedProvider, host, scratch};
 use ivagent::{
     Capability, Deployment, MemoryStore, ProviderBinding, ProviderPath, Registry, Runtime, Services,
 };
@@ -134,7 +134,7 @@ fn link(source: &str, root: &Path, provider: Arc<ScriptedProvider>) -> Runtime {
             services: &services,
             providers: &providers,
             instances: &IndexMap::new(),
-            factories: &IndexMap::new(),
+            factories: &host(root),
             runner: None,
             root,
         })
@@ -142,7 +142,9 @@ fn link(source: &str, root: &Path, provider: Arc<ScriptedProvider>) -> Runtime {
 }
 
 async fn run(runtime: &Runtime, input: Value) -> CallOutcome {
-    let export = runtime.instantiate(&ivcore::spawn(None));
+    let export = runtime
+        .instantiate(&ivcore::spawn(None), IndexMap::new())
+        .unwrap();
     export
         .call("review", "start", input, CallOptions::default())
         .unwrap()
@@ -217,8 +219,8 @@ async fn test_an_agent_takes_what_a_wait_joined() {
     );
 }
 
-#[test]
-fn test_patch_edges_are_type_checked_when_linked() {
+#[tokio::test]
+async fn test_patch_edges_are_type_checked_when_linked() {
     // `read_file` returns a string; `{{content}}` needs an object.
     let text = HARNESS.replace("{{.}}", "{{content}}");
     let config = Config::parse(&text, Path::new("iv.kdl")).unwrap();
@@ -244,7 +246,7 @@ fn test_patch_edges_are_type_checked_when_linked() {
             services: &services,
             providers: &providers,
             instances: &IndexMap::new(),
-            factories: &IndexMap::new(),
+            factories: &host("."),
             runner: None,
             root: Path::new("."),
         })

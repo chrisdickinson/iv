@@ -301,7 +301,8 @@ interface History {
 // container, a cloud machine, or a clone of a directory. The harness calls
 // it; models don't see it. It declares no `config`, so each implementation
 // takes its own (an image, a region, limits). A runner's `factory`
-// says which instances it makes; one that none makes is the host.
+// says which instances it makes. `ivsrv tools` implements it for the machine
+// it runs on.
 //
 // The harness mints `instance` before `request` (and will record it, so a
 // crash between the two leaves something `dispose` can find): an
@@ -311,8 +312,10 @@ interface History {
 // The server that implements it also serves the instances' own tools, on the
 // harness's one connection to it. A `tools/list` or `tools/call` whose `_meta`
 // has `iv/instance` is for that instance, not the factory: `iv/handle` is what
-// `request` returned for it, and `iv/profile`, `iv/interface` and `iv/binding`
-// say which of its profiles.
+// `request` returned for it, and `iv/profile`, `iv/interface`, `iv/binding`
+// and `iv/config` say which of its profiles, and how the image and the runner
+// configure it. Only profiles that need a machine are asked for: `Time` isn't,
+// nor is one the runner implements with an MCP server.
 //
 // A lifecycle (below) decorates what a factory makes.
 interface Factory {

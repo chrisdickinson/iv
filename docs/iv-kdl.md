@@ -137,8 +137,7 @@ lives. At the top level, one per instance of the image's
 [`export`](#export), disposed with it. In a patch
 ([`patch instance`](#patch-instance)), one per entry into the patch. As an
 [`input`](#input), whichever one the instantiator passes. runner.kdl's
-[`factory`](runner-kdl.md#factory) says what makes it; without one, it's the
-runner's host.
+[`factory`](runner-kdl.md#factory) says what makes it, if it needs a machine.
 
 ```kdl
 instance scratch "Sandbox"

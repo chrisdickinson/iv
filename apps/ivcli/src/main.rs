@@ -1,6 +1,5 @@
 //! The iv command line.
 
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,7 +20,6 @@ use ivstore::PgStore;
 use tokio::sync::broadcast;
 
 mod nvim;
-mod serve;
 
 /// How long an exit waits for instances to be cleaned up.
 const CLOSING: Duration = Duration::from_secs(30);
@@ -117,24 +115,6 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Serves the built-in tools of a directory (`ReadFs`, `WriteFs`,
-    /// `Command`, `Shell`) over MCP, from inside a VM a factory made. It
-    /// takes no harness or runner. Whoever can reach it can run anything.
-    Serve {
-        /// The directory the tools work in.
-        #[arg(long, default_value = ".")]
-        root: PathBuf,
-        /// Serves streamable HTTP at `/mcp` on this address, rather than
-        /// stdio, e.g. `0.0.0.0:8080`.
-        #[arg(long)]
-        listen: Option<SocketAddr>,
-        /// Runs this with `sh` in `--root` when AWS validates a new MicroVM
-        /// image, which it does in a VM of its own. AWS then has what the
-        /// command read at hand when a VM starts, rather than fetching it on
-        /// first use. The image fails to build if the command does.
-        #[arg(long, requires = "listen")]
-        warm: Option<String>,
-    },
 }
 
 #[tokio::main]
@@ -160,9 +140,6 @@ async fn main() -> anyhow::Result<()> {
     });
     if matches!(command, Command::Tui { .. }) && !cli.no_nvim {
         nvim::exec();
-    }
-    if let Command::Serve { root, listen, warm } = command {
-        return serve::run(root, listen, warm).await;
     }
     // Before building, since the source may not build until the interface
     // is there.
@@ -244,10 +221,7 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(image = %runtime.image, "linked");
 
     match command {
-        Command::Build { .. }
-        | Command::Login { .. }
-        | Command::Import { .. }
-        | Command::Serve { .. } => {
+        Command::Build { .. } | Command::Login { .. } | Command::Import { .. } => {
             unreachable!("handled before connecting")
         }
         Command::Tui { profile: patch } => {
@@ -258,23 +232,19 @@ async fn main() -> anyhow::Result<()> {
                 "the image exports no profile `{patch}` for the TUI to talk to; add one, \
                  e.g. `export {{ profile {patch} \"patch:assistant\" }}`"
             );
-            // One instance of the exported world for the TUI's run.
-            let export = runtime.instantiate(&harness);
-            let own = runtime.runner.as_ref();
-            let own = own.map(|patches| patches.instantiate(&harness));
+            // One instance of the exported world for the TUI's run, whose
+            // triggers call the runner's patches beside it.
+            let export = instantiate(&runtime, &harness)?;
             let result = ivtui::run(ivtui::Options {
                 harness: harness.clone(),
                 store,
                 events: events.subscribe(),
                 export: export.clone(),
-                runner: own.clone(),
+                runner: export.runner(),
                 patch,
                 triggers,
             })
             .await;
-            if let Some(own) = own {
-                own.dispose();
-            }
             close(export, &runtime, &harness).await;
             result
         }
@@ -287,7 +257,7 @@ async fn main() -> anyhow::Result<()> {
         } => {
             let own = name.strip_prefix(PATCH_INTERFACE);
             let (world, name) = match own {
-                Some(patch) => (runtime.runner.as_ref(), patch),
+                Some(patch) => (runtime.exports.runner(), patch),
                 None => (Some(&runtime.exports), name.as_str()),
             };
             let world = world.context("the runner declares no patches")?;
@@ -332,8 +302,15 @@ async fn main() -> anyhow::Result<()> {
                 caller: None,
             };
             // A fresh instance of the exported world for each call.
-            let export = world.instantiate(&harness);
-            let call = export.call(name, hook, input, options)?;
+            let export = instantiate(&runtime, &harness)?;
+            let call = match own {
+                // It has one, as the runner declares the patch.
+                Some(_) => export
+                    .runner()
+                    .context("the runner declares no patches")?
+                    .call(name, hook, input, options)?,
+                None => export.call(name, hook, input, options)?,
+            };
             let root = call.root();
             let mut outcome = std::pin::pin!(call.outcome());
             // Tools are in process groups of their own, so ctrl-c at the
@@ -353,7 +330,8 @@ async fn main() -> anyhow::Result<()> {
         Command::Patches => {
             println!("image {}", runtime.image);
             let exported = runtime.exports.profiles().iter();
-            let own = runtime.runner.iter().flat_map(|own| own.profiles());
+            let own = runtime.exports.runner().into_iter();
+            let own = own.flat_map(|own| own.profiles());
             let exported = exported.map(|(name, patch)| (name.clone(), patch));
             let own = own.map(|(name, patch)| (format!("{PATCH_INTERFACE}{name}"), patch));
             for (name, patch) in exported.chain(own) {
@@ -370,17 +348,26 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
-/// Disposes `export` and every instance made for it, then saves what's left
+/// Returns a new instance of the exported world, passing it an instance of
+/// its own for each of its inputs.
+fn instantiate(runtime: &Runtime, harness: &HarnessHandle) -> anyhow::Result<Arc<ExportInstance>> {
+    let world = &runtime.exports;
+    let inputs = world.inputs().into_iter();
+    let inputs = inputs
+        .map(|(name, _)| Ok((name.to_owned(), world.mint(name)?)))
+        .collect::<anyhow::Result<_>>()?;
+    Ok(runtime.instantiate(harness, inputs)?)
+}
+
+/// Closes `export` and every instance made for it, then saves what's left
 /// to save. Cleaning up may call patches (a lifecycle's `dispose`), so an exit waits
 /// [`CLOSING`] for it, and no longer.
 async fn close(export: Arc<ExportInstance>, runtime: &Runtime, harness: &HarnessHandle) {
-    export.dispose();
-    // It holds the instances it was passed, which the runtime waits for.
-    drop(export);
-    if tokio::time::timeout(CLOSING, runtime.close())
-        .await
-        .is_err()
-    {
+    let closing = async {
+        export.close().await;
+        runtime.close().await;
+    };
+    if tokio::time::timeout(CLOSING, closing).await.is_err() {
         eprintln!("some instances weren't cleaned up within {CLOSING:?}");
     }
     harness.flush().await;

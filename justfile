@@ -28,13 +28,15 @@ setup:
 		docker compose up --detach --wait --quiet-pull postgres >/dev/null 2>&1
 	fi
 
-# Runs ivcli; with no arguments, opens the TUI.
+# Runs ivcli; with no arguments, opens the TUI. This checkout's ivsrv goes
+# first on the PATH, for the runners' `command "ivsrv" "tools"`.
 run *args:
-	just cargo run --quiet -p ivcli -- "$@"
+	just cargo build --quiet -p ivcli -p ivsrv
+	PATH="$PWD/target/debug:$PATH" ivcli "$@"
 
 # Runs ivcli without postgres, keeping conversations in memory.
 memory *args:
-	just cargo run --quiet -p ivcli -- --memory "$@"
+	just run --memory "$@"
 
 # Opens an example's TUI, e.g. `just example sandbox`, or
 # `just example chat runner-qwen` for another of its runners.
@@ -44,7 +46,7 @@ example name runner="runner":
 test *args:
 	just cargo test --workspace "$@"
 
-# Builds ivcli and an image of iv.kdl from a snapshot of the working tree,
+# Builds ivcli, ivsrv and an image of iv.kdl from a snapshot of the working tree,
 # for driving agents that edit this workspace: their half-finished changes
 # (e.g. a new migration, or an edit to iv.kdl) can't reach the harness
 # running them. Rebuild when the harness changes.
@@ -56,7 +58,7 @@ driver: setup
 	git ls-files --cached --others --exclude-standard \
 		| while IFS= read -r file; do [ -e "$file" ] && printf '%s\n' "$file"; done \
 		| tar -cf - -T - | tar -xf - -C target/driver/src
-	(cd target/driver/src && CARGO_TARGET_DIR=../target cargo build --quiet -p ivcli)
+	(cd target/driver/src && CARGO_TARGET_DIR=../target cargo build --quiet -p ivcli -p ivsrv)
 	./target/driver/target/debug/ivcli -c target/driver/src/iv.kdl \
 		build -o target/driver/harness.ivimg
 
@@ -64,7 +66,7 @@ driver: setup
 # workspace's runner.kdl, e.g.
 # `just drive call --new-session assistant '{"message": "..."}'`.
 @drive *args:
-	./target/driver/target/debug/ivcli --image target/driver/harness.ivimg "$@"
+	PATH="$PWD/target/driver/target/debug:$PATH" ivcli --image target/driver/harness.ivimg "$@"
 
 # Builds the toolchain scripts compile with (patch `script` nodes), into
 # $IV_SCRIPT_TOOLCHAIN or ~/.cache/iv/script-toolchain: YoWASP's LLVM, a WASI

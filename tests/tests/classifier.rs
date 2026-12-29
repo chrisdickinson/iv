@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use indexmap::IndexMap;
-use iv_tests::{ScriptedProvider, scratch};
+use iv_tests::{ScriptedProvider, host, scratch};
 use ivagent::{
     Capability, ConversationStore, Deployment, InstanceConfig, Layer, MemoryStore, ProviderBinding,
     ProviderPath, Registry, Runtime, START, Selector, Services,
@@ -173,7 +173,7 @@ fn link(
             services: &services,
             providers: &providers,
             instances: &worlds,
-            factories: &IndexMap::new(),
+            factories: &host(&root),
             runner: None,
             root: &root,
         })
@@ -223,7 +223,10 @@ async fn run(
     message: &str,
     session: Option<SessionId>,
 ) -> String {
-    let export = linked.runtime.instantiate(&ivcore::spawn(None));
+    let export = linked
+        .runtime
+        .instantiate(&ivcore::spawn(None), IndexMap::new())
+        .unwrap();
     let outcome = export
         .call(
             "coder",

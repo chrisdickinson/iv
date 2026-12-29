@@ -1,5 +1,10 @@
-// `code`'s files are this directory: a profile's root defaults to the
-// runner's.
+// This machine, as you: `ivsrv tools`, which comes with ivcli. `code`'s files
+// are this directory: a profile's root defaults to the runner's.
+factory here {
+    command "ivsrv" "tools"
+    makes "*"
+}
+
 provider main {
     kind "openai"
     capabilities "tools" "structured_output"

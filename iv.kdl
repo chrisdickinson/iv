@@ -84,8 +84,8 @@ world Research {
 // into the patch (see `researcher`); at the top level, one per instance of
 // this file's `export`; as an `input`, whichever one its instantiator
 // passes, which for the TUI and `ivcli` is the runner's own, shared by
-// every call. An instance that no factory in runner.kdl makes is
-// the runner's own machine.
+// every call. A factory in runner.kdl makes each that needs a machine; there,
+// it's the machine the runner is on.
 
 input code "Code"
 

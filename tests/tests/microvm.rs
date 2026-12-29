@@ -1,6 +1,6 @@
 //! Instances in VMs, end to end but for AWS: iv calls `iv-microvm` over its
 //! one connection, which passes calls on to the server in each VM. The VMs
-//! are directories, each served by the workspace server `ivcli serve` runs.
+//! are directories, each served by the workspace server `ivsrv tools` runs.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -15,9 +15,8 @@ use axum::middleware::Next;
 use axum::response::IntoResponse;
 use indexmap::IndexMap;
 use iv_microvm::{Backend, MicrovmFactory, Vm};
-use iv_tests::scratch;
+use iv_tests::{scratch, serve};
 use ivagent::mcp::server::{self, Handler, tool_result};
-use ivagent::mcp::{Auth, McpServer, Transport};
 use ivagent::serve::Workspace;
 use ivagent::{
     Caller, Deployment, FactoryBinding, InstanceFactory, Layer, Makes, MemoryStore, Middleware,
@@ -100,7 +99,7 @@ impl Backend for Fake {
         let root = self.dir.join(&id);
         std::fs::create_dir_all(&root)?;
         std::fs::write(root.join("me.txt"), &id)?;
-        let workspace = Arc::new(Workspace::new(&ivconfig::prelude()?, root));
+        let workspace = Arc::new(Workspace::new(&ivconfig::prelude()?, root)?);
         let token = format!("token for {id}");
         let guard = move |request: Request, next: Next| {
             let authorized = request
@@ -199,17 +198,6 @@ impl Handler for Sessions {
     }
 }
 
-/// Serves `handler` on a local port.
-async fn serve(handler: Arc<dyn Handler>) -> McpServer {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}{}", listener.local_addr().unwrap(), server::PATH);
-    tokio::spawn(async move { axum::serve(listener, server::router(handler)).await });
-    McpServer::new(Transport::Http {
-        url,
-        auth: Auth::None,
-    })
-}
-
 fn link(factory: Arc<dyn InstanceFactory>, middleware: Arc<[Layer]>) -> Runtime {
     let config = Config::parse(HARNESS, Path::new("iv.kdl")).unwrap();
     let services = Services {
@@ -236,7 +224,9 @@ fn link(factory: Arc<dyn InstanceFactory>, middleware: Arc<[Layer]>) -> Runtime 
 
 /// Runs `args` in a new VM.
 async fn look(runtime: &Runtime, args: &[&str]) -> CallOutcome {
-    let export = runtime.instantiate(&ivcore::spawn(None));
+    let export = runtime
+        .instantiate(&ivcore::spawn(None), IndexMap::new())
+        .unwrap();
     let input = json!({"args": args});
     export
         .call("look", "start", input, CallOptions::default())
@@ -252,7 +242,7 @@ async fn test_calls_reach_the_vm_of_their_instance() {
         factory: Arc::new(MicrovmFactory::new(fake.clone())),
         opened: AtomicUsize::new(0),
     });
-    let factory = RemoteFactory::new(Arc::new(serve(sessions.clone()).await));
+    let factory = RemoteFactory::new(Arc::new(serve(sessions.clone())));
     factory.check().await.unwrap();
     let runtime = link(Arc::new(factory), Arc::new([]));
     // `me.txt` is there only if the command ran where the file is read.
@@ -277,7 +267,7 @@ async fn test_calls_reach_the_vm_of_their_instance() {
 #[tokio::test]
 async fn test_the_binding_confines_commands_in_the_vm() {
     let fake = Fake::new("microvm-binding");
-    let server = serve(Arc::new(MicrovmFactory::new(fake.clone()))).await;
+    let server = serve(Arc::new(MicrovmFactory::new(fake.clone())));
     let runtime = link(Arc::new(RemoteFactory::new(Arc::new(server))), Arc::new([]));
     let CallOutcome::Returned { terminal, data } = look(&runtime, &["rm", "me.txt"]).await else {
         panic!("the call returns");
@@ -293,7 +283,7 @@ async fn test_check_reports_why_the_server_cant_make_vms() {
         broken: Some("version 3 of the image can't be run"),
         ..Fake::default()
     });
-    let server = serve(Arc::new(MicrovmFactory::new(fake))).await;
+    let server = serve(Arc::new(MicrovmFactory::new(fake)));
     let error = RemoteFactory::new(Arc::new(server))
         .check()
         .await
@@ -336,7 +326,7 @@ async fn test_middleware_cant_change_the_instance() {
         ),
     ] {
         let fake = Fake::new("microvm-swapped");
-        let server = serve(Arc::new(MicrovmFactory::new(fake.clone()))).await;
+        let server = serve(Arc::new(MicrovmFactory::new(fake.clone())));
         let layer = Layer {
             only: Selector {
                 caller: Some(Caller::Factory),
@@ -362,7 +352,7 @@ async fn test_middleware_cant_change_the_instance() {
 #[tokio::test]
 async fn test_a_vm_whose_request_was_cancelled_is_terminated() {
     let fake = Fake::new("microvm-cancelled");
-    let server = serve(Arc::new(MicrovmFactory::new(fake.clone()))).await;
+    let server = serve(Arc::new(MicrovmFactory::new(fake.clone())));
     let connection = server.connect(&Scope::Runner).await.unwrap();
     let request = connection.call(
         "request",
@@ -381,7 +371,6 @@ async fn test_shutdown_terminates_what_wasnt_disposed() {
     let fake = Fake::new("microvm-shutdown");
     let factory = Arc::new(MicrovmFactory::new(fake.clone()));
     let connection = serve(factory.clone())
-        .await
         .connect(&Scope::Runner)
         .await
         .unwrap();
@@ -399,7 +388,7 @@ async fn test_shutdown_terminates_what_wasnt_disposed() {
 #[tokio::test]
 async fn test_a_call_to_a_stopped_vm_says_so() {
     let fake = Fake::new("microvm-stopped");
-    let server = serve(Arc::new(MicrovmFactory::new(fake.clone()))).await;
+    let server = serve(Arc::new(MicrovmFactory::new(fake.clone())));
     let connection = server.connect(&Scope::Runner).await.unwrap();
     let made = connection
         .call(
@@ -416,6 +405,7 @@ async fn test_a_call_to_a_stopped_vm_says_so() {
         profile: "files".to_owned(),
         interface: "ReadFs".to_owned(),
         binding: json!({}),
+        config: json!({}),
     });
     let error = routed.tools().await.unwrap_err().to_string();
     assert!(error.contains("VM `vm-0` stopped: TERMINATED"), "{error}");
@@ -457,7 +447,6 @@ async fn test_abandoned_http_calls_are_dropped_on_the_server() {
     let waiting = Waiting::default();
     let dropped = waiting.0.clone();
     let connection = serve(Arc::new(waiting))
-        .await
         .connect(&Scope::Runner)
         .await
         .unwrap();

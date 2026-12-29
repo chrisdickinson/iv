@@ -163,7 +163,8 @@ impl Tool {
         {
             *path = Value::String(nvim.root.join(relative).to_string_lossy().into_owned());
         }
-        // Lets `windows` find the terminal this harness runs in.
+        // Lets `windows` find the terminal this process runs in, which is the
+        // harness's when it's one the harness spawned.
         arguments["pid"] = json!(std::process::id());
         let code = format!("{PRELUDE}\n{}", self.lua);
         let arguments = arguments.to_string();

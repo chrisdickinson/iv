@@ -3,9 +3,10 @@
 //! Where an instance is declared says who owns it: a patch's are minted per
 //! entry into the patch, the image's per instance of its exported world,
 //! and an `input` is passed in by whoever instantiates the image. Each is
-//! minted on first use, by the factory the runner selects it for, if any,
-//! and disposed when its owner ends. Without a factory an instance is the
-//! runner's host: its tools are the ones linked with the image.
+//! minted on first use, by the factory the runner selects it for, and
+//! disposed when its owner ends. Only an instance with a profile that needs a
+//! machine (see [`Registry::needs_machine`]) has a factory, which says what
+//! implements those; the rest run in the harness, as linked with the image.
 //!
 //! A factory's calls go through the runner's middleware that selects
 //! `caller="factory"`, as tools of profile `factory` of the instance
@@ -68,7 +69,8 @@ pub trait InstanceFactory: Send + Sync {
     /// Waits until the instance can be reached.
     async fn ready(&self, instance: InstanceId, handle: &Value) -> anyhow::Result<()>;
 
-    /// Returns what implements `profile` on a ready instance.
+    /// Returns what implements `profile`, which needs a machine, on a ready
+    /// instance.
     fn reach(&self, instance: InstanceId, handle: &Value, profile: &ProfileSpec) -> Reach;
 
     /// Releases the instance. Disposing twice is harmless.
@@ -82,8 +84,8 @@ pub trait InstanceFactory: Send + Sync {
 
 /// What implements a profile on a factory's instance.
 pub enum Reach {
-    /// Its built-in implementation, on the harness's host, with these keys
-    /// of its configuration set where its interface takes them.
+    /// The registry's implementation, in the harness, with these keys of its
+    /// configuration set where its interface takes them.
     Host(Map<String, Value>),
     /// The instance's own tools.
     Remote(Arc<dyn Remote>),
@@ -108,23 +110,28 @@ pub enum Makes {
     Instance(String),
     /// Every instance of this world that no factory selects by name.
     World(String),
+    /// Every instance that needs a machine and no factory selects otherwise,
+    /// the modules' and the runner's own among them.
+    Everything,
 }
 
 impl Makes {
-    /// The name it selects by.
-    pub(crate) fn name(&self) -> &str {
+    /// The name it selects by, if it selects by one.
+    pub(crate) fn name(&self) -> Option<&str> {
         match self {
-            Self::Instance(name) | Self::World(name) => name,
+            Self::Instance(name) | Self::World(name) => Some(name),
+            Self::Everything => None,
         }
     }
 
     /// Returns what it selects of the names starting with `prefix`, a
     /// module's or the runner's own.
     pub(crate) fn within(&self, prefix: &str) -> Option<Self> {
-        let name = self.name().strip_prefix(prefix)?;
+        let strip = |name: &str| name.strip_prefix(prefix).map(str::to_owned);
         Some(match self {
-            Self::Instance(_) => Self::Instance(name.to_owned()),
-            Self::World(_) => Self::World(name.to_owned()),
+            Self::Instance(name) => Self::Instance(strip(name)?),
+            Self::World(name) => Self::World(strip(name)?),
+            Self::Everything => Self::Everything,
         })
     }
 }
@@ -134,6 +141,7 @@ impl std::fmt::Display for Makes {
         match self {
             Self::Instance(name) => write!(f, "instance `{name}`"),
             Self::World(name) => write!(f, "world `{name}`"),
+            Self::Everything => f.write_str("everything"),
         }
     }
 }
@@ -293,6 +301,7 @@ impl InstanceFactory for RemoteFactory {
                 profile: profile.name.clone(),
                 interface: profile.interface.name.clone(),
                 binding: profile.binding.clone(),
+                config: profile.config.clone(),
             },
         }))
     }
@@ -315,99 +324,6 @@ impl InstanceFactory for RemoteFactory {
         }
         Ok(())
     }
-}
-
-/// The built-in factory: each instance is a directory on the host, a copy
-/// of `seed` (or empty), under `dir`, and its profiles run on the host with
-/// `root` there.
-pub struct LocalFactory {
-    pub seed: Option<PathBuf>,
-    /// Where instances' directories go.
-    pub dir: PathBuf,
-}
-
-impl LocalFactory {
-    fn path(&self, instance: InstanceId) -> PathBuf {
-        self.dir.join(instance.to_string())
-    }
-}
-
-#[async_trait]
-impl InstanceFactory for LocalFactory {
-    fn describe(&self) -> String {
-        match &self.seed {
-            Some(seed) => format!("local copies of {}", seed.display()),
-            None => "local directories".to_owned(),
-        }
-    }
-
-    async fn request(
-        &self,
-        instance: InstanceId,
-        _name: &str,
-        _world: &str,
-    ) -> anyhow::Result<Value> {
-        let path = self.path(instance);
-        let seed = self.seed.clone();
-        let target = path.clone();
-        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            match seed {
-                Some(seed) => copy(&seed, &target),
-                None => Ok(std::fs::create_dir(&target)?),
-            }
-        })
-        .await??;
-        Ok(json!({"dir": path}))
-    }
-
-    async fn ready(&self, _instance: InstanceId, _handle: &Value) -> anyhow::Result<()> {
-        Ok(())
-    }
-
-    fn reach(&self, instance: InstanceId, _handle: &Value, _profile: &ProfileSpec) -> Reach {
-        Reach::Host(Map::from_iter([(
-            "root".to_owned(),
-            json!(self.path(instance)),
-        )]))
-    }
-
-    async fn dispose(&self, instance: InstanceId, _handle: &Value) -> anyhow::Result<()> {
-        let path = self.path(instance);
-        tokio::task::spawn_blocking(move || match std::fs::remove_dir_all(&path) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
-            _ => Ok(()),
-        })
-        .await??;
-        Ok(())
-    }
-}
-
-/// Copies directory `from` to `to`: a clone where the filesystem makes one
-/// (APFS), else file by file.
-fn copy(from: &std::path::Path, to: &std::path::Path) -> anyhow::Result<()> {
-    if cfg!(target_os = "macos") {
-        let status = std::process::Command::new("cp")
-            .arg("-Rc")
-            .arg(from)
-            .arg(to)
-            .status()?;
-        anyhow::ensure!(status.success(), "copying {} failed", from.display());
-        return Ok(());
-    }
-    std::fs::create_dir_all(to)?;
-    for entry in std::fs::read_dir(from)? {
-        let entry = entry?;
-        let target = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy(&entry.path(), &target)?;
-        } else {
-            std::fs::copy(entry.path(), target)?;
-        }
-    }
-    Ok(())
 }
 
 // MARK: Minting
@@ -674,7 +590,7 @@ pub(crate) struct MintSpec {
     /// What the runner's names for those start with.
     pub(crate) prefix: String,
     pub(crate) owner: InstanceOwner,
-    /// What makes it; without one, it's the host.
+    /// What makes it, if any of its profiles needs a machine.
     pub(crate) placement: Option<Arc<Placement>>,
     pub(crate) profiles: IndexMap<String, MintProfile>,
     /// For an instance of an imported module's world: the module.
@@ -711,7 +627,7 @@ impl MintSpec {
 
 /// A profile of an instance, and what its tools call.
 pub(crate) struct MintProfile {
-    /// Linked, before any middleware. Only a [`Backing::Substrate`]'s
+    /// Linked, before any middleware. Only a [`Backing::Harness`]'s
     /// implementations are called.
     pub(crate) linked: Linked,
     /// Its tools as calling the instance the calling frame holds.
@@ -720,8 +636,11 @@ pub(crate) struct MintProfile {
 }
 
 pub(crate) enum Backing {
-    /// The runner implements it: on the host, or where the factory says.
+    /// The instance's factory says what implements it.
     Substrate,
+    /// What it's linked to implements it, in the harness or over MCP,
+    /// whatever makes the instance.
+    Harness,
     /// A patch of the image, passed these instances.
     Patch(PatchBinding),
     /// Profile `profile` of the attachment at `index`.
@@ -833,8 +752,8 @@ enum Stage {
 /// What names mean where an instance is declared.
 #[derive(Clone, Default)]
 struct Scope {
-    /// The export instance the image's own instances are minted for; the
-    /// runtime's own without one.
+    /// The export instance the image's own instances are minted for; none
+    /// for one an instantiator mints to pass.
     home: Option<Weak<ExportInstance>>,
     /// The instances passed to the patch declaring it.
     slots: Slots,
@@ -879,14 +798,6 @@ impl Mints {
         let mint = Mint::new(&self.minting, name, self.scope.clone(), Some(&self.live))?;
         cells.insert(name.to_owned(), mint.clone());
         Ok(mint)
-    }
-
-    /// Lets go of its instances: each is disposed once nothing running
-    /// holds it.
-    pub(crate) fn clear(&self) {
-        // Dropped outside the lock.
-        let cells = std::mem::take(&mut *self.cells.lock().unwrap_or_else(|p| p.into_inner()));
-        drop(cells);
     }
 }
 
@@ -1007,9 +918,9 @@ impl Core {
         self.id
     }
 
-    /// The export instance it was minted for. The runtime's own instances
-    /// have none, so what they call runs in the caller's, if `caller` runs
-    /// in one of the same runtime.
+    /// The export instance it was minted for. One passed to those has none,
+    /// so what it calls runs in the caller's, if `caller` runs in one of the
+    /// same runtime.
     fn home(&self, agents: &Agents, caller: &Frame) -> Option<Arc<ExportInstance>> {
         match &self.scope.home {
             Some(home) => home.upgrade(),
@@ -1019,28 +930,35 @@ impl Core {
 
     /// Returns the instance a profile of its world binds by `name`: one of
     /// the world's inputs, or one the image declares.
-    fn bound(&self, name: &str) -> anyhow::Result<Handle> {
+    fn bound(&self, name: &str, caller: &Frame) -> anyhow::Result<Handle> {
         match self.passed.get(name) {
             Some(passed) => Ok(passed.clone()),
-            None => self.declared(self.spec.inputs.get(name).map_or(name, String::as_str)),
+            None => {
+                let name = self.spec.inputs.get(name).map_or(name, String::as_str);
+                self.declared(name, caller)
+            }
         }
     }
 
-    /// Returns the instance the image declares as `name`.
-    fn declared(&self, name: &str) -> anyhow::Result<Handle> {
-        match self.scope.home.as_ref().map(Weak::upgrade) {
-            Some(Some(home)) => home.instance(name),
-            Some(None) => anyhow::bail!("the instance of the image is gone"),
-            None => Ok(self.minting.agents()?.detached()?.get(name)?.into()),
-        }
+    /// Returns the instance the image declares as `name`, for a call in
+    /// `caller`.
+    fn declared(&self, name: &str, caller: &Frame) -> anyhow::Result<Handle> {
+        let agents = self.minting.agents()?;
+        let home = self.home(&agents, caller);
+        anyhow::ensure!(
+            home.is_some() || self.scope.home.is_none(),
+            "the instance of the image is gone"
+        );
+        agents.instance_of(home.as_ref(), name)
     }
 
     /// Returns the instances profile binding `binding` passes. Those
     /// it leaves open are what the action `ctx` passes.
     fn slots(&self, binding: &PatchBinding, ctx: &ActionContext) -> anyhow::Result<Slots> {
         let mut slots = Slots::new();
+        let caller = self.minting.agents()?.frame(ctx.root);
         for (slot, name) in &binding.inputs {
-            slots.insert(slot.clone(), self.bound(name)?);
+            slots.insert(slot.clone(), self.bound(name, &caller)?);
         }
         if !binding.open.is_empty() {
             let passed = self.minting.agents()?.passed(ctx.record);
@@ -1113,9 +1031,18 @@ impl Core {
                     attachment.attach(&attach::Scope::Runner).await?;
                 }
                 let (_, implementation) =
-                    made.unwrap_or(&spec.linked).tool(tool).ok_or_else(|| {
+                    made.and_then(|made| made.tool(tool)).ok_or_else(|| {
                         anyhow::anyhow!("instance profile `{profile}` has no tool `{tool}`")
                     })?;
+                implementation.invoke(ctx, arguments).await
+            }
+            Backing::Harness => {
+                if let Some(attachment) = spec.linked.attachment() {
+                    attachment.attach(&attach::Scope::Runner).await?;
+                }
+                let (_, implementation) = spec.linked.tool(tool).ok_or_else(|| {
+                    anyhow::anyhow!("instance profile `{profile}` has no tool `{tool}`")
+                })?;
                 implementation.invoke(ctx, arguments).await
             }
             Backing::Patch(binding) => {
@@ -1190,8 +1117,8 @@ impl Core {
         }
     }
 
-    /// Makes its substrate, if a factory makes it, and what's minted
-    /// with it, itself unminted.
+    /// Makes its substrate, if it needs one, and what's minted with it,
+    /// itself unminted.
     async fn make(self: &Arc<Self>, ctx: &ActionContext) -> anyhow::Result<Minted> {
         let spec = &self.spec;
         let agents = &self.minting.agents()?;
@@ -1213,16 +1140,17 @@ impl Core {
         if let Some(module) = &spec.module {
             let mut inputs = self.passed.clone();
             for (input, instance) in &spec.inputs {
-                inputs.insert(input.clone(), self.input(instance)?);
+                inputs.insert(input.clone(), self.input(instance, &frame)?);
             }
             let importer = self.home(agents, &frame);
+            let importer = importer.as_ref().map(Arc::downgrade);
             let export = module.instantiate_passing(id, &ctx.harness, inputs, importer);
             tracing::debug!(instance = %spec.name, %id, "instantiated a module");
             minted.export = Some(export);
         } else if let Some(placement) = &spec.placement {
             self.request(placement, &mut minted, agents).await?;
         } else {
-            tracing::debug!(instance = %spec.name, %id, "minted on the host");
+            tracing::debug!(instance = %spec.name, %id, "minted in the harness");
         }
         let scope = Scope {
             home: self.scope.home.clone(),
@@ -1242,8 +1170,8 @@ impl Core {
 
     /// Returns the instance it passes as a module's input by `name`: one
     /// passed to the patch declaring it, one of that patch's own, or one
-    /// the image declares.
-    fn input(&self, name: &str) -> anyhow::Result<Handle> {
+    /// the image declares, for a call in `caller`.
+    fn input(&self, name: &str, caller: &Frame) -> anyhow::Result<Handle> {
         if let Some(passed) = self.scope.slots.get(name) {
             return Ok(passed.clone());
         }
@@ -1255,7 +1183,7 @@ impl Core {
                 .ok_or_else(|| anyhow::anyhow!("the call owning `{name}` ended"))?
                 .get(name)?
                 .into()),
-            _ => self.declared(name),
+            _ => self.declared(name, caller),
         }
     }
 
@@ -1354,7 +1282,7 @@ pub(crate) struct Minted {
     origin: Origin,
     /// What a factory made for it.
     factory: Option<Made>,
-    /// The profiles the factory made; without one, the host's are its own.
+    /// Its profiles that need a machine, as the factory implements them.
     profiles: IndexMap<String, Linked>,
     /// An instance of an imported module.
     export: Option<Arc<ExportInstance>>,
@@ -1466,6 +1394,9 @@ struct Origin {
     /// Without the instances it holds, which hold this.
     frame: Frame,
     export: Weak<ExportInstance>,
+    /// The runner's own patches' instance beside `export`, which the
+    /// intercepts of a disposal use, even one after `export` is gone.
+    runner: Option<Arc<ExportInstance>>,
 }
 
 /// A Root Frame an instance is disposed under.
@@ -1489,6 +1420,7 @@ impl Origin {
                 .as_ref()
                 .map(Arc::downgrade)
                 .unwrap_or_default(),
+            runner: frame.export.as_ref().and_then(|export| export.runner()),
         }
     }
 
@@ -1499,8 +1431,15 @@ impl Origin {
             root: RecordId::generate(),
             ..self.ctx.clone()
         };
+        // Closing an export instance lets go of the runner's beside it
+        // before the instances it was passed are disposed.
+        let export = self
+            .export
+            .upgrade()
+            .filter(|export| self.runner.is_none() || export.runner().is_some())
+            .or_else(|| self.runner.clone());
         let frame = Frame {
-            export: self.export.upgrade(),
+            export,
             ..self.frame.clone()
         };
         let _frame = minting
@@ -1609,8 +1548,8 @@ impl Minted {
 
 /// The interface whose tools the `Lifecycle` role's patches have as hooks.
 pub const LIFECYCLE: &str = "Lifecycle";
-const READY: &str = "ready";
-const DISPOSE: &str = "dispose";
+pub(crate) const READY: &str = "ready";
+pub(crate) const DISPOSE: &str = "dispose";
 
 /// A profile filling the lifecycle role: its patch's `ready` decorates each
 /// instance of the world it's attached to, and its `dispose` undoes that.
@@ -1787,8 +1726,7 @@ impl ToolImpl for SlotTool {
 
 impl Agents {
     /// Returns instance `instance` as the frame of `root` holds it: its
-    /// patch entry's, its export instance's, or the one passed in to that;
-    /// outside an export instance, the runtime's own.
+    /// patch entry's, its export instance's, or the one passed in to that.
     pub(crate) fn mint(&self, root: RecordId, instance: &str) -> anyhow::Result<Handle> {
         let spec = self
             .minting()?
@@ -1798,22 +1736,27 @@ impl Agents {
         let frame = self.frame(root);
         match (&spec.owner, &frame.locals) {
             (InstanceOwner::Patch { .. }, Some(locals)) => Ok(locals.get(instance)?.into()),
-            (InstanceOwner::Patch { .. }, None) => Ok(self.detached()?.get(instance)?.into()),
+            (InstanceOwner::Patch { patch }, None) => anyhow::bail!(
+                "instance `{instance}` is patch `{patch}`'s, and this call isn't in an entry into it"
+            ),
             _ => self.instance_of(frame.home(self).as_ref(), instance),
         }
     }
 
     /// Returns instance `instance`, which the image declares, as `home`
-    /// holds it, or the runtime's own.
+    /// holds it.
     pub(crate) fn instance_of(
         &self,
         home: Option<&Arc<ExportInstance>>,
         instance: &str,
     ) -> anyhow::Result<Handle> {
-        match home {
-            Some(home) => home.instance(instance),
-            None => Ok(self.detached()?.get(instance)?.into()),
-        }
+        home.ok_or_else(|| {
+            anyhow::anyhow!(
+                "the call needs instance `{instance}`, but isn't running in an instance of the \
+                 image, which would hold it"
+            )
+        })?
+        .instance(instance)
     }
 
     /// Returns the instance the patch running in the frame of `root` was

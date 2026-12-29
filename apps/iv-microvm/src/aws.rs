@@ -35,7 +35,7 @@ pub struct Image {
         value_parser = clap::value_parser!(i32).range(1..=MAX_LIFETIME),
     )]
     pub max_lifetime: i32,
-    /// The port `ivcli serve` listens on in the VM.
+    /// The port `ivsrv tools` listens on in the VM.
     #[arg(long, env = "IV_MICROVM_PORT", default_value_t = 8080)]
     pub port: u16,
 }

@@ -377,10 +377,11 @@ own. Optional abilities, such as forking an instance from another, would be
 a second interface a factory may also implement.
 
 A **Runner** names its factories and says which instances each makes, by
-name or by world (`factory <name> { …; max N; makes … }`): the built-in
-`local` one, which copies a seed directory per instance and runs its
-profiles on the host rooted there, or an MCP server. `max` counts them all.
-An instance no factory makes is minted on the host.
+name, by world, or as whatever no other makes (`factory <name> { …; max N;
+makes … }`). `max` counts them all. The runner's own machine is one like any
+other: `ivsrv tools` serves its files, commands and Neovim, or a copy of a
+directory per instance. An instance with a profile that needs a machine and no
+factory doesn't link.
 
 **Middleware** may choose another: a runner's patch that intercepts `request`
 continues it with the name of the factory to ask. The factory chosen makes the
@@ -497,8 +498,8 @@ Its id is a UUID signed by the harness, `<version>-<uuid>-<mac>`, and opaque
 to everything else. It isn't a secret: signing it catches one that was
 changed on its way through **Middleware** or a server.
 
-A **Factory** mints it; without one, it's the host the runner runs on, and
-its tools are the ones linked with the image. Tools resolve their instance
+A **Factory** makes it if any of its profiles needs a machine; its other
+profiles' tools run in the harness. Tools resolve their instance
 when they're called, through the calling frame. See
 [`instance` in iv.kdl](docs/iv-kdl.md#instance) and
 [in runner.kdl](docs/runner-kdl.md#instance).

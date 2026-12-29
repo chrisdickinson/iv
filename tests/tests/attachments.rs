@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use indexmap::IndexMap;
-use iv_tests::{ScriptedProvider, scratch};
+use iv_tests::{ScriptedProvider, host, instantiate, scratch};
 use ivagent::{
     Caller, Capability, Deployment, ExportInstance, FactoryBinding, InstanceFactory, Layer, Makes,
     MemoryStore, Middleware, ProfileSpec, ProviderBinding, ProviderPath, Reach, Registry, Runtime,
@@ -343,6 +343,7 @@ fn link(
             let makes = [Makes::World(world.to_owned())];
             (world.to_owned(), FactoryBinding::new(factory, None, makes))
         })
+        .chain(host(&dir))
         .collect();
     let services = Services {
         store: Arc::new(MemoryStore::default()),
@@ -413,7 +414,9 @@ async fn close(export: &Arc<ExportInstance>, runtime: &Runtime) {
 #[tokio::test]
 async fn test_lifecycles_prepare_an_instance_before_its_owner_gets_it() {
     let (factory, watching, runtime) = link("attach-lifecycle", HARNESS, "", idle());
-    let export = runtime.instantiate(&ivcore::spawn(None));
+    let export = runtime
+        .instantiate(&ivcore::spawn(None), IndexMap::new())
+        .unwrap();
     let (terminal, label) = read(&export, "one", "start", "label.txt").await;
     assert_eq!(terminal, "done", "{label}");
     let (_, who) = read(&export, "one", "start", "who.txt").await;
@@ -448,7 +451,9 @@ async fn test_a_failing_ready_fails_the_mint_and_disposes_the_instance() {
     // `label` is first now, so there's nothing for it to read.
     let harness = HARNESS.replace("        with \"setup/prep\" fs\n", "");
     let (factory, _, runtime) = link("attach-unready", &harness, "", idle());
-    let export = runtime.instantiate(&ivcore::spawn(None));
+    let export = runtime
+        .instantiate(&ivcore::spawn(None), IndexMap::new())
+        .unwrap();
     let (terminal, data) = read(&export, "one", "start", "who.txt").await;
     assert_eq!(terminal, "failed");
     let error = data["error"].as_str().unwrap();
@@ -469,7 +474,9 @@ async fn test_a_failing_ready_fails_the_mint_and_disposes_the_instance() {
 #[tokio::test]
 async fn test_an_extension_acts_on_the_instance_its_attached_to() {
     let (factory, _, runtime) = link("attach-extension", HARNESS, "", idle());
-    let export = runtime.instantiate(&ivcore::spawn(None));
+    let export = runtime
+        .instantiate(&ivcore::spawn(None), IndexMap::new())
+        .unwrap();
     let (_, own) = read(&export, "one", "start", "who.txt").await;
     let (terminal, notes) = read(&export, "notes", "start", "who.txt").await;
     assert_eq!((terminal.as_str(), &notes), ("done", &own));
@@ -481,7 +488,9 @@ async fn test_an_extension_acts_on_the_instance_its_attached_to() {
 async fn test_an_agent_sees_an_extensions_tools_beside_its_worlds() {
     let provider = Arc::new(ScriptedProvider::new([Message::assistant("Hi.")]));
     let (_, _, runtime) = link("attach-agent", HARNESS, "", provider.clone());
-    let export = runtime.instantiate(&ivcore::spawn(None));
+    let export = runtime
+        .instantiate(&ivcore::spawn(None), IndexMap::new())
+        .unwrap();
     let outcome = export
         .call(
             "chat",
@@ -516,7 +525,9 @@ async fn test_an_agent_sees_an_extensions_tools_beside_its_worlds() {
 #[tokio::test]
 async fn test_one_patch_runs_in_whichever_instance_its_profile_passes() {
     let (factory, _, runtime) = link("attach-slots", HARNESS, "", idle());
-    let export = runtime.instantiate(&ivcore::spawn(None));
+    let export = runtime
+        .instantiate(&ivcore::spawn(None), IndexMap::new())
+        .unwrap();
     let (_, one) = read(&export, "one", "start", "who.txt").await;
     let (_, two) = read(&export, "two", "start", "who.txt").await;
     assert!(one.as_str().unwrap().starts_with("box "), "{one}");
@@ -532,7 +543,9 @@ async fn test_one_patch_runs_in_whichever_instance_its_profile_passes() {
 async fn test_a_calls_first_action_has_what_the_patch_is_passed() {
     // Its first action runs on another thread as soon as the call is sent.
     let (_, _, runtime) = link("attach-first", HARNESS, "", idle());
-    let export = runtime.instantiate(&ivcore::spawn(None));
+    let export = runtime
+        .instantiate(&ivcore::spawn(None), IndexMap::new())
+        .unwrap();
     for _ in 0..200 {
         let (terminal, data) = read(&export, "two", "start", "who.txt").await;
         assert_eq!(terminal, "done", "{data}");
@@ -541,10 +554,10 @@ async fn test_a_calls_first_action_has_what_the_patch_is_passed() {
 }
 
 #[tokio::test]
-async fn test_closing_disposes_the_inputs_the_runtime_passes() {
+async fn test_closing_disposes_the_inputs_it_was_passed() {
     let harness = HARNESS.replace("instance two", "input two");
     let (factory, _, runtime) = link("attach-input", &harness, "", idle());
-    let export = runtime.instantiate(&ivcore::spawn(None));
+    let export = instantiate(&runtime, &ivcore::spawn(None));
     read(&export, "two", "start", "who.txt").await;
     export.dispose();
     drop(export);
@@ -657,7 +670,9 @@ patch keep {
 #[tokio::test]
 async fn test_a_module_is_attached_to_each_instance_of_a_world() {
     let (factory, _, runtime) = link("attach-module", IMPORTER, MODULE, idle());
-    let export = runtime.instantiate(&ivcore::spawn(None));
+    let export = runtime
+        .instantiate(&ivcore::spawn(None), IndexMap::new())
+        .unwrap();
     let (_, one) = read(&export, "one", "theirs", "who.txt").await;
     let (_, two) = read(&export, "two", "theirs", "who.txt").await;
     assert!(one.as_str().unwrap().starts_with("box "), "{one}");
@@ -688,7 +703,9 @@ async fn test_an_attached_module_is_passed_its_importers_instances() {
         );
     let module = MODULE.replace("instance own", "input own");
     let (_, _, runtime) = link("attach-passing", &importer, &module, idle());
-    let export = runtime.instantiate(&ivcore::spawn(None));
+    let export = runtime
+        .instantiate(&ivcore::spawn(None), IndexMap::new())
+        .unwrap();
     let (_, one) = read(&export, "one", "theirs", "who.txt").await;
     assert!(one.as_str().unwrap().starts_with("box "), "{one}");
     // Its importer's `fs` is the host's files, with no `who.txt`.
@@ -778,7 +795,9 @@ patch pair {{
         )
     };
     let (_, _, runtime) = link("call-pair", &source("one", "two"), "", idle());
-    let export = runtime.instantiate(&ivcore::spawn(None));
+    let export = runtime
+        .instantiate(&ivcore::spawn(None), IndexMap::new())
+        .unwrap();
     for hook in ["both", "half"] {
         let (terminal, read) = read(&export, "pair", hook, "who.txt").await;
         assert_eq!(terminal, "done", "{read}");
@@ -828,7 +847,9 @@ export {
     let keep = &MODULE[MODULE.find("patch keep").unwrap()..];
     let source = format!("{source}{}{keep}", one.replace("lib_keep", "keep"));
     let (_, _, runtime) = link("attach-both", &source, "", idle());
-    let export = runtime.instantiate(&ivcore::spawn(None));
+    let export = runtime
+        .instantiate(&ivcore::spawn(None), IndexMap::new())
+        .unwrap();
     let (_, theirs) = read(&export, "one", "theirs", "who.txt").await;
     let (_, own) = read(&export, "one", "own", "who.txt").await;
     assert!(theirs.as_str().unwrap().starts_with("box "), "{theirs}");

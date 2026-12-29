@@ -24,12 +24,12 @@ use crate::address::{PatchAddress, RUNNER_PREFIX, Side};
 use crate::agent::embedded;
 use crate::attach::Remote;
 use crate::call::{ERROR, SUCCESS};
-use crate::export::{ExportInstance, ExportWorld};
+use crate::export::{ExportError, ExportInstance, ExportWorld};
 use crate::interface::{Interface, Linked, ProfileError, ProfileSpec, Rename};
 use crate::link::{LinkContext, LinkedWorld, ProviderBinding, Registry};
 use crate::middleware::{Layer, LayerKind, NEXT, NextArgs, Site, Stack, fit, intercept_input};
 use crate::mint::{
-    AttachSpec, Backing, Factories, FactoryBinding, Makes, MintProfile, MintSpec, Minting,
+    AttachSpec, Backing, Factories, FactoryBinding, Makes, Mint, MintProfile, MintSpec, Minting,
     Placement, Resolve, SlotTool,
 };
 use crate::text::ProviderPath;
@@ -422,8 +422,8 @@ pub struct Deployment<'a> {
     pub providers: &'a IndexMap<String, ProviderBinding>,
     /// How the runner configures each instance's profiles, by instance.
     pub instances: &'a IndexMap<String, InstanceConfig>,
-    /// What makes instances, by the runner's name for it; one that no
-    /// factory selects is minted on the host.
+    /// What makes the instances that need a machine, by the runner's name
+    /// for it.
     pub factories: &'a IndexMap<String, FactoryBinding>,
     /// The runner's own patches, if it declares any.
     pub runner: Option<RunnerImage<'a>>,
@@ -470,16 +470,14 @@ impl fmt::Debug for InstanceConfig {
     }
 }
 
-/// A linked image: its exported world, which consumers instantiate.
+/// A linked image: its exported world, which consumers instantiate. It holds
+/// no instances itself: whoever instantiates it passes its inputs.
 #[derive(Debug)]
 pub struct Runtime {
     pub image: ImageHash,
     /// The image's world: each exported profile's patch. Unexported
     /// patches link too, but only patches reach them.
     pub exports: Arc<ExportWorld>,
-    /// The runner's own patches, each a profile by its name, if it declares
-    /// any.
-    pub runner: Option<Arc<ExportWorld>>,
 }
 
 impl Runtime {
@@ -487,23 +485,27 @@ impl Runtime {
     pub fn world(&self, side: Side) -> Option<&Arc<ExportWorld>> {
         match side {
             Side::Image => Some(&self.exports),
-            Side::Runner => self.runner.as_ref(),
+            Side::Runner => self.exports.runner(),
         }
     }
 
-    /// Mints an instance of the image's exported world, whose calls
-    /// `harness` runs.
-    pub fn instantiate(&self, harness: &HarnessHandle) -> Arc<ExportInstance> {
-        self.exports.instantiate(harness)
+    /// Mints an instance of the image's exported world, whose calls `harness`
+    /// runs, with one of the runner's own patches beside it, passing it an
+    /// instance for each of its inputs, by name: see [`ExportWorld::mint`].
+    pub fn instantiate(
+        &self,
+        harness: &HarnessHandle,
+        inputs: IndexMap<String, Arc<Mint>>,
+    ) -> Result<Arc<ExportInstance>, ExportError> {
+        self.exports.instantiate(harness, inputs)
     }
 
-    /// Disposes the instances the runtime itself holds, the image's inputs
-    /// among them, and waits until every other whose owner is gone is
-    /// disposed: for a process about to exit.
+    /// Waits until every instance is disposed, once its owner let go of it:
+    /// for a process about to exit, which closed its export instances.
     pub async fn close(&self) {
         self.exports.close().await;
         // Last, as intercepts of what that disposes may use them.
-        if let Some(runner) = &self.runner {
+        if let Some(runner) = self.exports.runner() {
             runner.close().await;
         }
     }
@@ -530,9 +532,20 @@ impl fmt::Display for LinkFailure {
         for problem in &self.problems {
             write!(f, "\n  {}", problem.to_string().replace('\n', "\n  "))?;
         }
+        if self.problems.iter().any(LinkProblem::needs_factory) {
+            f.write_str(THIS_MACHINE)?;
+        }
         Ok(())
     }
 }
+
+/// How a runner makes everything no other factory does on the machine it's on.
+const THIS_MACHINE: &str = r#"
+to have this machine make whatever no other factory does, add to the runner:
+  factory here {
+      command "ivsrv" "tools"
+      makes "*"
+  }"#;
 
 #[derive(Debug, thiserror::Error)]
 pub enum LinkProblem {
@@ -556,6 +569,17 @@ pub enum LinkProblem {
     UnknownInstance { instance: String },
     #[error("factory `{factory}`: {message}")]
     Factory { factory: String, message: String },
+    #[error(
+        "instance `{instance}` of world `{world}` needs a machine, for its profile `{profile}` \
+         (`{interface}`), and no factory makes it"
+    )]
+    NoFactory {
+        /// Named as the runner does, as `world` is.
+        instance: String,
+        world: String,
+        profile: String,
+        interface: String,
+    },
     #[error("world `{world}` attaches itself")]
     AttachmentCycle { world: String },
     #[error(
@@ -587,6 +611,19 @@ pub enum LinkProblem {
         patch: PatchAddress,
         message: String,
     },
+}
+
+impl LinkProblem {
+    /// Whether it's, or includes, an instance no factory makes.
+    fn needs_factory(&self) -> bool {
+        match self {
+            Self::NoFactory { .. } => true,
+            Self::Module { failure, .. } | Self::Runner { failure } => {
+                failure.problems.iter().any(Self::needs_factory)
+            }
+            _ => false,
+        }
+    }
 }
 
 fn missing(capability: &Capability) -> &'static str {
@@ -712,7 +749,7 @@ impl Image {
         }
 
         problems.extend(self.unknown_config(deployment.instances));
-        problems.extend(self.check_makes(&deployment));
+        problems.extend(self.check_makes(&deployment, prefix));
         let interfaces: IndexMap<&str, Arc<Interface>> = self
             .interfaces
             .iter()
@@ -885,27 +922,33 @@ impl Image {
             .collect();
         Ok(Runtime {
             image,
-            exports: Arc::new(ExportWorld::new(patches, capabilities, agents)),
-            runner,
+            exports: Arc::new(ExportWorld::new(patches, capabilities, agents, runner)),
         })
     }
 
     /// Returns a problem for each selection of a factory that selects
-    /// nothing, an instance nothing makes, or what another factory does. A
-    /// module's are checked as it links, and so are the runner's own, if
-    /// it has any.
-    fn check_makes(&self, deployment: &Deployment<'_>) -> Vec<LinkProblem> {
+    /// nothing, an instance that needs no machine, or what another factory
+    /// does. A module's are checked as it links, and so are the runner's own,
+    /// if it has any.
+    fn check_makes(&self, deployment: &Deployment<'_>, prefix: &str) -> Vec<LinkProblem> {
         let mut problems = Vec::new();
         let mut selected: Vec<(&Makes, &str)> = Vec::new();
         for (factory, binding) in deployment.factories {
             for makes in &binding.makes {
-                let own = makes.name().starts_with(RUNNER_PREFIX);
-                if self.module_of(makes.name()).is_some() || own && deployment.runner.is_some() {
+                let name = makes.name();
+                let own = name.is_some_and(|name| name.starts_with(RUNNER_PREFIX));
+                if name.is_some_and(|name| self.module_of(name).is_some())
+                    || own && deployment.runner.is_some()
+                {
                     continue;
                 }
                 let world = match makes {
-                    Makes::Instance(name) => self.instances.get(name).map(|i| &i.world),
-                    Makes::World(world) => self.worlds.contains_key(world).then_some(world),
+                    Makes::Instance(name) => self.instances.get(name).map(|i| Some(&i.world)),
+                    Makes::World(world) => self.worlds.contains_key(world).then_some(Some(world)),
+                    // The runner's names for a module's or its own were
+                    // checked with the image's.
+                    Makes::Everything if !prefix.is_empty() => continue,
+                    Makes::Everything => Some(None),
                 };
                 let mut problem = |message: &str| {
                     problems.push(LinkProblem::Factory {
@@ -916,8 +959,8 @@ impl Image {
                 match world {
                     None if own => problem("and the runner declares no patches of its own"),
                     None => problem("which the image doesn't have"),
-                    Some(world) if self.is_pure(world) => {
-                        problem("but only patches implement that, so it has no substrate to make")
+                    Some(Some(world)) if !self.needs_machine(world, deployment.registry) => {
+                        problem("but nothing in that needs a machine, so there's nothing to make")
                     }
                     Some(_) => {}
                 }
@@ -1058,15 +1101,14 @@ impl Image {
         }
     }
 
-    /// Whether only patches implement `world`, so its instances have no
-    /// substrate.
-    fn is_pure(&self, world: &str) -> bool {
-        self.modules.contains_key(world)
-            || self.worlds.get(world).is_some_and(|world| {
-                world
-                    .profiles
-                    .values()
-                    .all(|profile| !profile.by.is_runner())
+    /// Whether instances of `world` have a profile that needs a machine,
+    /// unless the runner gives one's another implementation.
+    fn needs_machine(&self, world: &str, registry: &Registry) -> bool {
+        !self.modules.contains_key(world)
+            && self.worlds.get(world).is_some_and(|world| {
+                world.profiles.values().any(|profile| {
+                    profile.by.is_runner() && registry.needs_machine(&profile.interface)
+                })
             })
     }
 
@@ -1137,7 +1179,32 @@ impl InstanceLinker<'_> {
         let mut spec = self.world(name, &instance.world, config, &mut Vec::new())?;
         spec.owner = instance.owner.clone();
         spec.inputs = instance.inputs.clone();
+        let module = !matches!(self.prefix, "" | RUNNER_PREFIX);
+        // A module's importer passes it one that's made already.
+        if !(module && spec.owner == InstanceOwner::Input) {
+            self.check_made(&spec);
+        }
         Some(spec)
+    }
+
+    /// Finds a problem if `spec`, or what's attached to it, needs a machine
+    /// and no factory makes it.
+    fn check_made(&mut self, spec: &MintSpec) {
+        let mut profiles = spec.profiles.iter();
+        if spec.placement.is_none()
+            && let Some((name, profile)) =
+                profiles.find(|(_, profile)| matches!(profile.backing, Backing::Substrate))
+        {
+            self.problems.push(LinkProblem::NoFactory {
+                instance: format!("{}{}", self.prefix, spec.name),
+                world: format!("{}{}", self.prefix, spec.world),
+                profile: name.clone(),
+                interface: profile.linked.spec().interface.name.clone(),
+            });
+        }
+        for attachment in &spec.attachments {
+            self.check_made(&attachment.spec);
+        }
     }
 
     /// Links world `world`, one of whose instances is, or is attached to,
@@ -1198,12 +1265,17 @@ impl InstanceLinker<'_> {
             }
         }
         within.pop();
+        let made = profiles
+            .values()
+            .any(|profile| matches!(profile.backing, Backing::Substrate));
         complete.then(|| MintSpec {
             name: instance.to_owned(),
             world: world.to_owned(),
             prefix: self.prefix.to_owned(),
             owner: InstanceOwner::Export,
-            placement: self.placement(instance, world, !within.is_empty()),
+            placement: made
+                .then(|| self.placement(instance, world, !within.is_empty()))
+                .flatten(),
             profiles,
             module,
             inputs: IndexMap::new(),
@@ -1212,8 +1284,8 @@ impl InstanceLinker<'_> {
     }
 
     /// Returns what makes `instance` of `world`: the factory selecting it by
-    /// name, or else by its world. One attached to `instance` goes only by
-    /// its world.
+    /// name, or else by its world, or else the one making everything. One
+    /// attached to `instance` doesn't go by its name.
     fn placement(&self, instance: &str, world: &str, attached: bool) -> Option<Arc<Placement>> {
         let by_name = Makes::Instance(instance.to_owned());
         let by_world = Makes::World(world.to_owned());
@@ -1224,7 +1296,8 @@ impl InstanceLinker<'_> {
         let (factory, _) = (!attached)
             .then(|| selecting(&by_name))
             .flatten()
-            .or_else(|| selecting(&by_world))?;
+            .or_else(|| selecting(&by_world))
+            .or_else(|| selecting(&Makes::Everything))?;
         Some(Arc::new(Placement {
             factories: self.factories.clone(),
             factory: factory.clone(),
@@ -1236,7 +1309,8 @@ impl InstanceLinker<'_> {
     /// Links profile `name` of `instance`. One the runner implements is
     /// configured with its instance's `config` and linked to the instance's
     /// remote for it, if any, or else the registry's implementation of its
-    /// interface.
+    /// interface, which an instance's factory replaces if that needs a
+    /// machine.
     fn profile(
         &self,
         instance: &str,
@@ -1271,9 +1345,12 @@ impl InstanceLinker<'_> {
         // A runner may implement a patch's interface itself.
         let remote = linked.as_ref().is_some_and(|l| l.attachment().is_some());
         let backing = match &profile.by {
-            _ if remote => Backing::Substrate,
+            _ if remote => Backing::Harness,
             _ if module => Backing::Module,
-            Implementer::Runner => Backing::Substrate,
+            Implementer::Runner if self.deployment.registry.needs_machine(&profile.interface) => {
+                Backing::Substrate
+            }
+            Implementer::Runner => Backing::Harness,
             Implementer::Patch(binding) => Backing::Patch(binding.clone()),
             Implementer::Attached { index, profile } => Backing::Attached {
                 index: *index,

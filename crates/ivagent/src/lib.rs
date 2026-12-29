@@ -56,9 +56,7 @@ pub use middleware::{
     Caller, Layer, LayerKind, MIDDLEWARE_INTERFACE, Middleware, NEXT, NextArgs, Selector, Site,
     Stack,
 };
-pub use mint::{
-    FactoryBinding, InstanceFactory, LIFECYCLE, LocalFactory, Makes, Mint, Reach, RemoteFactory,
-};
+pub use mint::{FactoryBinding, InstanceFactory, LIFECYCLE, Makes, Mint, Reach, RemoteFactory};
 pub use object::{OBJECT, ObjectArgs};
 pub use script::{SCRIPT, ScriptArgs};
 pub use store::{AgentEvent, ConversationStore, Entry, MemoryStore, NewConversation, Session};

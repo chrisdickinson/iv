@@ -407,7 +407,8 @@ patch r {
         .unwrap();
     let harness = ivcore::spawn(None);
     let outcome = runtime
-        .instantiate(&harness)
+        .instantiate(&harness, IndexMap::new())
+        .unwrap()
         .call("r", START, json!({"message": "go"}), CallOptions::default())
         .unwrap()
         .outcome()

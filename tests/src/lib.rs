@@ -1,10 +1,16 @@
 //! Shared fixtures for the workspace's integration tests.
 
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use ivcore::Schema;
+use indexmap::IndexMap;
+use ivagent::mcp::server::{self, Handler};
+use ivagent::mcp::{Auth, McpServer, Transport};
+use ivagent::serve::Workspace;
+use ivagent::{ExportInstance, FactoryBinding, Makes, RemoteFactory, Runtime};
+use ivcore::{HarnessHandle, Schema};
 use ivllm::{FinishReason, Message, Provider, ProviderError, Request, Response, ToolChoice, Usage};
 
 pub mod mcp;
@@ -15,6 +21,42 @@ pub fn scratch(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("iv-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     dir
+}
+
+/// Returns a factory making everything, whose instances are all the directory
+/// `root` of this machine, as `ivsrv tools --root <root>` serves it.
+#[track_caller]
+pub fn host(root: impl Into<PathBuf>) -> IndexMap<String, FactoryBinding> {
+    let workspace = Workspace::new(&ivconfig::prelude().unwrap(), root.into()).unwrap();
+    let factory = RemoteFactory::new(Arc::new(serve(Arc::new(workspace))));
+    let binding = FactoryBinding::new(Arc::new(factory), None, [Makes::Everything]);
+    IndexMap::from([("host".to_owned(), binding)])
+}
+
+/// Instantiates `runtime`'s exported world, passing it a new instance for each
+/// of its inputs.
+#[track_caller]
+pub fn instantiate(runtime: &Runtime, harness: &HarnessHandle) -> Arc<ExportInstance> {
+    let world = &runtime.exports;
+    let inputs = world.inputs().into_iter();
+    let inputs = inputs
+        .map(|(name, _)| (name.to_owned(), world.mint(name).unwrap()))
+        .collect();
+    runtime.instantiate(harness, inputs).unwrap()
+}
+
+/// Serves `handler` on a local port, for as long as the test's runtime runs.
+#[track_caller]
+pub fn serve(handler: Arc<dyn Handler>) -> McpServer {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+    let url = format!("http://{}{}", listener.local_addr().unwrap(), server::PATH);
+    tokio::spawn(async move { axum::serve(listener, server::router(handler)).await });
+    McpServer::new(Transport::Http {
+        url,
+        auth: Auth::None,
+    })
 }
 
 /// What a [`ScriptedProvider`] received in one request.

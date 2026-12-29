@@ -284,7 +284,9 @@ async fn who(export: &Arc<ExportInstance>, profile: &str, hook: &str) -> String 
 #[tokio::test]
 async fn test_an_imported_world_is_instantiated_where_its_declared() {
     let (outer, inner, runtime) = link("modules-shared");
-    let export = runtime.instantiate(&ivcore::spawn(None));
+    let export = runtime
+        .instantiate(&ivcore::spawn(None), IndexMap::new())
+        .unwrap();
     // Passed `box`, the module reads it.
     let theirs = who(&export, "shared", "theirs_in").await;
     assert!(theirs.starts_with("outer:"), "{theirs}");
@@ -364,7 +366,9 @@ async fn test_the_importers_middleware_covers_what_it_passes() {
         ..Layer::patch("deny")
     };
     let (outer, _, runtime) = link_with("modules-middleware", Arc::new([deny]));
-    let export = runtime.instantiate(&ivcore::spawn(None));
+    let export = runtime
+        .instantiate(&ivcore::spawn(None), IndexMap::new())
+        .unwrap();
     // The module reads `box`, passed in as its `code`: the importer's
     // intercept on `box` refuses it, naming the instance it was passed.
     let call = export
