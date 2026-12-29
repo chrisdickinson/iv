@@ -163,7 +163,7 @@ async fn main() -> anyhow::Result<()> {
                 .with_context(|| format!("reading image `{}`", path.display()))?;
             Image::from_json(&text).with_context(|| format!("loading `{}`", path.display()))?
         }
-        None => ivconfig::build(&Config::load(&cli.config)?)?,
+        None => ivconfig::build(&Config::load_for(&cli.config, ivtui::INTERFACES)?)?,
     };
     if let Command::Build { output } = &command {
         let json = image.to_json();
@@ -463,7 +463,15 @@ async fn import(
         .with_context(|| format!("listing the tools of {origin}"))?;
     let text = std::fs::read_to_string(config)
         .with_context(|| format!("reading `{}`", config.display()))?;
-    let imported = ivconfig::import(&text, config, interface, &origin, &offers, tools)?;
+    let imported = ivconfig::import(
+        &text,
+        config,
+        ivtui::INTERFACES,
+        interface,
+        &origin,
+        &offers,
+        tools,
+    )?;
     for note in &imported.notes {
         eprintln!("{note}");
     }

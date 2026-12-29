@@ -1,7 +1,9 @@
-// The interfaces the TUI defines, for the patches a runner declares for its
-// triggers. A patch may call an MCP server that implements one (`implement
-// Voice { … }`), or stand in for one itself. The TUI implements `Rex` and
-// `RexCommand` (rex.rs), unless the runner names a server for them.
+// The interfaces the TUI defines, beside the prelude's: what's around the
+// harness, where it's running. A harness and its runner may both use them.
+// The TUI implements `Neovim`, `Rex` and `RexCommand` itself (nvim.rs,
+// rex.rs), in its own process, whatever makes the instance; a runner
+// implements `Voice` with an MCP server (`implement Voice { … }`), and
+// may do the same for any other. A patch can stand in for one too.
 
 // Dictation: iv-voice (utils/iv-voice, built with `just voice`) listens on
 // the microphone until you pause (or `stop`), and transcribes on the Mac.
@@ -36,12 +38,81 @@ interface Refine {
     }
 }
 
+// The Neovim the harness runs in, over its RPC socket. Windows are named by
+// their ids, which stay the same while they're open, and tabs by number.
+interface Neovim {
+    binding
+    config {
+        param root "string" optional=#true description="The directory relative paths resolve against; the runner's root by default."
+        param socket "string" optional=#true description="Neovim's RPC address; `$NVIM`, which Neovim sets in its terminals, by default."
+    }
+    instructions """
+        You're running in a Neovim terminal, beside the user's editor. Use \
+            `{{tool.windows}}` to see what's open before changing it, and show the user \
+            code by opening it rather than pasting it. Leave the window marked `harness` \
+            (where you're running) alone.
+        """
+    tool windows {
+        description "Lists Neovim's tabs and their windows: each window's id, file, cursor line, and whether it's focused or has unsaved changes."
+        returns "any"
+    }
+    tool open {
+        description "Opens a file in Neovim, optionally at a line. By default it opens in a split to the right of the focused window, without moving focus."
+        param path "string" description="A path relative to the workspace root."
+        param line "integer" optional=#true description="The line to show, counting from 1."
+        param split "string" optional=#true description="Where to open it: `right` (the default), `below`, or `tab` (a new tab, which becomes current)."
+        param window "integer" optional=#true description="An existing window to show the file in, instead of a split."
+        param focus "boolean" optional=#true description="Whether to move focus to the file's window; false by default."
+        returns "any"
+    }
+    tool focus {
+        description "Moves Neovim's focus to a window, or to a tab."
+        param window "integer" optional=#true description="The window's id."
+        param tab "integer" optional=#true description="The tab's number, counting from 1."
+        returns "any"
+    }
+    tool move_tab {
+        description "Moves a tab to another position in Neovim's tab line."
+        param tab "integer" description="The tab's number, counting from 1."
+        param to "integer" description="Its new number."
+        returns "any"
+    }
+    tool close {
+        description "Closes a Neovim window. A window with the only view of unsaved changes stays open."
+        param window "integer" description="The window's id."
+        returns "any"
+    }
+    tool read {
+        description "Reads lines from a Neovim buffer as the editor has it, unsaved edits included, with the cursor line and the last visual selection."
+        param path "string" optional=#true description="A path relative to the workspace root; the focused window's buffer by default."
+        param window "integer" optional=#true description="A window whose buffer to read, instead of `path`."
+        param offset "integer" optional=#true description="The first line to read, counting from 1."
+        param limit "integer" optional=#true description="How many lines to read; at most 2000."
+        returns "any"
+    }
+    tool annotate {
+        description "Adds a note to lines of a file in Neovim, shown as a diagnostic beside the code, until cleared."
+        param path "string" description="A path relative to the workspace root."
+        param line "integer" description="The line to annotate, counting from 1."
+        param end_line "integer" optional=#true description="The last line the note covers, if more than one."
+        param message "string" description="The note."
+        param severity "string" optional=#true description="`error`, `warn`, `info` (the default), or `hint`."
+        returns "any"
+    }
+    tool clear_annotations {
+        description "Removes notes added with `{{tool.annotate}}`, from one file or from all of them."
+        param path "string" optional=#true description="A path relative to the workspace root; every file by default."
+        returns "any"
+    }
+}
+
 // The Rex session the harness runs in: its tabs and panes. Tools can't leave
 // that session. Panes are named by the end of their id.
 interface Rex {
     binding
     config {
         param block "string" optional=#true description="The harness's pane, whose session the tools see; `$REX_BLOCK`, which Rex sets in its terminals, by default."
+        param server "string" optional=#true description="The Rex server's address, `unix://…`; `$REX_SERVER`, which Rex sets too, by default."
     }
     instructions """
         You're running in a pane of the user's terminal, Rex. When they mention \
@@ -67,19 +138,20 @@ interface Rex {
 }
 
 // Commands in panes of their own, beside the harness, for what the user should
-// watch or that never exits, e.g. a dev server. It takes no input for a
-// pane, since text typed at a shell escapes `allow`.
+// watch or that never exits, e.g. a dev server. They run where the TUI does,
+// whatever makes the instance, so it's the runner that allows them. It takes no
+// input for a pane, since text typed at a shell escapes `allow`.
 interface RexCommand {
-    binding {
-        param allow "array" items="string" description="The prefixes a command must start with, e.g. `just dev`."
-    }
+    binding
     config {
+        param allow "array" items="string" description="The prefixes a command must start with, e.g. `just dev`."
         param block "string" optional=#true description="The harness's pane; `$REX_BLOCK` by default."
+        param server "string" optional=#true description="The Rex server's address, `unix://…`; `$REX_SERVER`, which Rex sets too, by default."
         param root "string" optional=#true description="The directory commands run in; the runner's root by default."
     }
-    instructions "`{{tool.start}}` runs a command in a pane the user can see, and returns at once. Use it for servers and watchers. Commands must start with one of: {{binding.allow | code | join}}."
+    instructions "`{{tool.start}}` runs a command in a pane the user can see, and returns at once. Use it for servers and watchers. Only some commands are allowed; a refusal lists them."
     tool start {
-        description "Starts a command, without a shell, in a new pane beside yours, leaving the user's focus where it is. Returns the pane's id. Allowed prefixes: {{binding.allow | code | join}}."
+        description "Starts a command in a new pane beside yours, leaving the user's focus where it is. Returns the pane's id. There's no shell syntax: no pipes or `&&`."
         param args "array" items="string" description=#"The program and its arguments, one per item, e.g. ["just", "dev"]."#
         param label "string" optional=#true description="A short name for the pane."
         param split "string" optional=#true description="Where to open it: `right` (the default), `below`, or `tab` (a new tab)."

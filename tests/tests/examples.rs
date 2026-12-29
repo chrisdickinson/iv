@@ -48,7 +48,7 @@ async fn test_examples_build_and_link() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     examples.push((repo.clone(), vec![repo.join("runner.kdl")]));
     for (dir, runners) in examples {
-        let config = Config::load(&dir.join("iv.kdl")).unwrap();
+        let config = Config::load_for(&dir.join("iv.kdl"), ivtui::INTERFACES).unwrap();
         build(&config).unwrap_or_else(|error| panic!("{}: {error}", dir.display()));
         assert!(!runners.is_empty(), "{} has no runner", dir.display());
         for path in runners {

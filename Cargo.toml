@@ -52,6 +52,8 @@ indexmap = { version = "2.14.2", features = ["serde"] }
 # transcript view needs to pin scrolling to the bottom of wrapped text.
 ratatui = { version = "0.30.2", features = ["crossterm_0_29", "unstable-rendered-line-info"] }
 regex = "1.13.2"
+# Decodes `$REX_SERVER`, a `unix://` URL. Already in the tree through url.
+percent-encoding = "2.3.2"
 # MessagePack, the wire format of Neovim's RPC API, for the `nvim` tools.
 rmpv = "1.3.1"
 # `form` posts OAuth token and refresh requests.
@@ -79,6 +81,8 @@ sqlx = { version = "0.9.1", default-features = false, features = [
 kdl = "6"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+# Speaks to Rex's server, over a Unix socket, for the `Rex` tools.
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 # Measures chars in terminal cells, for the TUI's input wrapping. Already in

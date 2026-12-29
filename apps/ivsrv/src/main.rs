@@ -19,8 +19,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Serves this machine's tools (`ReadFs`, `WriteFs`, `Command`, `Shell`,
-    /// `Neovim`) over MCP, as one of a runner's factories, or from inside a VM
+    /// Serves this machine's tools (`ReadFs`, `WriteFs`, `Command`,
+    /// `Shell`) over MCP, as one of a runner's factories, or from inside a VM
     /// one made. It takes no harness or runner. Whoever can reach it can run
     /// anything.
     Tools(tools::Options),

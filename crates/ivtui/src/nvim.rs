@@ -16,8 +16,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::interface::{Provided, Request};
-use crate::world::ToolImpl;
+use ivagent::interface::{Provided, Request};
+use ivagent::{Registry, ToolImpl};
 
 /// How long a call may take, connecting included. Neovim answers between
 /// its own work, which is quick unless it's blocked on the user (e.g. at a
@@ -30,7 +30,7 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 struct Settings {
     /// The directory relative paths resolve against; the runner's root by
     /// default.
-    #[serde(default = "crate::tools::here")]
+    #[serde(default = "crate::here")]
     root: PathBuf,
     /// Neovim's RPC address: a socket path, or `host:port`. `$NVIM` if
     /// unset, read at each call.
@@ -38,7 +38,12 @@ struct Settings {
     socket: Option<String>,
 }
 
-pub fn provide(request: &Request<'_>) -> anyhow::Result<Vec<Provided>> {
+/// Registers the implementation with `registry`.
+pub(crate) fn register(registry: &mut Registry) {
+    registry.register("Neovim", provide);
+}
+
+fn provide(request: &Request<'_>) -> anyhow::Result<Vec<Provided>> {
     let settings: Settings = request.config()?;
     let nvim = Arc::new(Nvim::new(request.resolve(&settings.root), settings.socket));
     let mut provided = Vec::with_capacity(request.tools.len());

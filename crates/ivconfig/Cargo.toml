@@ -17,6 +17,7 @@ kdl.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+ivtui.workspace = true
 tokio.workspace = true
 
 [lints]

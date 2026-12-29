@@ -20,8 +20,9 @@ provider main
 // MARK: Worlds
 // A world is a type, named in PascalCase; instances, profiles and patches
 // are named in kebab-case. It's made of profiles, each `profile <name>
-// "<interface>"`. `ReadFs`, `WriteFs`, `Command`, `Time` and `Neovim` come
-// from the prelude (crates/ivconfig/src/std.kdl); each patch also gets one, `patch:<name>`,
+// "<interface>"`. `ReadFs`, `WriteFs`, `Command` and `Time` come from the
+// prelude (crates/ivconfig/src/std.kdl), and `Neovim` from the TUI
+// (crates/ivtui/src/tui.kdl); each patch also gets one, `patch:<name>`,
 // with a tool per hook, named after it. A profile's `binding` is baked into
 // the image, and model-facing text may use it; its config (e.g. `root`,
 // which defaults to the runner's root) is the runner's, per instance.

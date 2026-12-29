@@ -379,7 +379,7 @@ a second interface a factory may also implement.
 A **Runner** names its factories and says which instances each makes, by
 name, by world, or as whatever no other makes (`factory <name> { …; max N;
 makes … }`). `max` counts them all. The runner's own machine is one like any
-other: `ivsrv tools` serves its files, commands and Neovim, or a copy of a
+other: `ivsrv tools` serves its files and commands, or a copy of a
 directory per instance. An instance with a profile that needs a machine and no
 factory doesn't link.
 

@@ -51,10 +51,12 @@ pub struct Import {
 /// `path`. `origin` describes the server, for a new interface's comment. The
 /// interface gets the tools it already lists and those in `add`; with
 /// neither, every tool offered. Fails if the server doesn't offer one of
-/// `add`.
+/// `add`. The harness may use the interfaces `frontend` defines, as
+/// [`Config::load_for`] says.
 pub fn import(
     text: &str,
     path: &Path,
+    frontend: &str,
     name: &str,
     origin: &str,
     offers: &[Offer],
@@ -150,7 +152,7 @@ pub fn import(
     };
 
     let rendered = interface.to_string();
-    verify(&rendered, path, name, offers)?;
+    verify(&rendered, path, frontend, name, offers)?;
     Ok(Import {
         text: doc.to_string(),
         interface: rendered.trim_matches('\n').to_owned(),
@@ -259,8 +261,14 @@ fn tool_name(node: &KdlNode) -> Option<&str> {
 
 /// Parses the interface back and checks the server satisfies it, so an
 /// import never writes an interface its own server fails.
-fn verify(rendered: &str, path: &Path, name: &str, offers: &[Offer]) -> Result<(), ConfigError> {
-    let config = Config::parse(rendered, path)?;
+fn verify(
+    rendered: &str,
+    path: &Path,
+    frontend: &str,
+    name: &str,
+    offers: &[Offer],
+) -> Result<(), ConfigError> {
+    let config = Config::parse_for(rendered, path, frontend)?;
     let interface = &config.interfaces[name];
     let provided: Vec<Implemented<'_>> = offers
         .iter()
@@ -750,7 +758,7 @@ mod tests {
     fn test_import_appends_new_interface() {
         let path = Path::new("iv.kdl");
         let before = "provider main\n\n// Agents.\npatch a {\n    hook start\n    agent a {\n        provider \"main\"\n    }\n}\n";
-        let imported = import(before, path, "issues", "mcp `x`", &offers(), &[]).unwrap();
+        let imported = import(before, path, "", "issues", "mcp `x`", &offers(), &[]).unwrap();
         assert!(imported.created);
         assert_eq!(imported.tools, 3);
         assert_eq!(
@@ -852,7 +860,7 @@ patch a {
     }
 }
 "#;
-        let imported = import(before, path, "issues", "mcp `x`", &offers(), &[]).unwrap();
+        let imported = import(before, path, "", "issues", "mcp `x`", &offers(), &[]).unwrap();
         assert!(!imported.created);
         assert!(
             imported
@@ -893,7 +901,7 @@ patch a {
         Config::parse(after, path).unwrap();
 
         // Importing again changes nothing.
-        let again = import(after, path, "issues", "mcp `x`", &offers(), &[]).unwrap();
+        let again = import(after, path, "", "issues", "mcp `x`", &offers(), &[]).unwrap();
         assert_eq!(&again.text, after);
     }
 
@@ -902,7 +910,7 @@ patch a {
         let path = Path::new("iv.kdl");
         let import = |text: &str, add: &[&str]| {
             let add: Vec<String> = add.iter().map(|&tool| tool.to_owned()).collect();
-            super::import(text, path, "issues", "mcp `x`", &offers(), &add)
+            super::import(text, path, "", "issues", "mcp `x`", &offers(), &add)
         };
         let tools = |text: &str| -> Vec<String> {
             Config::parse(text, path).unwrap().interfaces["issues"]
