@@ -193,6 +193,8 @@ impl Registry {
             .register_machine("Command", tools::command::provide)
             .register_machine("Shell", tools::shell::provide)
             .register_machine("Neovim", tools::nvim::provide)
+            .register("Rex", tools::rex::provide)
+            .register("RexCommand", tools::rex::provide)
             .register("Time", tools::time::provide)
             .register_world(MIDDLEWARE_INTERFACE, middleware::provide)
             .register_world(HISTORY_INTERFACE, history::provide)
