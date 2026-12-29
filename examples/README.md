@@ -17,6 +17,7 @@ took almost six minutes, and most others one or two.
 | [chat](#chat) | one, with read-only files | LM Studio (two models), or Bedrock |
 | [triggers](#triggers) | a chat, and two that work on your prompt | LM Studio and Apple's on-device model |
 | [mcp](#mcp) | one, with an MCP server's tools | spawns the server |
+| [trivia](#trivia) | one that remembers, with two of an MCP server's tools | spawns the server |
 | [research](#research) | a lead that calls researchers | LM Studio |
 | [review](#review) | two at once, then one that merges their reports | LM Studio |
 | [sandbox](#sandbox) | a coding agent | a fresh copy of a project per run |
@@ -56,6 +57,24 @@ ivcli -c examples/mcp/iv.kdl -r examples/mcp/runner.kdl import Todo
 ```
 
 ![mcp](mcp/demo.gif)
+
+## trivia
+
+`mcp`, with a server that wasn't written for it:
+[trivia](https://github.com/chrisdickinson/trivia), a semantic memory store.
+Put `trivia` on your `PATH` first (`cargo install --path apps/cli` in a checkout
+of it). It offers ten tools, and the agent needs two, so in `examples/trivia`:
+
+```sh
+ivcli import Trivia --tool memorize --tool recall
+```
+
+![import](trivia/demo-import.gif)
+
+`--memory` forgets conversations when ivcli exits, but trivia doesn't. The
+example's memories are in `examples/trivia/trivia.db`, apart from your own.
+
+![trivia](trivia/demo.gif)
 
 ## research
 
