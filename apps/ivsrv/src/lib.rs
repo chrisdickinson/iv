@@ -71,28 +71,7 @@ impl Source {
     /// it.
     pub async fn load(&self, image: &Image, runner: RunnerConfig) -> anyhow::Result<Harness> {
         let (store, tree) = self.stores(&runner).await?;
-        let (events, _) = broadcast::channel(EVENTS);
-        let services = Services {
-            store: store.clone(),
-            events: events.clone(),
-            middleware: runner.middleware.clone().into(),
-        };
-        let factories = runner.factories();
-        let mut builtin = Registry::builtin();
-        ivscript::register(&mut builtin);
-        // They act where the harness runs: only a client could reach another
-        // machine's editor.
-        ivtui::register(&mut builtin);
-        let runtime = runner.link(image, &services, &builtin, &factories)?;
-        tracing::info!(image = %runtime.image, "linked");
-        Ok(Harness {
-            handle: ivcore::spawn(tree),
-            runtime,
-            store,
-            events,
-            runner,
-            factories,
-        })
+        Harness::link(image, runner, store, tree)
     }
 
     async fn stores(
@@ -138,6 +117,49 @@ pub struct Harness {
 }
 
 impl Harness {
+    /// Links `image` against `runner`, keeping conversations in `store` and
+    /// the Activation Tree in `tree`, if anywhere.
+    pub fn link(
+        image: &Image,
+        runner: RunnerConfig,
+        store: Arc<dyn ConversationStore>,
+        tree: Option<Arc<dyn TreeStore>>,
+    ) -> anyhow::Result<Self> {
+        let (events, _) = broadcast::channel(EVENTS);
+        let services = Services {
+            store: store.clone(),
+            events: events.clone(),
+            middleware: runner.middleware.clone().into(),
+        };
+        let factories = runner.factories();
+        let mut builtin = Registry::builtin();
+        ivscript::register(&mut builtin);
+        // They act where the harness runs: only a client could reach another
+        // machine's editor.
+        ivtui::register(&mut builtin);
+        let runtime = runner.link(image, &services, &builtin, &factories)?;
+        tracing::info!(image = %runtime.image, "linked");
+        Ok(Self {
+            handle: ivcore::spawn(tree),
+            runtime,
+            store,
+            events,
+            runner,
+            factories,
+        })
+    }
+
+    /// Links only the patches `runner` declares, for its triggers to call: a
+    /// frontend's own harness. It keeps nothing after the process ends.
+    pub fn own(runner: RunnerConfig) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            runner.database_url.is_none(),
+            "a frontend's harness keeps nothing; remove `database_url`"
+        );
+        let store = Arc::new(MemoryStore::default());
+        Self::link(&Image::default(), runner, store, None)
+    }
+
     /// Checks each factory, so one that can't make instances is known
     /// before an agent needs one.
     pub async fn check(&self) -> anyhow::Result<()> {
@@ -165,5 +187,23 @@ impl Harness {
             triggers,
             limit,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn test_own_refuses_a_database() {
+        let path = Path::new("tui.kdl");
+        let runner = RunnerConfig::parse(r#"database_url "postgres://localhost/iv""#, path);
+        let error = Harness::own(runner.unwrap()).err().unwrap();
+        assert_eq!(
+            error.to_string(),
+            "a frontend's harness keeps nothing; remove `database_url`"
+        );
     }
 }

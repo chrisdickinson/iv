@@ -184,8 +184,9 @@ impl fmt::Display for Requirement {
 
 // MARK: Images
 
-/// A harness as data.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// A harness as data. The default is an empty one, for a runner that has only
+/// its own patches.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Image {
     /// The image's own world, unnamed, which its consumers (the TUI,
     /// `ivcli`, the runner's triggers and middleware) instantiate: each

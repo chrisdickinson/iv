@@ -1,12 +1,13 @@
 //! Key bindings as the user sees them, in the help overlay. `App::on_key`
 //! and `Input::handle` implement them; keep [`BINDINGS`] in step with those.
 
-use ivagent::Trigger;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
+
+use crate::{Bound, Home};
 
 /// Where a binding applies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,9 +86,14 @@ pub(crate) const BINDINGS: &[Binding] = &[
 
 /// Draws every binding in a box over the middle of the screen, in two
 /// columns when they fit, scrolled by `scroll` (clamped) when they don't.
-pub(crate) fn draw(frame: &mut Frame, scroll: &mut usize, triggers: &[Trigger]) {
+pub(crate) fn draw(frame: &mut Frame, scroll: &mut usize, triggers: &[Bound]) {
     let mut left = section_lines(&[(Anywhere, "anywhere"), (Menu, "menus")]);
-    left.extend(trigger_lines(triggers));
+    left.extend(trigger_lines(triggers, Home::Own, "the TUI's triggers"));
+    left.extend(trigger_lines(
+        triggers,
+        Home::Server,
+        "the harness's triggers",
+    ));
     let right = section_lines(&[(Message, "message"), (Editing, "editing")]);
     let widest = |lines: &[Line]| lines.iter().map(Line::width).max().unwrap_or(0);
     let (left_width, right_width) = (widest(&left), widest(&right));
@@ -141,11 +147,12 @@ pub(crate) fn draw(frame: &mut Frame, scroll: &mut usize, triggers: &[Trigger]) 
     frame.render_widget(Paragraph::new(lines).block(block).scroll((offset, 0)), rect);
 }
 
-/// The runner's triggers, as a section, if it has any.
-fn trigger_lines(triggers: &[Trigger]) -> Vec<Line<'static>> {
+/// The triggers `home` runs, as a section, if it has any.
+fn trigger_lines(triggers: &[Bound], home: Home, title: &'static str) -> Vec<Line<'static>> {
     let rows: Vec<(String, String)> = triggers
         .iter()
-        .map(|trigger| {
+        .filter(|bound| bound.home == home)
+        .map(|Bound { trigger, .. }| {
             let keys = [
                 trigger
                     .command
@@ -155,6 +162,7 @@ fn trigger_lines(triggers: &[Trigger]) -> Vec<Line<'static>> {
             ];
             let keys = keys.into_iter().flatten().collect::<Vec<_>>().join(" ");
             let name = match trigger.finish {
+                _ if keys.is_empty() => format!("{} (the TUI's is used)", trigger.name),
                 Some(_) => format!("{} (again to finish)", trigger.name),
                 None => trigger.name.clone(),
             };
@@ -164,7 +172,7 @@ fn trigger_lines(triggers: &[Trigger]) -> Vec<Line<'static>> {
     let Some(width) = rows.iter().map(|(keys, _)| keys.chars().count()).max() else {
         return Vec::new();
     };
-    let mut lines = vec![Line::default(), Line::from("triggers").bold()];
+    let mut lines = vec![Line::default(), Line::from(title).bold()];
     for (keys, name) in rows {
         lines.push(Line::from(vec![
             Span::raw(format!(" {keys:width$}  ")).cyan(),

@@ -114,7 +114,7 @@ nuke:
 	docker compose down --volumes
 
 # Builds iv-voice, the dictation MCP server (macOS 26+), into
-# target/iv-voice, where runner.kdl's `implement Voice` finds it.
+# target/iv-voice, where tui.kdl's `implement Voice` finds it.
 [macos]
 voice:
 	swift build -c release --package-path utils/iv-voice

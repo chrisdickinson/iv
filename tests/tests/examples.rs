@@ -1,11 +1,12 @@
 //! Every example in `examples/` builds, and links against each of its
-//! runners, as the repo's own harness does. Linking compiles scripts, so it needs the script toolchain
-//! (`just script-toolchain`), and is skipped without it.
+//! runners, as the repo's own harness does. So does each `tui.kdl`, alone.
+//! Linking compiles scripts, so it needs the script toolchain (`just
+//! script-toolchain`), and is skipped without it.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use ivagent::{MemoryStore, Registry, Services};
+use ivagent::{Image, MemoryStore, Registry, Services};
 use ivconfig::{Config, RunnerConfig, assemble, build};
 use ivscript::Toolchain;
 use tokio::sync::broadcast;
@@ -51,7 +52,8 @@ async fn test_examples_build_and_link() {
         let config = Config::load_for(&dir.join("iv.kdl"), ivtui::INTERFACES).unwrap();
         build(&config).unwrap_or_else(|error| panic!("{}: {error}", dir.display()));
         assert!(!runners.is_empty(), "{} has no runner", dir.display());
-        for path in runners {
+        let own = Some(dir.join("tui.kdl")).filter(|path| path.exists());
+        for path in runners.into_iter().chain(own) {
             let runner = RunnerConfig::load_for(&path, ivtui::INTERFACES).unwrap();
             if !toolchain {
                 continue;
@@ -64,8 +66,13 @@ async fn test_examples_build_and_link() {
             let mut registry = Registry::builtin();
             ivscript::register(&mut registry);
             ivtui::register(&mut registry);
-            let runtime = assemble(&config, &runner, &services, &registry)
-                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            let linked = if path.ends_with("tui.kdl") {
+                let factories = runner.factories();
+                runner.link(&Image::default(), &services, &registry, &factories)
+            } else {
+                assemble(&config, &runner, &services, &registry)
+            };
+            let runtime = linked.unwrap_or_else(|error| panic!("{}: {error}", path.display()));
             runner
                 .triggers(&runtime)
                 .unwrap_or_else(|error| panic!("{}: {error}", path.display()));

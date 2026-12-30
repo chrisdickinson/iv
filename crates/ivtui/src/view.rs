@@ -1,5 +1,6 @@
 //! Rendering.
 
+use indexmap::IndexSet;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Style, Stylize};
@@ -170,18 +171,15 @@ impl App {
             right.push(Span::raw("· Esc cancels ").yellow());
         }
         // Triggers' calls, e.g. dictation: what finishes and cancels them.
-        let mut fired: Vec<&str> = Vec::new();
+        let mut fired: IndexSet<usize> = IndexSet::new();
         for call in self.triggered.values().filter(|call| !call.finish) {
-            let trigger = &self.triggers[call.index];
-            if !fired.contains(&trigger.name.as_str()) {
-                fired.push(&trigger.name);
-            }
+            fired.insert(call.index);
         }
         if let Some(&last) = fired.last() {
-            let trigger = self.triggers.iter().find(|t| t.name == last);
+            let trigger = &self.triggers[last].trigger;
             let finish = trigger
-                .filter(|t| t.finish.is_some())
-                .and_then(|t| t.keys)
+                .keys
+                .filter(|_| trigger.finish.is_some())
                 .map(|keys| format!("{keys} finishes · "))
                 .unwrap_or_default();
             let esc = if self.running.is_none() && self.watch.is_none() {
@@ -189,8 +187,12 @@ impl App {
             } else {
                 ""
             };
+            let names: Vec<&str> = fired
+                .iter()
+                .map(|&index| self.triggers[index].trigger.name.as_str())
+                .collect();
             right
-                .push(Span::raw(format!(" {spinner} {} · {finish}{esc}", fired.join(", "))).cyan());
+                .push(Span::raw(format!(" {spinner} {} · {finish}{esc}", names.join(", "))).cyan());
         }
         if !self.mouse {
             right.push(Span::raw(" mouse off · F2 ").magenta());

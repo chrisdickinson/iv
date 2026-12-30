@@ -6,6 +6,7 @@ use ivagent::server::protocol::{
     AttachInstance, CloseInstance, CreateInstance, InstanceRef, Lifetime, ListInstances,
 };
 use ivagent::server::{self, Client, Notices};
+use ivtui::Connected;
 
 /// The instance the TUI calls into.
 pub enum Using {
@@ -18,6 +19,7 @@ pub enum Using {
 /// still there. One that lasts as long as the connection is closed.
 pub async fn run(
     (client, notices): (Client, Notices),
+    own: anyhow::Result<Option<Connected>>,
     patch: String,
     using: Using,
 ) -> anyhow::Result<Option<InstanceRef>> {
@@ -28,9 +30,12 @@ pub async fn run(
     };
     let instance = attached.info.instance.clone();
     let result = ivtui::run(ivtui::Options {
-        client: client.clone(),
-        notices,
-        attached,
+        server: Connected {
+            client: client.clone(),
+            notices,
+            attached,
+        },
+        own,
         patch,
     })
     .await;
@@ -51,9 +56,14 @@ pub async fn run(
 }
 
 /// Runs the TUI against the harness at `url`.
-pub async fn tui(url: &str, patch: String, using: Using) -> anyhow::Result<()> {
+pub async fn tui(
+    url: &str,
+    own: anyhow::Result<Option<Connected>>,
+    patch: String,
+    using: Using,
+) -> anyhow::Result<()> {
     let connected = connect(url, "ivtui").await?;
-    if let Some(instance) = run(connected, patch, using).await? {
+    if let Some(instance) = run(connected, own, patch, using).await? {
         eprintln!("still running; to return:\n  ivcli tui --server {url} --attach {instance}");
     }
     Ok(())

@@ -152,7 +152,8 @@ the answer follows the arrow.
 - [x] Connection-scoped and detached instances, the latter with a time limit
 - [ ] Logging in, and who may act for an owner; until then the server refuses addresses beyond loopback
 - [ ] Clients lend instances, e.g. a laptop's `Neovim`, called back over their connection
-- [ ] ivtui as a harness itself: `tidy` and `voice` patches run where it does, and the server's exports reach it over MCP
+- [x] ivtui runs a harness of its own (#65): `tui.kdl`, with `voice` and `refine`; see `docs/server.md`
+- [ ] The server's exports reach the TUI's harness, or another, over MCP
 - [ ] Harnesses inside harnesses: an inner one asks the outer for completions, so no provider key enters a VM
 - [ ] Budgets per owner
 - [ ] ivtui reconnects when its connection drops

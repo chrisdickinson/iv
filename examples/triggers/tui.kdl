@@ -1,0 +1,56 @@
+// The TUI's own harness: the prompt tools run beside it, on Apple's on-device
+// model, which answers in about a second.
+provider small {
+    kind "apple"
+    capabilities "tools" "structured_output" context_size=4096
+}
+
+patch tidy {
+    hook start {
+        param text "string"
+        out "tidy"
+    }
+    agent tidy {
+        provider "small"
+        system "Rewrite the user's text to be shorter and clearer, keeping its meaning. If it asks a question, keep it a question; never answer it. Reply with only the rewrite."
+        prompt "Rewrite this:\n\n{{text}}"
+        reply "reply"
+    }
+    terminal reply {
+        param text "string"
+    }
+}
+
+// Replaces what you've typed with a tidier version.
+trigger tidy {
+    call "patch:tidy"
+    command "/tidy"
+    keys "ctrl-alt-t"
+    into "replace"
+}
+
+patch title {
+    hook start {
+        param text "string"
+        out "title"
+    }
+    agent title {
+        provider "small"
+        prompt "Name the topic of this text:\n\n{{text}}"
+        // An exit makes the model fill in a schema instead of replying.
+        exit titled {
+            param text "string" description="The topic, in two to five words."
+        }
+        titled "titled"
+    }
+    terminal titled {
+        param text "string"
+    }
+}
+
+// Shows a title for it in the transcript.
+trigger title {
+    call "patch:title"
+    command "/title"
+    into "note"
+}
