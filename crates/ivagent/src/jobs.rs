@@ -299,6 +299,7 @@ impl Jobs {
         let options = CallOptions {
             session: ctx.session,
             caller: Some(caller(ctx.record, &id)),
+            authority: ctx.authority.clone(),
         };
         let call = match ctx.harness.call(&patch, START, arguments, options) {
             Ok(call) => call,
@@ -653,6 +654,7 @@ pub fn notice(ended: &[(Arc<Job>, Outcome)]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use async_trait::async_trait;
+    use ivcore::Authority;
 
     use super::*;
 
@@ -674,6 +676,7 @@ mod tests {
             record: ivcore::RecordId::generate(),
             root: ivcore::RecordId::generate(),
             session: None,
+            authority: Authority::default(),
             harness: ivcore::spawn(None),
         }
     }

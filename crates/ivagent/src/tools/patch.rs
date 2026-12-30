@@ -578,6 +578,7 @@ pub(crate) async fn call_framed(
     let options = CallOptions {
         session: None,
         caller: Some(format!("tool:{}", ctx.record)),
+        authority: ctx.authority.clone(),
     };
     let enter = |root| frame.map(|(agents, frame)| agents.enter(root, frame));
     let (call, _frame) = ctx

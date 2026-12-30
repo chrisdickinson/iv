@@ -1,0 +1,169 @@
+//! Loading the harness an image and a runner describe, for the processes that
+//! run one: `ivsrv serve`, and `ivcli`.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Context;
+use clap::Args;
+use indexmap::IndexMap;
+use ivagent::server::{self, Host};
+use ivagent::{
+    AgentEvent, ConversationStore, FactoryBinding, Image, MemoryStore, Registry, Runtime, Services,
+};
+use ivconfig::{Config, RunnerConfig};
+use ivcore::{HarnessHandle, TreeStore};
+use ivstore::PgStore;
+use tokio::sync::broadcast;
+
+/// How long an exit waits for instances to be cleaned up.
+pub const CLOSING: Duration = Duration::from_secs(30);
+
+/// The most time a detached instance gets, unless the server says otherwise.
+pub const LIMIT: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How many agent events a slow reader may fall behind by.
+const EVENTS: usize = 1024;
+
+/// What to run, and where.
+#[derive(Args, Clone, Debug)]
+pub struct Source {
+    /// The harness source, built in memory unless `--image` is given.
+    #[arg(long, short, env = "IV_CONFIG", default_value = "iv.kdl")]
+    pub config: PathBuf,
+    /// Runs a built image instead of building `--config`.
+    #[arg(long, env = "IV_IMAGE", conflicts_with = "config")]
+    pub image: Option<PathBuf>,
+    /// Where the harness runs: providers for its slots, and the database.
+    #[arg(long, short, env = "IV_RUNNER", default_value = "runner.kdl")]
+    pub runner: PathBuf,
+    /// Overrides the runner's `database_url`.
+    #[arg(long, env = "DATABASE_URL")]
+    pub database_url: Option<String>,
+    /// Keeps conversations in memory instead of Postgres.
+    #[arg(long)]
+    pub memory: bool,
+}
+
+impl Source {
+    /// Reads the image, or builds it.
+    pub fn image(&self) -> anyhow::Result<Image> {
+        match &self.image {
+            Some(path) => {
+                let text = std::fs::read_to_string(path)
+                    .with_context(|| format!("reading image `{}`", path.display()))?;
+                Image::from_json(&text).with_context(|| format!("loading `{}`", path.display()))
+            }
+            None => {
+                let config = Config::load_for(&self.config, ivtui::INTERFACES)?;
+                Ok(ivconfig::build(&config)?)
+            }
+        }
+    }
+
+    /// Reads the runner.
+    pub fn runner(&self) -> anyhow::Result<RunnerConfig> {
+        Ok(RunnerConfig::load_for(&self.runner, ivtui::INTERFACES)?)
+    }
+
+    /// Connects to where `runner` keeps conversations and links `image` with
+    /// it.
+    pub async fn load(&self, image: &Image, runner: RunnerConfig) -> anyhow::Result<Harness> {
+        let (store, tree) = self.stores(&runner).await?;
+        let (events, _) = broadcast::channel(EVENTS);
+        let services = Services {
+            store: store.clone(),
+            events: events.clone(),
+            middleware: runner.middleware.clone().into(),
+        };
+        let factories = runner.factories();
+        let mut builtin = Registry::builtin();
+        ivscript::register(&mut builtin);
+        // They act where the harness runs: only a client could reach another
+        // machine's editor.
+        ivtui::register(&mut builtin);
+        let runtime = runner.link(image, &services, &builtin, &factories)?;
+        tracing::info!(image = %runtime.image, "linked");
+        Ok(Harness {
+            handle: ivcore::spawn(tree),
+            runtime,
+            store,
+            events,
+            runner,
+            factories,
+        })
+    }
+
+    async fn stores(
+        &self,
+        runner: &RunnerConfig,
+    ) -> anyhow::Result<(Arc<dyn ConversationStore>, Option<Arc<dyn TreeStore>>)> {
+        if self.memory {
+            return Ok((Arc::new(MemoryStore::default()), None));
+        }
+        let url = self
+            .database_url
+            .as_ref()
+            .or(runner.database_url.as_ref())
+            .context(
+                "no database configured: set `database_url` in the runner, DATABASE_URL, or \
+                 --memory",
+            )?;
+        let store = PgStore::connect(url)
+            .await
+            .context("connecting to postgres (is it running? try `just setup`, or --memory)")?;
+        store.migrate().await.context("migrating the database")?;
+        match store.settle().await? {
+            Some(settled) => tracing::info!(
+                abandoned = settled.abandoned,
+                conversations = settled.conversations,
+                "cleaned up after previous runs"
+            ),
+            None => tracing::info!("another harness is using the database"),
+        }
+        let store = Arc::new(store);
+        Ok((store.clone(), Some(store)))
+    }
+}
+
+/// A linked image, and what it runs on.
+pub struct Harness {
+    pub handle: HarnessHandle,
+    pub runtime: Runtime,
+    pub store: Arc<dyn ConversationStore>,
+    pub events: broadcast::Sender<AgentEvent>,
+    runner: RunnerConfig,
+    factories: IndexMap<String, FactoryBinding>,
+}
+
+impl Harness {
+    /// Checks each factory, so one that can't make instances is known
+    /// before an agent needs one.
+    pub async fn check(&self) -> anyhow::Result<()> {
+        let checks = self.factories.iter().map(|(name, binding)| async move {
+            let factory = &binding.factory;
+            factory
+                .check()
+                .await
+                .with_context(|| format!("factory `{name}`, {}, isn't ready", factory.describe()))
+        });
+        futures::future::try_join_all(checks).await?;
+        Ok(())
+    }
+
+    /// Checks its factories and triggers, and serves it to clients, giving a
+    /// detached instance no more time than `limit`.
+    pub async fn host(self, limit: Duration) -> anyhow::Result<Arc<Host>> {
+        self.check().await?;
+        let triggers = self.runner.triggers(&self.runtime)?;
+        Ok(Host::new(server::Options {
+            harness: self.handle,
+            runtime: self.runtime,
+            store: self.store,
+            events: self.events,
+            triggers,
+            limit,
+        }))
+    }
+}

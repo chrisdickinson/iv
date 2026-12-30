@@ -67,11 +67,11 @@ the answer follows the arrow.
 - [ ] Credential management (v1: provider keys and MCP bearer tokens come from environment variables named in `runner.kdl`)
   - [ ] Where do Provider credentials live, and who can read them?
   - [ ] How do tool implementations / MCP Servers / Substrates receive credentials?
-  - [ ] Scoping: per harness, patch, agent, world binding, or root frame? (v1: attach uses one scope per runner, `Scope::Runner`)
-    - [ ] Record the attach scope on root frames once there's more than one
+  - [ ] Scoping: per harness, patch, agent, world binding, or root frame? → per owner, `Scope::Owner`; a factory's connection is the runner's
+    - [x] Record the attach scope on root frames → `owner`, with `actor`
   - [x] OAuth for MCP servers: discovery, client registration, the interactive flow, refresh → `auth "oauth"`: RFC 9728/8414 discovery (falling back to the server's origin as issuer), dynamic registration or a configured `client_id`, PKCE through a loopback redirect, refresh and step-up; grants saved per resource under `$IV_STATE_DIR/oauth`; `iv login` authorizes ahead of a run
     - [ ] Client ID metadata documents iv hosts itself (a configured `https` `client_id` works today)
-    - [ ] Grants are per runner; they should follow the attach scope once there's more than one
+    - [x] Grants follow the attach scope; the `local` owner's are the runner's
     - [ ] A TUI prompt for authorization (today a lazy attach opens the browser and logs the URL)
   - [ ] Keep secrets out of persisted Activation Records, conversations, and traces
   - [ ] Can a subagent inherit or narrow its caller's credentials?
@@ -144,7 +144,21 @@ the answer follows the arrow.
   - [x] Stream a routed call's output over stdio, so a background job's progress shows before it ends
   - [ ] Stream it over HTTP too, e.g. from `iv-microvm`
 - [x] Make instances explicit (#60): the runner's machine is a factory (`ivsrv tools`), inputs are passed, and export instances share nothing else
-  - [ ] Run the harness as a server (`ivsrv`), whose clients lend and are lent instances
+
+## Server
+
+- [x] Run the harness as a server (#63): `ivsrv serve` on loopback, with ivtui as its client; see `docs/server.md`
+- [x] An owner on each export instance and session, and an actor on each call, set from the connection
+- [x] Connection-scoped and detached instances, the latter with a time limit
+- [ ] Logging in, and who may act for an owner; until then the server refuses addresses beyond loopback
+- [ ] Clients lend instances, e.g. a laptop's `Neovim`, called back over their connection
+- [ ] ivtui as a harness itself: `tidy` and `voice` patches run where it does, and the server's exports reach it over MCP
+- [ ] Harnesses inside harnesses: an inner one asks the outer for completions, so no provider key enters a VM
+- [ ] Budgets per owner
+- [ ] ivtui reconnects when its connection drops
+
+## MicroVMs
+
 - [ ] Back instances with AWS Lambda MicroVMs (#49): `apps/iv-microvm`, `examples/microvm`
   - [ ] Run it on AWS, and compare a clean and an incremental build with the laptop's
   - [ ] Getting work out of a VM: it returns a diff, and the host pushes, so no VM holds git credentials

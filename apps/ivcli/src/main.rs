@@ -2,46 +2,30 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
-use indexmap::IndexMap;
 use ivagent::mcp::McpServer;
 use ivagent::mcp::oauth::SystemBrowser;
-use ivagent::{
-    AgentEvent, ConversationStore, ExportInstance, FactoryBinding, Image, MemoryStore,
-    PATCH_INTERFACE, Registry, Remote, Runtime, Scope, Services,
-};
-use ivconfig::{Config, RunnerConfig};
-use ivcore::{CallOptions, HarnessHandle, SessionId, TreeStore};
+use ivagent::server::Identity;
+use ivagent::server::protocol::{InstanceRef, Lifetime};
+use ivagent::{AgentEvent, ExportInstance, Image, PATCH_INTERFACE, Remote, Runtime, Scope};
+use ivconfig::RunnerConfig;
+use ivcore::{Authority, CallOptions, HarnessHandle, Principal, SessionId};
 use ivllm::Message;
-use ivstore::PgStore;
+use ivsrv::{CLOSING, LIMIT, Source};
 use tokio::sync::broadcast;
 
-mod nvim;
+use crate::remote::Using;
 
-/// How long an exit waits for instances to be cleaned up.
-const CLOSING: Duration = Duration::from_secs(30);
+mod nvim;
+mod remote;
 
 #[derive(Parser)]
 #[command(version, about = "An agent harness.")]
 struct Cli {
-    /// The harness source, built in memory unless `--image` is given.
-    #[arg(long, short, env = "IV_CONFIG", default_value = "iv.kdl")]
-    config: PathBuf,
-    /// Runs a built image instead of building `--config`.
-    #[arg(long, env = "IV_IMAGE", conflicts_with = "config")]
-    image: Option<PathBuf>,
-    /// Where the harness runs: providers for its slots, and the database.
-    #[arg(long, short, env = "IV_RUNNER", default_value = "runner.kdl")]
-    runner: PathBuf,
-    /// Overrides the runner's `database_url`.
-    #[arg(long, env = "DATABASE_URL")]
-    database_url: Option<String>,
-    /// Keeps conversations in memory instead of Postgres.
-    #[arg(long)]
-    memory: bool,
+    #[command(flatten)]
+    source: Source,
     /// Where logs go; the TUI owns the terminal.
     #[arg(long, env = "IV_LOG", default_value = "iv.log")]
     log: PathBuf,
@@ -67,6 +51,32 @@ enum Command {
         /// The exported profile new sessions talk to.
         #[arg(long, default_value = "chat")]
         profile: String,
+        /// Connects to the harness `ivsrv serve` runs at this address rather
+        /// than running one, e.g. `ws://127.0.0.1:4100`.
+        #[arg(long, env = "IV_SERVER", value_name = "URL")]
+        server: Option<String>,
+        /// Leaves work running on the server after quitting, for up to this
+        /// many hours or the server's own limit. Quitting says how to return
+        /// to it.
+        #[arg(long, value_name = "HOURS", requires = "server")]
+        detach: Option<u64>,
+        /// Returns to an instance left running on the server.
+        #[arg(
+            long,
+            value_name = "INSTANCE",
+            requires = "server",
+            conflicts_with = "detach"
+        )]
+        attach: Option<String>,
+    },
+    /// Lists your instances on a server, with what's running in them.
+    Instances {
+        /// The address `ivsrv serve` runs at.
+        #[arg(long, env = "IV_SERVER", value_name = "URL")]
+        server: String,
+        /// Closes this one instead, cancelling what's running in it.
+        #[arg(long, value_name = "INSTANCE")]
+        close: Option<String>,
     },
     /// Calls an exported profile's patch once and prints the outcome as
     /// JSON. Messages are echoed to stderr as they arrive.
@@ -137,10 +147,37 @@ async fn main() -> anyhow::Result<()> {
 
     let command = cli.command.unwrap_or(Command::Tui {
         profile: "chat".to_owned(),
+        server: std::env::var("IV_SERVER")
+            .ok()
+            .filter(|url| !url.is_empty()),
+        detach: None,
+        attach: None,
     });
-    if matches!(command, Command::Tui { .. }) && !cli.no_nvim {
+    // A server's tools drive the Neovim it runs in, if any, not this one.
+    if matches!(command, Command::Tui { server: None, .. }) && !cli.no_nvim {
         nvim::exec();
     }
+    let command = match command {
+        Command::Tui {
+            profile,
+            server: Some(server),
+            detach,
+            attach,
+        } => {
+            let using = match (attach, detach) {
+                (Some(instance), _) => Using::Existing(instance.into()),
+                (None, Some(hours)) => Using::New(Lifetime::Detached {
+                    seconds: Some(hours.saturating_mul(3600)),
+                }),
+                (None, None) => Using::New(Lifetime::Connection),
+            };
+            return remote::tui(&server, profile, using).await;
+        }
+        Command::Instances { server, close } => {
+            return remote::instances(&server, close.map(InstanceRef::from)).await;
+        }
+        command => command,
+    };
     // Before building, since the source may not build until the interface
     // is there.
     if let Command::Import {
@@ -150,21 +187,22 @@ async fn main() -> anyhow::Result<()> {
         dry_run,
     } = &command
     {
-        let mut runner = RunnerConfig::load_for(&cli.runner, ivtui::INTERFACES)?;
+        let mut runner = cli.source.runner()?;
         runner.browser = Arc::new(SystemBrowser { announce: true });
         let interface = interface
             .as_deref()
             .unwrap_or_else(|| name.rsplit('/').next().unwrap_or(name));
-        return import(&runner, &cli.config, name, interface, tools, *dry_run).await;
+        return import(
+            &runner,
+            &cli.source.config,
+            name,
+            interface,
+            tools,
+            *dry_run,
+        )
+        .await;
     }
-    let image = match &cli.image {
-        Some(path) => {
-            let text = std::fs::read_to_string(path)
-                .with_context(|| format!("reading image `{}`", path.display()))?;
-            Image::from_json(&text).with_context(|| format!("loading `{}`", path.display()))?
-        }
-        None => ivconfig::build(&Config::load_for(&cli.config, ivtui::INTERFACES)?)?,
-    };
+    let image = cli.source.image()?;
     if let Command::Build { output } = &command {
         let json = image.to_json();
         match output {
@@ -176,78 +214,29 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let mut runner = RunnerConfig::load_for(&cli.runner, ivtui::INTERFACES)?;
+    let mut runner = cli.source.runner()?;
     if let Command::Login { name } = &command {
         runner.browser = Arc::new(SystemBrowser { announce: true });
         return login(&runner, &image, name.as_deref()).await;
     }
-    let (store, tree): (Arc<dyn ConversationStore>, Option<Arc<dyn TreeStore>>) = if cli.memory {
-        (Arc::new(MemoryStore::default()), None)
-    } else {
-        let url = cli
-            .database_url
-            .or_else(|| runner.database_url.clone())
-            .context(
-                "no database configured: set `database_url` in the runner, DATABASE_URL, or \
-                 --memory",
-            )?;
-        let store = PgStore::connect(&url)
-            .await
-            .context("connecting to postgres (is it running? try `just setup`, or --memory)")?;
-        store.migrate().await.context("migrating the database")?;
-        let abandoned = store.abandon_stale_records().await?;
-        if abandoned > 0 {
-            tracing::info!(abandoned, "removed activation records from a previous run");
-        }
-        let settled = store.settle_stale_conversations().await?;
-        if settled > 0 {
-            tracing::info!(settled, "settled conversations from a previous run");
-        }
-        let store = Arc::new(store);
-        (store.clone(), Some(store))
-    };
-
-    let harness = ivcore::spawn(tree);
-    let (events, _) = broadcast::channel(1024);
-    let services = Services {
-        store: store.clone(),
-        events: events.clone(),
-        middleware: runner.middleware.clone().into(),
-    };
-    let factories = runner.factories();
-    let mut builtin = Registry::builtin();
-    ivscript::register(&mut builtin);
-    ivtui::register(&mut builtin);
-    let runtime = runner.link(&image, &services, &builtin, &factories)?;
-    tracing::info!(image = %runtime.image, "linked");
+    let loaded = cli.source.load(&image, runner).await?;
 
     match command {
-        Command::Build { .. } | Command::Login { .. } | Command::Import { .. } => {
-            unreachable!("handled before connecting")
+        Command::Build { .. }
+        | Command::Login { .. }
+        | Command::Import { .. }
+        | Command::Instances { .. } => {
+            unreachable!("handled before loading")
         }
-        Command::Tui { profile: patch } => {
-            check(&factories).await?;
-            let triggers = runner.triggers(&runtime)?;
-            anyhow::ensure!(
-                runtime.exports.profiles().contains_key(&patch),
-                "the image exports no profile `{patch}` for the TUI to talk to; add one, \
-                 e.g. `export {{ profile {patch} \"patch:assistant\" }}`"
-            );
-            // One instance of the exported world for the TUI's run, whose
-            // triggers call the runner's patches beside it.
-            let export = instantiate(&runtime, &harness)?;
-            let result = ivtui::run(ivtui::Options {
-                harness: harness.clone(),
-                store,
-                events: events.subscribe(),
-                export: export.clone(),
-                runner: export.runner(),
-                patch,
-                triggers,
-            })
-            .await;
-            close(export, &runtime, &harness).await;
-            result
+        Command::Tui { profile, .. } => {
+            let host = loaded.host(LIMIT).await?;
+            let connected = host.connect(Identity::local(), "ivtui").await?;
+            let using = Using::New(Lifetime::Connection);
+            let result = remote::run(connected, profile, using).await;
+            if !host.shutdown(CLOSING).await {
+                eprintln!("some instances weren't cleaned up within {CLOSING:?}");
+            }
+            result.map(drop)
         }
         Command::Call {
             profile: name,
@@ -256,6 +245,14 @@ async fn main() -> anyhow::Result<()> {
             session,
             new_session,
         } => {
+            loaded.check().await?;
+            let ivsrv::Harness {
+                handle: harness,
+                runtime,
+                store,
+                events,
+                ..
+            } = loaded;
             let own = name.strip_prefix(PATCH_INTERFACE);
             let (world, name) = match own {
                 Some(patch) => (runtime.exports.runner(), patch),
@@ -289,21 +286,25 @@ async fn main() -> anyhow::Result<()> {
                 Some(session) => Some(session),
                 None if new_session => {
                     let title = title(&input);
-                    Some(store.create_session(name, &title).await?)
+                    let owner = Principal::local();
+                    Some(store.create_session(&owner, name, &title).await?.id)
                 }
                 None => None,
             };
             if let Some(session) = session {
                 eprintln!("session {session}");
             }
-            check(&factories).await?;
             tokio::spawn(echo(events.subscribe()));
             let options = CallOptions {
                 session,
                 caller: None,
+                authority: Authority {
+                    actor: Principal::local(),
+                    ..Authority::default()
+                },
             };
             // A fresh instance of the exported world for each call.
-            let export = instantiate(&runtime, &harness)?;
+            let export = runtime.instantiate_minting(&harness, Principal::local())?;
             let call = match own {
                 // It has one, as the runner declares the patch.
                 Some(_) => export
@@ -329,6 +330,7 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Command::Patches => {
+            let runtime = loaded.runtime;
             println!("image {}", runtime.image);
             let exported = runtime.exports.profiles().iter();
             let own = runtime.exports.runner().into_iter();
@@ -349,17 +351,6 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
-/// Returns a new instance of the exported world, passing it an instance of
-/// its own for each of its inputs.
-fn instantiate(runtime: &Runtime, harness: &HarnessHandle) -> anyhow::Result<Arc<ExportInstance>> {
-    let world = &runtime.exports;
-    let inputs = world.inputs().into_iter();
-    let inputs = inputs
-        .map(|(name, _)| Ok((name.to_owned(), world.mint(name)?)))
-        .collect::<anyhow::Result<_>>()?;
-    Ok(runtime.instantiate(harness, inputs)?)
-}
-
 /// Closes `export` and every instance made for it, then saves what's left
 /// to save. Cleaning up may call patches (a lifecycle's `dispose`), so an exit waits
 /// [`CLOSING`] for it, and no longer.
@@ -372,20 +363,6 @@ async fn close(export: Arc<ExportInstance>, runtime: &Runtime, harness: &Harness
         eprintln!("some instances weren't cleaned up within {CLOSING:?}");
     }
     harness.flush().await;
-}
-
-/// Checks each factory, so one that can't make instances is known
-/// before an agent needs one.
-async fn check(factories: &IndexMap<String, FactoryBinding>) -> anyhow::Result<()> {
-    let checks = factories.iter().map(|(name, binding)| async move {
-        let factory = &binding.factory;
-        factory
-            .check()
-            .await
-            .with_context(|| format!("factory `{name}`, {}, isn't ready", factory.describe()))
-    });
-    futures::future::try_join_all(checks).await?;
-    Ok(())
 }
 
 /// Connects to each MCP server the runner names, or only `name`'s.
@@ -417,7 +394,7 @@ async fn login(runner: &RunnerConfig, image: &Image, name: Option<&str>) -> anyh
     );
     let mut failed = 0;
     for (label, remote) in remotes {
-        match remote.connect(&Scope::Runner).await {
+        match remote.connect(&Scope::Owner(Principal::local())).await {
             Ok(_) => eprintln!("{label}: connected to {}", remote.describe()),
             Err(error) => {
                 failed += 1;
@@ -455,7 +432,7 @@ async fn import(
     let server = McpServer::new(transport).with_browser(runner.browser.clone());
     let origin = server.describe();
     let offers = server
-        .connect(&Scope::Runner)
+        .connect(&Scope::Owner(Principal::local()))
         .await
         .with_context(|| format!("connecting to {origin}"))?
         .tools()

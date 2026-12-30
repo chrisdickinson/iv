@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 
+mod serve;
 mod tools;
 
 /// How long an exit waits for the calls it cut short to end what they were
@@ -24,6 +25,9 @@ enum Command {
     /// one made. It takes no harness or runner. Whoever can reach it can run
     /// anything.
     Tools(tools::Options),
+    /// Serves a harness to clients on this machine, e.g. `ivcli tui --server`.
+    /// Anything running on it can connect, and use the harness as you.
+    Serve(serve::Options),
 }
 
 fn main() -> anyhow::Result<()> {
@@ -32,7 +36,7 @@ fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_env("IV_LOG_LEVEL")
-                .unwrap_or_else(|_| "info".into()),
+                .unwrap_or_else(|_| "info,sqlx=warn".into()),
         )
         .with_writer(std::io::stderr)
         .with_ansi(false)
@@ -40,6 +44,7 @@ fn main() -> anyhow::Result<()> {
     let runtime = tokio::runtime::Runtime::new()?;
     let result = match command {
         Command::Tools(options) => runtime.block_on(tools::run(options)),
+        Command::Serve(options) => runtime.block_on(serve::run(options)),
     };
     // Dropping the calls still running ends their processes. Reading stdin
     // may hold a thread past this.

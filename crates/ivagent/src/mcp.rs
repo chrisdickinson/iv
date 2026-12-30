@@ -127,8 +127,8 @@ impl McpServer {
         self
     }
 
-    /// Connects to the server and initializes a session.
-    pub async fn open(&self) -> anyhow::Result<Client> {
+    /// Connects to the server for `scope` and initializes a session.
+    pub async fn open(&self, scope: &Scope) -> anyhow::Result<Client> {
         let state = Arc::new(State::default());
         let channel = match &self.transport {
             Transport::Stdio {
@@ -149,6 +149,7 @@ impl McpServer {
                         client.clone(),
                         url,
                         config.clone(),
+                        scope,
                         self.browser.clone(),
                     )?)),
                 };
@@ -184,8 +185,8 @@ impl Remote for McpServer {
         }
     }
 
-    async fn connect(&self, _scope: &Scope) -> anyhow::Result<Arc<dyn Connection>> {
-        Ok(Arc::new(self.open().await?))
+    async fn connect(&self, scope: &Scope) -> anyhow::Result<Arc<dyn Connection>> {
+        Ok(Arc::new(self.open(scope).await?))
     }
 }
 

@@ -1,6 +1,6 @@
 [package]
 name = "ivsrv"
-description = "iv as a server: for now, a machine's tools, which a runner's factory serves."
+description = "iv as a server: a harness for its clients, or a machine's tools, which a runner's factory serves."
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
@@ -12,15 +12,20 @@ anyhow.workspace = true
 # Answers a MicroVM's lifecycle hooks beside the tools.
 axum.workspace = true
 clap.workspace = true
+futures.workspace = true
+indexmap.workspace = true
 ivagent.workspace = true
 ivconfig.workspace = true
+ivcore.workspace = true
+ivscript.workspace = true
+ivstore.workspace = true
+# Implements the interfaces the TUI defines, which a served harness may use.
+ivtui.workspace = true
 tokio = { workspace = true, features = ["io-std", "signal"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
-indexmap.workspace = true
-ivcore.workspace = true
 serde_json.workspace = true
 
 [lints]

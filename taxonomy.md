@@ -141,6 +141,15 @@ Each call from outside a patch creates a **Root Frame**.
 
 ---
 
+## Actor
+
+Who made a call: whoever is connected to the **Harness** when it's served. What
+the call starts has the same actor. An instance of the exported world can
+outlive the connection that made it, so the actor belongs to each call; the
+**Owner** belongs to the instance.
+
+---
+
 ## Address
 
 How a reference names an **Instance**, one of its profiles, or a tool of
@@ -210,7 +219,7 @@ The specific value provided to a tool invocation, fulfilling a single
 ## Attach
 
 Resolving the profiles whose tools depend on a credential, such as an **MCP
-Server**'s, once per credential scope: connecting and authorizing, listing
+Server**'s, once per credential scope, which is the call's **Owner**: connecting and authorizing, listing
 the tools, and checking that they satisfy the **Interface**. An agent's remote
 profiles attach before it first runs in a scope, and the result is cached for
 the scope. A failure fails the root call that needed it, listing every
@@ -417,7 +426,9 @@ activates each of its edges.
 ## Harness
 
 The system that holds Activation Trees, activates hooks on external events,
-and runs executing leaves as tasks on a scheduler.
+and runs executing leaves as tasks on a scheduler. A client makes an instance of
+its image's exported world and calls into that, in one process or
+[over a connection](docs/server.md).
 
 ---
 
@@ -664,6 +675,17 @@ with multiple edges produces N threads of execution.
 
 ---
 
+## Owner
+
+Whose authority work carries: whose **Session**s it may use, and whose
+credentials it **Attach**es with. The server sets it from the connection that
+makes an instance of the image's exported world, and everything under that
+instance inherits it: nested calls, **Job**s, imported modules, and the
+runner's patches. KDL can't name it, and a **Patch** can't change it. See
+**Actor**.
+
+---
+
 ## Parameter
 
 A named variable defined in a tool definition. May contain type information via
@@ -727,7 +749,8 @@ The record created when a program outside the patch (a hook's external caller,
 a tool implementation, or any other caller) calls a hook. It plays the role of
 the outer action. It references the patch and the hook it entered through, and
 may record the caller's identity (e.g. a tool invocation id) for tracing and
-the **Session** the call belongs to. Its **Continuation** returns the patch's
+the **Session** the call belongs to. It has the call's **Owner** and **Actor**.
+Its **Continuation** returns the patch's
 output to the caller. When the patch was linked from an **Image**, the frame
 records the image's hash, so a run traces to the exact harness that produced
 it.
@@ -793,7 +816,8 @@ To limit the race to a subset of threads, put them in an internal patch.
 ## Session
 
 A series of calls that continue one exchange, such as a chat. A **Root Frame**
-may name the session it belongs to. An agent called within a session resumes
+may name the session it belongs to. A session has an **Owner**, and only their
+calls may name it. An agent called within a session resumes
 the session's latest inactive conversation instead of starting a new one; see
 **Agent**.
 

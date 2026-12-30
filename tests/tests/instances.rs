@@ -287,9 +287,12 @@ async fn test_inputs_are_the_instantiators() {
     let inputs = IndexMap::from([("given".to_owned(), given.clone())]);
     let a = runtime
         .exports
-        .instantiate(&harness, inputs.clone())
+        .instantiate(&harness, ivcore::Principal::local(), inputs.clone())
         .unwrap();
-    let b = runtime.exports.instantiate(&harness, inputs).unwrap();
+    let b = runtime
+        .exports
+        .instantiate(&harness, ivcore::Principal::local(), inputs)
+        .unwrap();
     let id = read(&a, "given", "who.txt").await;
     assert_eq!(read(&b, "given", "who.txt").await, id);
     assert_eq!(given.id().to_string(), id);
@@ -303,7 +306,10 @@ async fn test_inputs_are_the_instantiators() {
     factory.until_disposed(1).await;
     assert_eq!(factory.disposed(), [id]);
     // Every input must be passed.
-    let missing = runtime.exports.instantiate(&harness, IndexMap::new());
+    let missing =
+        runtime
+            .exports
+            .instantiate(&harness, ivcore::Principal::local(), IndexMap::new());
     assert!(
         matches!(&missing, Err(error) if error.to_string().contains("input `given`")),
         "{missing:?}"
@@ -775,8 +781,12 @@ async fn test_export_instances_share_only_what_theyre_passed() {
     let (_factory, runtime, harness) = setup("instances-apart", None);
     let given = runtime.exports.mint("given").unwrap();
     let inputs = IndexMap::from([("given".to_owned(), given)]);
-    let one = runtime.instantiate(&harness, inputs.clone()).unwrap();
-    let two = runtime.instantiate(&harness, inputs).unwrap();
+    let one = runtime
+        .instantiate(&harness, ivcore::Principal::local(), inputs.clone())
+        .unwrap();
+    let two = runtime
+        .instantiate(&harness, ivcore::Principal::local(), inputs)
+        .unwrap();
     let three = instantiate(&runtime, &harness);
     let mut ids = Vec::new();
     for export in [&one, &two, &three] {

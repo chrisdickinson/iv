@@ -15,7 +15,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::AbortHandle;
 
 use crate::action::{ActionContext, Emission, Intrinsic};
-use crate::name::{NodeId, OUT, OutputName, RecordId, SessionId};
+use crate::name::{InstanceId, NodeId, OUT, OutputName, Principal, RecordId, SessionId};
 use crate::patch::{Edge, NodeKind, Patch};
 use crate::schema::SchemaError;
 use crate::tree::{
@@ -23,12 +23,28 @@ use crate::tree::{
     TreeSnapshot, TreeStore,
 };
 
+/// Who a call is for and by, which everything it starts inherits: patches its
+/// tools call, jobs, intercepts, and imported modules.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Authority {
+    /// Whose sessions and credentials the call uses. It's fixed when an
+    /// export instance is made.
+    pub owner: Principal,
+    /// Who made the call. An instance may outlive the client that made it and
+    /// be used from others, so each call has its own.
+    pub actor: Principal,
+    /// The export instance a consumer called into, rather than one of a module
+    /// or of the runner's patches below it.
+    pub instance: Option<InstanceId>,
+}
+
 /// Metadata a caller attaches to its Root Frame.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallOptions {
     pub session: Option<SessionId>,
     /// The caller's identity, for tracing, e.g. a tool invocation.
     pub caller: Option<String>,
+    pub authority: Authority,
 }
 
 /// How a call ended.
@@ -446,14 +462,15 @@ impl Actor {
             return;
         };
         let root = self.tree.root_of(id);
-        let session = match self.tree.get(root).map(|record| &record.frame) {
-            Some(Frame::Root { options, .. }) => options.session,
-            _ => None,
+        let (session, authority) = match self.tree.get(root).map(|record| &record.frame) {
+            Some(Frame::Root { options, .. }) => (options.session, options.authority.clone()),
+            _ => (None, Authority::default()),
         };
         let ctx = ActionContext {
             record: id,
             root,
             session,
+            authority,
             harness: HarnessHandle {
                 commands: commands.clone(),
                 tree: self.snapshot.subscribe(),

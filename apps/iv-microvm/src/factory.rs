@@ -7,11 +7,11 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::Context;
 use async_trait::async_trait;
-use ivagent::Route;
 use ivagent::mcp::server::{self, Handler, meta, tool_result};
 use ivagent::mcp::{
     Auth, Client, Headers, INSTANCE_CALL_TIMEOUT, LIST_TIMEOUT, McpServer, RpcError, Transport,
 };
+use ivagent::{Route, Scope};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinSet;
@@ -216,7 +216,7 @@ impl MicrovmFactory {
             auth: Auth::None,
         })
         .with_headers(link.token.clone());
-        let client = Arc::new(server.open().await?);
+        let client = Arc::new(server.open(&Scope::Runner).await?);
         *held = Some(client.clone());
         Ok(client)
     }

@@ -13,7 +13,7 @@ use std::sync::Arc;
 use anyhow::Context;
 use async_trait::async_trait;
 use indexmap::IndexMap;
-use ivcore::{ActionContext, HarnessHandle, RecordId};
+use ivcore::{ActionContext, Authority, HarnessHandle, RecordId};
 use serde_json::{Map, Value, json};
 
 use crate::attach::Route;
@@ -200,6 +200,7 @@ impl Workspace {
             record,
             root: record,
             session: None,
+            authority: Authority::default(),
             harness: self.harness.clone(),
         };
         implementation.invoke(&ctx, arguments).await

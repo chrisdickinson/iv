@@ -8,7 +8,7 @@ use anyhow::Context;
 use async_trait::async_trait;
 use ivcore::schema::Kind;
 use ivcore::{
-    ActionContext, Behavior, Emission, Intrinsic, RecordId, Schema, SessionId, Signature,
+    ActionContext, Authority, Behavior, Emission, Intrinsic, RecordId, Schema, SessionId, Signature,
 };
 use ivllm::{
     ConversationId, ConversationStatus, FinishReason, Image, Message, Provider, Request, Response,
@@ -209,6 +209,7 @@ impl Intrinsic for Facilitator {
             conversation: transcript.id,
             session: ctx.session,
             root: ctx.root,
+            authority: ctx.authority.clone(),
             agent: self.agent.clone(),
             inbox: jobs.inbox().clone(),
         });
@@ -275,6 +276,7 @@ impl Facilitator {
                 id,
                 session: Some(session),
                 root: ctx.root,
+                authority: ctx.authority.clone(),
                 messages: store.messages(id).await?,
             };
             transcript
@@ -309,6 +311,7 @@ impl Facilitator {
             id,
             session: ctx.session,
             root: ctx.root,
+            authority: ctx.authority.clone(),
             messages: Vec::new(),
         };
         if !self.system.is_empty() {
@@ -729,6 +732,7 @@ struct Transcript<'f> {
     id: ConversationId,
     session: Option<SessionId>,
     root: RecordId,
+    authority: Authority,
     messages: Vec<Message>,
 }
 
@@ -741,6 +745,7 @@ impl Transcript<'_> {
             conversation: self.id,
             session: self.session,
             root: self.root,
+            authority: self.authority.clone(),
             agent: self.facilitator.agent.clone(),
             message: message.clone(),
         });
@@ -755,6 +760,7 @@ impl Transcript<'_> {
             conversation: self.id,
             session: self.session,
             root: self.root,
+            authority: self.authority.clone(),
             agent: self.facilitator.agent.clone(),
             status,
         });

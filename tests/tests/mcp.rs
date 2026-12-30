@@ -243,7 +243,7 @@ profile echo "echoer"
     assert_eq!(
         error,
         format!(
-            "world of agent `a` failed to attach in scope `runner` (1 problem)\n  profile `echo` \
+            "world of agent `a` failed to attach in scope `owner nobody` (1 problem)\n  profile `echo` \
              (interface `echoer`, mcp `{command}`):\n    tool `echo`, parameter `text`: the spec \
              allows string; the implementation accepts only integer"
         )

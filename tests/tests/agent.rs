@@ -225,6 +225,7 @@ async fn test_session_resumes_inactive_conversation() {
     let options = CallOptions {
         session: Some(SessionId::generate()),
         caller: None,
+        ..CallOptions::default()
     };
     for message in ["one", "two"] {
         harness
@@ -407,7 +408,7 @@ patch r {
         .unwrap();
     let harness = ivcore::spawn(None);
     let outcome = runtime
-        .instantiate(&harness, IndexMap::new())
+        .instantiate(&harness, ivcore::Principal::local(), IndexMap::new())
         .unwrap()
         .call("r", START, json!({"message": "go"}), CallOptions::default())
         .unwrap()
@@ -532,6 +533,7 @@ async fn test_failed_conversation_is_resumable() {
     let options = CallOptions {
         session: Some(session),
         caller: None,
+        ..CallOptions::default()
     };
     let outcome = harness
         .call(&patch, START, json!({"message": "one"}), options)
@@ -606,6 +608,7 @@ async fn test_resume_answers_interrupted_tool_calls() {
     let options = CallOptions {
         session: Some(session),
         caller: None,
+        ..CallOptions::default()
     };
     harness
         .call(&patch, START, json!({"message": "two"}), options)

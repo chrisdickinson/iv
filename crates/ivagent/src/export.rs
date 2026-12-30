@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use indexmap::{IndexMap, IndexSet};
 use ivcore::{
-    ActionContext, Call, CallOptions, CallOutcome, HarnessHandle, InstanceId, NodeId, Patch,
-    RecordId,
+    ActionContext, Authority, Call, CallOptions, CallOutcome, HarnessHandle, InstanceId, NodeId,
+    Patch, Principal, RecordId,
 };
 use serde_json::Value;
 
@@ -108,6 +108,7 @@ impl ExportWorld {
         harness: &HarnessHandle,
         inputs: Slots,
         importer: Option<Weak<ExportInstance>>,
+        within: Within,
     ) -> Arc<ExportInstance> {
         Arc::new_cyclic(|this| {
             let live = Live::default();
@@ -117,7 +118,8 @@ impl ExportWorld {
             });
             let runner = self.runner.as_ref().map(|runner| {
                 let importer = Some(this.clone());
-                runner.instantiate_passing(InstanceId::generate(), harness, Slots::new(), importer)
+                let id = InstanceId::generate();
+                runner.instantiate_passing(id, harness, Slots::new(), importer, within.clone())
             });
             ExportInstance {
                 id,
@@ -127,18 +129,20 @@ impl ExportWorld {
                 live,
                 inputs: Mutex::new(inputs),
                 importer,
+                within,
                 runner: Mutex::new(runner),
                 state: Mutex::default(),
             }
         })
     }
 
-    /// Mints an instance of the world, whose calls `harness` runs, passing
-    /// it `inputs`: an instance for each of its inputs, by name. Instances of
-    /// the world share only what's passed to both.
+    /// Mints an instance of the world for `owner`, whose calls `harness` runs,
+    /// passing it `inputs`: an instance for each of its inputs, by name.
+    /// Instances of the world share only what's passed to both.
     pub fn instantiate(
         self: &Arc<Self>,
         harness: &HarnessHandle,
+        owner: Principal,
         inputs: IndexMap<String, Arc<Mint>>,
     ) -> Result<Arc<ExportInstance>, ExportError> {
         let expected = self.inputs();
@@ -165,7 +169,12 @@ impl ExportWorld {
             .into_iter()
             .map(|(name, mint)| (name, mint.into()))
             .collect();
-        let instance = self.instantiate_passing(InstanceId::generate(), harness, inputs, None);
+        let id = InstanceId::generate();
+        let within = Within {
+            owner,
+            instance: Some(id),
+        };
+        let instance = self.instantiate_passing(id, harness, inputs, None, within);
         tracing::debug!(instance = %instance.id, "instantiated the exported world");
         Ok(instance)
     }
@@ -193,6 +202,23 @@ pub enum ExportError {
     },
 }
 
+/// The export instance a consumer made that another is part of, itself
+/// included, and who it's for.
+#[derive(Clone, Debug)]
+pub(crate) struct Within {
+    pub(crate) owner: Principal,
+    pub(crate) instance: Option<InstanceId>,
+}
+
+impl From<&Authority> for Within {
+    fn from(authority: &Authority) -> Self {
+        Self {
+            owner: authority.owner.clone(),
+            instance: authority.instance,
+        }
+    }
+}
+
 /// An instance of the exported world.
 pub struct ExportInstance {
     id: InstanceId,
@@ -207,6 +233,7 @@ pub struct ExportInstance {
     /// The export instance it was made in, if it's one of a module or of the
     /// runner's own patches.
     importer: Option<Weak<ExportInstance>>,
+    within: Within,
     /// The instance of the runner's own patches beside it, which triggers
     /// call, and the middleware around its calls. Gone once it's closed.
     runner: Mutex<Option<Arc<ExportInstance>>>,
@@ -239,6 +266,11 @@ impl ExportInstance {
         self.id
     }
 
+    /// Whose authority its calls carry.
+    pub fn owner(&self) -> &Principal {
+        &self.within.owner
+    }
+
     /// The world it instantiates.
     pub fn world(&self) -> &Arc<ExportWorld> {
         &self.world
@@ -249,14 +281,17 @@ impl ExportInstance {
     }
 
     /// Calls `hook` of profile `profile`'s patch, under a frame bound to
-    /// the instance.
+    /// the instance. The call is for the instance's owner, whoever `options`
+    /// says it's for.
     pub fn call(
         self: &Arc<Self>,
         profile: &str,
         hook: impl Into<NodeId>,
         input: Value,
-        options: CallOptions,
+        mut options: CallOptions,
     ) -> Result<ExportCall, ExportError> {
+        options.authority.owner = self.within.owner.clone();
+        options.authority.instance = self.within.instance;
         let patch = self
             .world
             .profiles
@@ -558,8 +593,12 @@ mod tests {
         let harness = ivcore::spawn(None);
         let world = world();
         let (a, b) = (
-            world.instantiate(&harness, IndexMap::new()).unwrap(),
-            world.instantiate(&harness, IndexMap::new()).unwrap(),
+            world
+                .instantiate(&harness, Principal::local(), IndexMap::new())
+                .unwrap(),
+            world
+                .instantiate(&harness, Principal::local(), IndexMap::new())
+                .unwrap(),
         );
         assert_ne!(a.id(), b.id());
         let options = CallOptions::default;
@@ -585,7 +624,9 @@ mod tests {
     #[tokio::test]
     async fn test_disposing_cancels_what_runs_under_the_instance() {
         let harness = ivcore::spawn(None);
-        let export = world().instantiate(&harness, IndexMap::new()).unwrap();
+        let export = world()
+            .instantiate(&harness, Principal::local(), IndexMap::new())
+            .unwrap();
         let call = export
             .call("outer", "start", json!("wait"), CallOptions::default())
             .unwrap();

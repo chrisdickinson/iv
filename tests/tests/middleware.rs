@@ -330,7 +330,11 @@ fn idle() -> Arc<ScriptedProvider> {
 async fn read(runtime: &Runtime) -> (String, Value) {
     outcome(
         runtime
-            .instantiate(&ivcore::spawn(None), IndexMap::new())
+            .instantiate(
+                &ivcore::spawn(None),
+                ivcore::Principal::local(),
+                IndexMap::new(),
+            )
             .unwrap()
             .call(
                 "read",
@@ -376,7 +380,11 @@ fn reading() -> Arc<ScriptedProvider> {
 async fn read_with_agent(runtime: &Runtime, provider: &ScriptedProvider) -> String {
     let (terminal, _) = outcome(
         runtime
-            .instantiate(&ivcore::spawn(None), IndexMap::new())
+            .instantiate(
+                &ivcore::spawn(None),
+                ivcore::Principal::local(),
+                IndexMap::new(),
+            )
             .unwrap()
             .call(
                 "reader",

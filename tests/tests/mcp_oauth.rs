@@ -145,3 +145,35 @@ async fn test_oauth_steps_up_on_insufficient_scope() {
     );
     assert_eq!(log.registrations.len(), 1);
 }
+
+#[tokio::test]
+async fn test_oauth_keeps_each_owners_grant_apart() {
+    let store = scratch("oauth-owners");
+    let log = Arc::new(Mutex::new(OAuthLog::default()));
+    let address = serve_oauth(
+        MockServer {
+            tools: vec![json!({"name": "echo", "inputSchema": {"type": "object"}})],
+            drift: Vec::new(),
+        },
+        log.clone(),
+    );
+    let browser = Arc::new(Approve::default());
+    let server = McpServer::new(Transport::Http {
+        url: format!("http://{address}/mcp"),
+        auth: Auth::OAuth(OAuth {
+            store: Some(store),
+            ..OAuth::default()
+        }),
+    })
+    .with_browser(browser.clone());
+    let opened = async |scope: Scope| {
+        server.connect(&scope).await.unwrap();
+        browser.opened.load(Ordering::Relaxed)
+    };
+    assert_eq!(opened(Scope::Runner).await, 1);
+    // Whoever runs the harness granted the runner's.
+    assert_eq!(opened(Scope::Owner(ivcore::Principal::local())).await, 1);
+    assert_eq!(opened(Scope::Owner("ada".into())).await, 2);
+    assert_eq!(opened(Scope::Owner("bo".into())).await, 3);
+    assert_eq!(opened(Scope::Owner("ada".into())).await, 3);
+}

@@ -97,6 +97,8 @@ impl ToolImpl for Bash {
 
 #[cfg(test)]
 mod tests {
+    use ivcore::Authority;
+
     use super::*;
 
     fn bash() -> Bash {
@@ -111,6 +113,7 @@ mod tests {
             record: ivcore::RecordId::generate(),
             root: ivcore::RecordId::generate(),
             session: None,
+            authority: Authority::default(),
             harness: ivcore::spawn(None),
         }
     }

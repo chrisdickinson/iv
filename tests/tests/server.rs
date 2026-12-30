@@ -1,0 +1,531 @@
+//! A harness served to clients: whose things each can see, and how long work
+//! lasts.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use indexmap::IndexMap;
+use iv_tests::ScriptedProvider;
+use ivagent::server::protocol::{
+    AttachInstance, Attached, CallInfo, CancelCall, CloseInstance, Closed, CreateInstance,
+    CreateSession, Hello, InstanceRef, Lifetime, ListInstances, ListSessions, Notice,
+    ReadConversation, ReadSession, SayToCall, StartCall,
+};
+use ivagent::server::{self, Client, Host, Identity, Notices, Options};
+use ivagent::{
+    Capability, Deployment, MemoryStore, ProviderBinding, ProviderPath, REPLY, Registry, START,
+    Services, Side,
+};
+use ivcore::{CallOutcome, SessionId};
+use ivllm::{Message, Provider, ProviderError, Request, Response, ToolCall};
+use serde_json::json;
+use tokio::sync::{Semaphore, broadcast};
+
+const PATCHES: &str = r#"
+provider main
+
+world helpers { profile helper "patch:helper" { as "start" } }
+instance helpers "helpers"
+
+export {
+    profile chat "patch:chat" { passing helpers "helpers" }
+}
+
+patch chat {
+    input helpers "helpers"
+    hook start {
+        param message "string"
+        out "agent"
+    }
+    agent agent {
+        provider "main"
+        using "helpers"
+        reply "reply"
+    }
+    terminal reply { param text "string" }
+}
+
+patch helper {
+    hook start {
+        param message "string"
+        out "agent"
+    }
+    agent agent {
+        provider "main"
+        reply "reply"
+    }
+    terminal reply { param text "string" }
+}
+"#;
+
+/// Holds each request of a [`ScriptedProvider`] until it's let through.
+#[derive(Debug)]
+struct Gated {
+    script: ScriptedProvider,
+    gate: Semaphore,
+}
+
+#[async_trait]
+impl Provider for Gated {
+    fn name(&self) -> &str {
+        "gated"
+    }
+
+    fn model(&self) -> &str {
+        "gated"
+    }
+
+    async fn complete(&self, request: Request<'_>) -> Result<Response, ProviderError> {
+        self.gate.acquire().await.unwrap().forget();
+        self.script.complete(request).await
+    }
+}
+
+/// Returns a host whose agents answer with `replies`, once let through, and
+/// give detached instances no more than `limit`.
+#[track_caller]
+fn host(limit: Duration, replies: impl IntoIterator<Item = Message>) -> (Arc<Host>, Arc<Gated>) {
+    let provider = Arc::new(Gated {
+        script: ScriptedProvider::new(replies),
+        gate: Semaphore::new(0),
+    });
+    let config = ivconfig::Config::parse(PATCHES, Path::new("iv.kdl")).unwrap();
+    let store = Arc::new(MemoryStore::default());
+    let events = broadcast::channel(64).0;
+    let services = Services {
+        store: store.clone(),
+        events: events.clone(),
+        middleware: Arc::new([]),
+    };
+    let binding = ProviderBinding {
+        provider: provider.clone(),
+        path: ProviderPath::default(),
+        capabilities: [Capability::Tools, Capability::StructuredOutput]
+            .into_iter()
+            .collect(),
+    };
+    let runtime = ivconfig::build(&config)
+        .unwrap()
+        .link(Deployment {
+            registry: &Registry::builtin(),
+            services: &services,
+            providers: &IndexMap::from([("main".to_owned(), binding)]),
+            instances: &IndexMap::new(),
+            factories: &IndexMap::new(),
+            runner: None,
+            root: Path::new("."),
+        })
+        .unwrap();
+    let host = Host::new(Options {
+        harness: ivcore::spawn(None),
+        runtime,
+        store,
+        events,
+        triggers: Vec::new(),
+        limit,
+    });
+    (host, provider)
+}
+
+const HOUR: Duration = Duration::from_secs(3600);
+
+fn identity(owner: &str, actor: &str) -> Identity {
+    Identity {
+        owner: owner.into(),
+        actor: actor.into(),
+    }
+}
+
+async fn create(client: &Client, lifetime: Lifetime) -> InstanceRef {
+    let created = client.request(CreateInstance { lifetime }).await.unwrap();
+    created.info.instance
+}
+
+fn start(instance: &InstanceRef, session: Option<SessionId>) -> StartCall {
+    StartCall {
+        instance: instance.clone(),
+        side: Side::Image,
+        profile: "chat".to_owned(),
+        hook: START.into(),
+        input: json!({"message": "hi"}),
+        session,
+        caller: Some("test".to_owned()),
+    }
+}
+
+/// Returns what `pick` makes of the first notice it takes.
+#[track_caller]
+fn next<T>(
+    notices: &mut Notices,
+    mut pick: impl FnMut(Notice) -> Option<T>,
+) -> impl Future<Output = T> {
+    let at = std::panic::Location::caller();
+    async move {
+        let found = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let notice = notices.recv().await.expect("the harness is connected");
+                if let Some(found) = pick(notice) {
+                    return found;
+                }
+            }
+        });
+        found
+            .await
+            .unwrap_or_else(|_| panic!("no such notice, waiting at {at}"))
+    }
+}
+
+fn ended(notice: Notice) -> Option<CallOutcome> {
+    match notice {
+        Notice::Ended { outcome, .. } => Some(outcome),
+        _ => None,
+    }
+}
+
+fn replied(text: &str) -> CallOutcome {
+    CallOutcome::Returned {
+        terminal: REPLY.into(),
+        data: json!({"text": text}),
+    }
+}
+
+fn calls_helper() -> Message {
+    Message::Assistant {
+        content: String::new(),
+        reasoning: None,
+        native: None,
+        tool_calls: vec![ToolCall {
+            id: "call-1".to_owned(),
+            name: "start".to_owned(),
+            arguments: json!({"message": "help"}),
+        }],
+    }
+}
+
+// MARK: Owners
+
+#[tokio::test]
+async fn test_owners_see_nothing_of_each_other() {
+    let (host, provider) = host(HOUR, [Message::assistant("hello")]);
+    let (ada, mut hers) = host.connect(identity("ada", "ada"), "test").await.unwrap();
+    let (bo, mut others) = host.connect(identity("bo", "bo"), "test").await.unwrap();
+    let instance = create(&ada, Lifetime::Connection).await;
+    let own = create(&bo, Lifetime::Connection).await;
+    let session = CreateSession {
+        profile: "chat".to_owned(),
+        title: "secret".to_owned(),
+    };
+    let session = ada.request(session).await.unwrap().id;
+    let root = ada.request(start(&instance, Some(session))).await.unwrap();
+    let conversation = next(&mut hers, |notice| match notice {
+        Notice::Message { conversation, .. } => Some(conversation),
+        _ => None,
+    })
+    .await;
+
+    #[track_caller]
+    fn refused<T: std::fmt::Debug>(result: anyhow::Result<T>, what: &str) {
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains(&format!("no {what} `")), "{error}");
+    }
+    let there = || instance.clone();
+    let attach = AttachInstance { instance: there() };
+    refused(bo.request(attach).await, "instance");
+    refused(bo.request(start(&instance, None)).await, "instance");
+    let cancel = CancelCall {
+        instance: there(),
+        root,
+    };
+    refused(bo.request(cancel).await, "instance");
+    let say = SayToCall {
+        instance: there(),
+        root,
+        text: "psst".to_owned(),
+    };
+    refused(bo.request(say).await, "instance");
+    let close = CloseInstance { instance: there() };
+    refused(bo.request(close).await, "instance");
+    refused(bo.request(ReadSession { session }).await, "session");
+    // Naming another's call, session or conversation in one's own instance.
+    let cancel = CancelCall {
+        instance: own.clone(),
+        root,
+    };
+    refused(bo.request(cancel).await, "call");
+    refused(bo.request(start(&own, Some(session))).await, "session");
+    let read = ReadConversation {
+        instance: own.clone(),
+        conversation,
+    };
+    refused(bo.request(read).await, "conversation");
+    let listed = bo.request(ListInstances {}).await.unwrap();
+    let listed: Vec<_> = listed.into_iter().map(|info| info.instance).collect();
+    assert_eq!(listed, [own]);
+    assert_eq!(bo.request(ListSessions {}).await.unwrap(), []);
+
+    provider.gate.add_permits(1);
+    assert_eq!(next(&mut hers, ended).await, replied("hello"));
+    assert_eq!(ada.request(ListSessions {}).await.unwrap().len(), 1);
+    // One more answer, so any notice sent before it has arrived.
+    bo.request(ListSessions {}).await.unwrap();
+    while let Ok(notice) = others.try_recv() {
+        let Notice::Tree { records, .. } = notice else {
+            panic!("{notice:?}");
+        };
+        assert_eq!(records, []);
+    }
+}
+
+#[tokio::test]
+async fn test_an_owners_actors_share_instances_and_are_told_apart() {
+    let (host, provider) = host(HOUR, [Message::assistant("hello")]);
+    let (laptop, _notices) = host
+        .connect(identity("ada", "laptop"), "test")
+        .await
+        .unwrap();
+    let (phone, mut notices) = host
+        .connect(identity("ada", "phone"), "test")
+        .await
+        .unwrap();
+    let instance = create(&laptop, Lifetime::Connection).await;
+    let attach = AttachInstance {
+        instance: instance.clone(),
+    };
+    phone.request(attach).await.unwrap();
+    phone.request(start(&instance, None)).await.unwrap();
+    let actor = next(&mut notices, |notice| match notice {
+        Notice::Tree { records, .. } => records.first().map(|record| record.actor.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(actor, Some("phone".into()));
+    provider.gate.add_permits(1);
+    assert_eq!(next(&mut notices, ended).await, replied("hello"));
+}
+
+#[tokio::test]
+async fn test_what_a_call_starts_belongs_to_its_instance() {
+    let (host, provider) = host(
+        HOUR,
+        [
+            calls_helper(),
+            Message::assistant("helped"),
+            Message::assistant("done"),
+        ],
+    );
+    let (ada, mut notices) = host.connect(identity("ada", "ada"), "test").await.unwrap();
+    let instance = create(&ada, Lifetime::Connection).await;
+    ada.request(start(&instance, None)).await.unwrap();
+    provider.gate.add_permits(1);
+    // The helper's own frame, two calls deep, and its conversation.
+    let helper = |agent: &str| agent.starts_with("helper/");
+    let conversation = next(&mut notices, |notice| match notice {
+        Notice::Message {
+            agent,
+            conversation,
+            ..
+        } if helper(&agent) => Some(conversation),
+        _ => None,
+    })
+    .await;
+    let actors: Vec<_> = next(&mut notices, |notice| match notice {
+        Notice::Tree { records, .. } => {
+            let roots = records.iter().filter(|record| record.parent.is_none());
+            let actors: Vec<_> = roots.map(|record| record.actor.clone()).collect();
+            (actors.len() > 1).then_some(actors)
+        }
+        _ => None,
+    })
+    .await;
+    assert!(actors.iter().all(|actor| *actor == Some("ada".into())));
+    provider.gate.add_permits(2);
+    assert_eq!(next(&mut notices, ended).await, replied("done"));
+    let read = ReadConversation {
+        instance,
+        conversation,
+    };
+    let messages = ada.request(read).await.unwrap();
+    assert_eq!(messages.last(), Some(&Message::assistant("helped")));
+}
+
+// MARK: Lifetimes
+
+#[tokio::test]
+async fn test_disconnecting_closes_only_what_lasts_as_long_as_the_connection() {
+    let (host, provider) = host(HOUR, [Message::assistant("still here")]);
+    let (first, notices) = host.connect(Identity::local(), "test").await.unwrap();
+    let brief = create(&first, Lifetime::Connection).await;
+    let detached = create(&first, Lifetime::Detached { seconds: None }).await;
+    let (second, mut watching) = host.connect(Identity::local(), "test").await.unwrap();
+    let attach = AttachInstance {
+        instance: brief.clone(),
+    };
+    second.request(attach).await.unwrap();
+    first.request(start(&brief, None)).await.unwrap();
+    let root = first.request(start(&detached, None)).await.unwrap();
+    drop((first, notices));
+
+    // The call ends with the instance.
+    assert_eq!(next(&mut watching, ended).await, CallOutcome::Cancelled);
+    let reason = next(&mut watching, |notice| match notice {
+        Notice::Closed { reason, .. } => Some(reason),
+        _ => None,
+    })
+    .await;
+    assert_eq!(reason, Closed::Disconnected);
+
+    let attach = AttachInstance {
+        instance: detached.clone(),
+    };
+    let Attached { info, calls } = second.request(attach).await.unwrap();
+    assert_eq!((info.instance, info.running), (detached.clone(), 1));
+    assert_eq!((calls[0].root, &calls[0].outcome), (root, &None));
+    provider.gate.add_permits(1);
+    assert_eq!(next(&mut watching, ended).await, replied("still here"));
+    // Whoever attaches later is told how it went.
+    let (third, _notices) = host.connect(Identity::local(), "test").await.unwrap();
+    let attach = AttachInstance { instance: detached };
+    let calls = third.request(attach).await.unwrap().calls;
+    let [CallInfo { outcome, .. }] = calls.as_slice() else {
+        panic!("{calls:?}");
+    };
+    assert_eq!(*outcome, Some(replied("still here")));
+}
+
+#[tokio::test]
+async fn test_a_detached_instance_closes_at_its_limit() {
+    // The host's, as the client asks for more.
+    let (host, _provider) = host(Duration::from_millis(200), []);
+    let (client, mut notices) = host.connect(Identity::local(), "test").await.unwrap();
+    let instance = create(&client, Lifetime::Detached { seconds: Some(60) }).await;
+    client.request(start(&instance, None)).await.unwrap();
+    assert_eq!(next(&mut notices, ended).await, CallOutcome::Cancelled);
+    let reason = next(&mut notices, |notice| match notice {
+        Notice::Closed { reason, .. } => Some(reason),
+        _ => None,
+    })
+    .await;
+    assert_eq!(reason, Closed::Expired);
+    assert_eq!(client.request(ListInstances {}).await.unwrap(), []);
+}
+
+// MARK: Calls
+
+#[tokio::test]
+async fn test_a_running_call_hears_what_its_told() {
+    let replies = [Message::assistant("one"), Message::assistant("two")];
+    let (host, provider) = host(HOUR, replies);
+    let (client, mut notices) = host.connect(Identity::local(), "test").await.unwrap();
+    let instance = create(&client, Lifetime::Connection).await;
+    let root = client.request(start(&instance, None)).await.unwrap();
+    next(&mut notices, |notice| {
+        matches!(
+            notice,
+            Notice::Message {
+                message: Message::User { .. },
+                ..
+            }
+        )
+        .then_some(())
+    })
+    .await;
+    let say = |text: &str| SayToCall {
+        instance: instance.clone(),
+        root,
+        text: text.to_owned(),
+    };
+    // It listens from just after its first message.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !client.request(say("and another thing")).await.unwrap() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    provider.gate.add_permits(2);
+    assert_eq!(next(&mut notices, ended).await, replied("two"));
+    let heard = provider.script.seen()[1].messages.iter().any(
+        |message| matches!(message, Message::User { content, .. } if content == "and another thing"),
+    );
+    assert!(heard);
+    assert!(!client.request(say("too late")).await.unwrap());
+}
+
+#[tokio::test]
+async fn test_shutting_down_cancels_whats_running() {
+    let (host, _provider) = host(HOUR, []);
+    let (client, mut notices) = host.connect(Identity::local(), "test").await.unwrap();
+    let instance = create(&client, Lifetime::Detached { seconds: None }).await;
+    client.request(start(&instance, None)).await.unwrap();
+    assert!(host.shutdown(Duration::from_secs(10)).await);
+    assert_eq!(next(&mut notices, ended).await, CallOutcome::Cancelled);
+}
+
+// MARK: WebSockets
+
+#[tokio::test]
+async fn test_a_client_calls_over_a_websocket() {
+    let (host, provider) = host(HOUR, [Message::assistant("hello")]);
+    let listener = server::listen("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(server::serve(listener, host.clone()));
+    let link = server::dial(&format!("ws://{address}")).await.unwrap();
+    let (client, mut notices) = Client::connect(link, "test").await.unwrap();
+    let instance = create(&client, Lifetime::Connection).await;
+    client.request(start(&instance, None)).await.unwrap();
+    provider.gate.add_permits(1);
+    assert_eq!(next(&mut notices, ended).await, replied("hello"));
+
+    // Hanging up closes the instance, as in one process.
+    let (other, _notices) = host.connect(Identity::local(), "test").await.unwrap();
+    assert_eq!(other.request(ListInstances {}).await.unwrap().len(), 1);
+    drop((client, notices));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !other.request(ListInstances {}).await.unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the instance closes");
+}
+
+#[tokio::test]
+async fn test_web_pages_cant_connect() {
+    let (host, _provider) = host(HOUR, []);
+    let listener = server::listen("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let url = format!("http://{}{}", listener.local_addr().unwrap(), server::PATH);
+    tokio::spawn(server::serve(listener, host));
+    let request = || {
+        reqwest::Client::new()
+            .get(&url)
+            .header("connection", "upgrade")
+            .header("upgrade", "websocket")
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+    };
+    let status = async |request: reqwest::RequestBuilder| request.send().await.unwrap().status();
+    assert_eq!(status(request()).await, 101);
+    let page = request().header("origin", "https://example.com");
+    assert_eq!(status(page).await, 403);
+    // One whose own domain resolves to this machine.
+    let rebound = request().header("host", "example.com");
+    assert_eq!(status(rebound).await, 403);
+}
+
+#[tokio::test]
+async fn test_a_client_of_another_version_is_refused() {
+    let (host, _provider) = host(HOUR, []);
+    let (client, _notices) = host.connect(Identity::local(), "test").await.unwrap();
+    let hello = Hello {
+        version: server::protocol::VERSION + 1,
+        client: "newer".to_owned(),
+    };
+    let error = client.request(hello).await.unwrap_err();
+    assert!(error.to_string().contains("version"), "{error}");
+}

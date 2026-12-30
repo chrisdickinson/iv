@@ -1,6 +1,7 @@
 //! The Activation Tree: live records organized as a cactus stack.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use indexmap::IndexSet;
@@ -8,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::harness::CallOptions;
-use crate::name::{ImageHash, NodeId, PatchName, RecordId, SessionId};
+use crate::name::{ImageHash, InstanceId, NodeId, PatchName, Principal, RecordId, SessionId};
 use crate::patch::{Edge, Patch};
 
 /// What a record is a frame for.
@@ -180,10 +181,19 @@ impl ActivationTree {
                     Frame::Action { patch, node } => {
                         patch.node(node).map_or("?", |node| node.kind.label())
                     }
-                },
+                }
+                .into(),
                 state: record.state,
                 caller: match &record.frame {
                     Frame::Root { options, .. } => options.caller.clone(),
+                    Frame::Action { .. } => None,
+                },
+                actor: match &record.frame {
+                    Frame::Root { options, .. } => Some(options.authority.actor.clone()),
+                    Frame::Action { .. } => None,
+                },
+                instance: match &record.frame {
+                    Frame::Root { options, .. } => options.authority.instance,
                     Frame::Action { .. } => None,
                 },
             })
@@ -194,22 +204,47 @@ impl ActivationTree {
 }
 
 /// A point-in-time view of the Activation Tree, ordered by creation.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TreeSnapshot {
     pub records: Vec<RecordView>,
 }
 
-#[derive(Clone, Debug)]
+impl TreeSnapshot {
+    /// Returns the calls made into export instance `instance`, with
+    /// everything they started.
+    pub fn of(&self, instance: InstanceId) -> Self {
+        // A record's parent precedes it.
+        let mut within = HashSet::new();
+        let records = self.records.iter().filter(|record| {
+            let inside = match record.parent {
+                Some(parent) => within.contains(&parent),
+                None => record.instance == Some(instance),
+            };
+            inside && within.insert(record.id)
+        });
+        Self {
+            records: records.cloned().collect(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RecordView {
     pub id: RecordId,
     pub parent: Option<RecordId>,
     pub seq: u64,
     pub label: String,
-    pub kind: &'static str,
+    pub kind: Cow<'static, str>,
     pub state: RecordState,
     /// Who made the call, for Root Frames: e.g. `tui`, or `tool:<record>`
     /// for a call a tool made from within another patch.
     pub caller: Option<String>,
+    /// Who the call is made by, for Root Frames.
+    pub actor: Option<Principal>,
+    /// The export instance a Root Frame's call was made into. Only the
+    /// harness that made its id can read it, so it isn't serialized.
+    #[serde(skip)]
+    pub instance: Option<InstanceId>,
 }
 
 // MARK: Persistence
@@ -229,6 +264,10 @@ pub struct StoredRecord {
     pub image: Option<ImageHash>,
     pub session: Option<SessionId>,
     pub caller: Option<String>,
+    /// Who a Root Frame's call is for.
+    pub owner: Option<Principal>,
+    /// Who made a Root Frame's call.
+    pub actor: Option<Principal>,
     pub input: Value,
     pub causes: Vec<RecordId>,
     pub via: Option<String>,
@@ -254,6 +293,8 @@ impl From<&ActivationRecord> for StoredRecord {
             image,
             session: options.and_then(|options| options.session),
             caller: options.and_then(|options| options.caller.clone()),
+            owner: options.map(|options| options.authority.owner.clone()),
+            actor: options.map(|options| options.authority.actor.clone()),
             input: record.input.clone(),
             causes: record.causes.clone(),
             via: record.via.as_ref().map(Edge::source),

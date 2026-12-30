@@ -11,6 +11,7 @@ use std::str::FromStr;
 
 use ivcore::schema::Kind;
 use ivcore::{NodeId, Schema};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::address::{PatchAddress, Side};
@@ -31,7 +32,7 @@ pub struct TriggerSpec {
 }
 
 /// Where a trigger's result goes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Delivery {
     /// Into the prompt, at the cursor, to edit before sending: dictation.
     Input,
@@ -73,7 +74,7 @@ impl FromStr for Delivery {
 }
 
 /// A key chord: `alt-v`, `ctrl-alt-x`, `f5`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Keys {
     pub ctrl: bool,
     pub alt: bool,
@@ -81,7 +82,7 @@ pub struct Keys {
     pub key: Key,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Key {
     /// Lowercase, unless shifted.
     Char(char),
@@ -170,7 +171,7 @@ impl fmt::Display for Keys {
 }
 
 /// A trigger bound to the patches it calls.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Trigger {
     pub name: String,
     pub target: Target,
@@ -182,7 +183,7 @@ pub struct Trigger {
 }
 
 /// A patch a trigger calls, and the hook it enters through.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Target {
     /// Whose patch it is.
     pub side: Side,

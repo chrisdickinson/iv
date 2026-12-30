@@ -16,6 +16,7 @@ ivcore = { workspace = true, features = ["sqlx"] }
 ivllm = { workspace = true, features = ["sqlx"] }
 serde_json.workspace = true
 sqlx.workspace = true
+tokio.workspace = true
 uuid.workspace = true
 
 [lints]

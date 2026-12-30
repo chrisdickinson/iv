@@ -115,6 +115,31 @@ name!(
     PatchName
 );
 
+name!(
+    /// Names someone work is done for, or by. The harness compares principals
+    /// and never interprets them.
+    Principal
+);
+
+impl Principal {
+    /// Whoever runs the harness on this machine, until there's a way to log
+    /// in: the only principal a frontend gives.
+    pub const LOCAL: &str = "local";
+
+    /// Returns [`Principal::LOCAL`].
+    pub fn local() -> Self {
+        Self::from(Self::LOCAL)
+    }
+}
+
+impl Default for Principal {
+    /// Returns the principal of calls made outside any export instance, which
+    /// owns nothing.
+    fn default() -> Self {
+        Self::from("nobody")
+    }
+}
+
 id!(
     /// Identifies an Activation Record.
     RecordId

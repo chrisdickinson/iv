@@ -14,6 +14,7 @@ use anyhow::Context;
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use ivcore::Principal;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -21,6 +22,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
 use url::Url;
+
+use crate::attach::Scope;
 
 /// How long the user has to authorize in the browser.
 const AUTHORIZE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -267,12 +270,13 @@ pub(super) struct Credential {
 }
 
 impl Credential {
-    /// Returns the credential for the server at `url`, loading any grant
-    /// saved for it.
+    /// Returns `scope`'s credential for the server at `url`, loading any
+    /// grant saved for it.
     pub fn new(
         http: reqwest::Client,
         url: &str,
         config: OAuth,
+        scope: &Scope,
         browser: Arc<dyn Browser>,
     ) -> anyhow::Result<Self> {
         let parsed = Url::parse(url).with_context(|| format!("`{url}` isn't a URL"))?;
@@ -280,13 +284,18 @@ impl Credential {
             anyhow::bail!("OAuth needs `https` (or a loopback host), not {url}");
         }
         let resource = canonical(&parsed);
-        let digest = Sha256::digest(resource.as_bytes());
-        let name: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
-        let path = config
+        let mut dir = config
             .store
             .clone()
-            .unwrap_or_else(|| state_dir().join("oauth"))
-            .join(format!("{name}.json"));
+            .unwrap_or_else(|| state_dir().join("oauth"));
+        // The local owner is whoever runs the harness, so their grants are
+        // the runner's.
+        if let Scope::Owner(owner) = scope
+            && *owner != Principal::local()
+        {
+            dir.push(digest(owner.as_str()));
+        }
+        let path = dir.join(format!("{}.json", digest(&resource)));
         let grant = load(&path, &resource);
         Ok(Self {
             http,
@@ -881,6 +890,12 @@ fn expires_at(expires_in: Option<i64>) -> Option<i64> {
 async fn body(response: reqwest::Response) -> String {
     let body = response.text().await.unwrap_or_default();
     body.chars().take(200).collect()
+}
+
+/// Returns a file name for `text`, which may hold anything.
+fn digest(text: &str) -> String {
+    let digest = Sha256::digest(text.as_bytes());
+    digest[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn load(path: &Path, resource: &str) -> Option<Grant> {
