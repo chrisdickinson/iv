@@ -145,7 +145,9 @@ async fn test_a_script_calls_into_the_instance_it_runs_under() {
     }
     let runtime = link();
     let harness = ivcore::spawn(None);
-    let export = runtime.instantiate(&harness, IndexMap::new()).unwrap();
+    let export = runtime
+        .instantiate(&harness, ivcore::Principal::local(), IndexMap::new())
+        .unwrap();
     let outcome = export
         .call(
             "relay",
@@ -172,7 +174,11 @@ async fn test_a_script_takes_what_a_wait_joined() {
     }
     let runtime = link();
     let outcome = runtime
-        .instantiate(&ivcore::spawn(None), IndexMap::new())
+        .instantiate(
+            &ivcore::spawn(None),
+            ivcore::Principal::local(),
+            IndexMap::new(),
+        )
         .unwrap()
         .call(
             "joined",

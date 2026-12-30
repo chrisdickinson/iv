@@ -14,25 +14,27 @@ use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use ivcore::{ActionContext, InstanceId, Schema};
+use ivcore::{ActionContext, InstanceId, Principal, Schema};
 use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
 
 use crate::interface::{Implemented, Mismatch, ToolSpec, satisfies};
 use crate::world::ToolImpl;
 
-/// A credential scope: who a remote's tools are attached for. Which scopes
-/// exist awaits the credential questions in `TODO.md`; until then, every
-/// call shares one per runner.
+/// A credential scope: who a remote's tools are attached for.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Scope {
+    /// The runner itself: its factories' connections, which the instances
+    /// they make share.
     Runner,
+    /// Whoever owns the export instance a call was made into.
+    Owner(Principal),
 }
 
 impl Scope {
     /// Returns the scope a call within `ctx` attaches in.
-    pub fn of(_ctx: &ActionContext) -> Self {
-        Self::Runner
+    pub fn of(ctx: &ActionContext) -> Self {
+        Self::Owner(ctx.authority.owner.clone())
     }
 }
 
@@ -40,6 +42,7 @@ impl fmt::Display for Scope {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Runner => f.write_str("runner"),
+            Self::Owner(owner) => write!(f, "owner {owner}"),
         }
     }
 }

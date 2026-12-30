@@ -5,9 +5,8 @@
 //! it: a statusline, the prompt, and a substatus line whose segments open
 //! menus of sessions and of running patches.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -17,22 +16,19 @@ use crossterm::event::{
 };
 use futures::StreamExt;
 use indexmap::IndexMap;
-use ivagent::inbox::Inbox;
-use ivagent::{
-    AgentEvent, Capability, ConversationStore, Delivery, ExportInstance, IMAGES, Key, Keys, REPLY,
-    Registry, Session, Side, Trigger,
+use ivagent::server::protocol::{
+    Attached, CancelCall, CreateSession, InstanceRef, ListSessions, Notice, Profile,
+    ReadConversation, ReadSession, SayToCall, StartCall,
 };
-use ivcore::{
-    CallOptions, CallOutcome, HarnessHandle, NodeId, Patch, RecordId, RecordState, RecordView,
-    SessionId, TreeSnapshot,
-};
+use ivagent::server::{Client, Notices};
+use ivagent::{Delivery, IMAGES, Key, Keys, REPLY, Registry, Session, Side, Trigger};
+use ivcore::{CallOutcome, NodeId, RecordId, RecordState, RecordView, SessionId, TreeSnapshot};
 use ivllm::{ConversationId, Image, Message};
 use ratatui::DefaultTerminal;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Style, Stylize};
 use ratatui::text::Span;
 use serde_json::json;
-use tokio::sync::{broadcast, mpsc};
 
 use crate::attach::Attachments;
 use crate::input::Input;
@@ -69,50 +65,40 @@ fn here() -> PathBuf {
 }
 
 pub struct Options {
-    pub harness: HarnessHandle,
-    pub store: Arc<dyn ConversationStore>,
-    pub events: broadcast::Receiver<AgentEvent>,
-    /// The instance of the image's exported world the TUI calls into.
-    pub export: Arc<ExportInstance>,
-    /// The instance of the runner's own patches, if it declares any, which
-    /// triggers call too.
-    pub runner: Option<Arc<ExportInstance>>,
+    /// The harness, wherever it runs.
+    pub client: Client,
+    pub notices: Notices,
+    /// The instance of the image's exported world the TUI calls into. If
+    /// it's been used before, the TUI opens on the session it was last used
+    /// for.
+    pub attached: Attached,
     /// The exported profile new sessions talk to.
     pub patch: String,
-    /// Commands and keys that call patches.
-    pub triggers: Vec<Trigger>,
 }
 
 /// Runs the TUI until the user quits.
 pub async fn run(options: Options) -> anyhow::Result<()> {
     let Options {
-        harness,
-        store,
-        events,
-        export,
-        runner,
+        client,
+        notices,
+        attached,
         patch,
-        triggers,
     } = options;
-    let patches = export.world().profiles().clone();
-    let images = export
-        .world()
-        .capabilities()
-        .clone()
-        .into_iter()
-        .filter(|(_, declared)| declared.contains(&Capability::Image))
-        .map(|(patch, _)| patch)
-        .collect();
-    let sessions = store.sessions().await?;
+    let patches = client.welcome().image_profiles.clone();
+    anyhow::ensure!(
+        patches.contains_key(&patch),
+        "the image exports no profile `{patch}` for the TUI to talk to; add one, e.g. `export {{ \
+         profile {patch} \"patch:assistant\" }}`"
+    );
+    let triggers = client.welcome().triggers.clone();
+    let sessions = client.request(ListSessions {}).await?;
     // The TUI's own keys win; a trigger bound to one is left out, and said.
     let (triggers, shadowed): (Vec<_>, Vec<_>) = triggers
         .into_iter()
         .partition(|trigger| !trigger.keys.is_some_and(reserved));
     let mut app = App {
-        harness,
-        store,
-        export,
-        runner,
+        client,
+        instance: attached.info.instance.clone(),
         patches,
         default_patch: patch.clone(),
         patch,
@@ -122,12 +108,10 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
         transcript: Transcript::default(),
         input: Input::default(),
         attachments: Attachments::default(),
-        images,
         menu: None,
         watch: None,
         live: HashMap::new(),
         running: None,
-        inboxes: HashMap::new(),
         tree: TreeSnapshot::default(),
         scroll: 0,
         seen: (0, 0),
@@ -154,8 +138,9 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
             true,
         );
     }
+    app.resume(&attached).await?;
     let mut terminal = tty::init(app.mouse)?;
-    let result = app.run(&mut terminal, events).await;
+    let result = app.run(&mut terminal, notices).await;
     tty::restore();
     result
 }
@@ -192,13 +177,11 @@ struct Live {
 }
 
 struct App {
-    harness: HarnessHandle,
-    store: Arc<dyn ConversationStore>,
-    export: Arc<ExportInstance>,
-    /// The runner's own patches.
-    runner: Option<Arc<ExportInstance>>,
-    /// The exported world's profiles' patches, by profile.
-    patches: IndexMap<String, Arc<Patch>>,
+    client: Client,
+    /// What it calls into.
+    instance: InstanceRef,
+    /// The exported world's profiles.
+    patches: IndexMap<String, Profile>,
     /// The patch new sessions start with; the sessions list names others.
     default_patch: String,
     patch: String,
@@ -210,8 +193,6 @@ struct App {
     input: Input,
     /// The images the input's `[image #N]` tokens stand for.
     attachments: Attachments,
-    /// The patches whose agents' providers all take images.
-    images: HashSet<String>,
     menu: Option<Menu>,
     /// The Root Frame whose conversations the main pane shows, in place of
     /// the session's transcript.
@@ -219,9 +200,6 @@ struct App {
     live: HashMap<RecordId, Live>,
     /// The Root Frame of the call in flight.
     running: Option<RecordId>,
-    /// Running calls' conversations' inboxes, by Root Frame: what the user
-    /// says while the session's call runs goes to its inbox.
-    inboxes: HashMap<RecordId, Weak<Inbox>>,
     tree: TreeSnapshot,
     /// Lines scrolled back from the bottom of the transcript.
     scroll: usize,
@@ -258,25 +236,21 @@ struct Fired {
     finish: bool,
 }
 
-type Outcomes = mpsc::UnboundedSender<(RecordId, CallOutcome)>;
-
 impl App {
     async fn run(
         &mut self,
         terminal: &mut DefaultTerminal,
-        mut events: broadcast::Receiver<AgentEvent>,
+        mut notices: Notices,
     ) -> anyhow::Result<()> {
         let mut input = EventStream::new();
-        let mut tree = self.harness.tree();
-        let (outcomes, mut finished) = mpsc::unbounded_channel();
         let mut ticker = tokio::time::interval(Duration::from_millis(120));
-        let (mut tree_open, mut events_open) = (true, true);
+        let mut connected = true;
 
         loop {
             terminal.draw(|frame| self.draw(frame))?;
             tokio::select! {
                 event = input.next() => match event {
-                    Some(Ok(event)) => match self.on_event(event, &outcomes).await {
+                    Some(Ok(event)) => match self.on_event(event).await {
                         Ok(Flow::Continue) => {}
                         Ok(Flow::Quit) => break,
                         Ok(Flow::Suspend) => {
@@ -290,27 +264,17 @@ impl App {
                     Some(Err(error)) => return Err(error.into()),
                     None => break,
                 },
-                changed = tree.changed(), if tree_open => match changed {
-                    Ok(()) => {
-                        self.tree = tree.borrow_and_update().clone();
-                        self.prune();
-                    }
-                    Err(_) => tree_open = false,
-                },
-                event = events.recv(), if events_open => match event {
-                    Ok(event) => self.on_agent(event),
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        if let Err(error) = self.reload().await {
+                notice = notices.recv(), if connected => match notice {
+                    Some(notice) => {
+                        if let Err(error) = self.on_notice(notice).await {
                             self.note(format!("{error:#}"), true);
                         }
                     }
-                    Err(broadcast::error::RecvError::Closed) => events_open = false,
-                },
-                Some((root, outcome)) = finished.recv() => {
-                    if let Err(error) = self.on_outcome(root, outcome, &outcomes).await {
-                        self.note(format!("{error:#}"), true);
+                    None => {
+                        connected = false;
+                        self.lost("the harness disconnected");
                     }
-                }
+                },
                 _ = ticker.tick(), if self.busy() => {
                     self.tick = self.tick.wrapping_add(1);
                 }
@@ -320,10 +284,10 @@ impl App {
     }
 
     /// Handles terminal input.
-    async fn on_event(&mut self, event: Event, outcomes: &Outcomes) -> anyhow::Result<Flow> {
+    async fn on_event(&mut self, event: Event) -> anyhow::Result<Flow> {
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => {
-                return self.on_key(key, outcomes).await;
+                return self.on_key(key).await;
             }
             Event::Mouse(mouse) => match &mut self.help {
                 Some(scroll) => match mouse.kind {
@@ -356,7 +320,7 @@ impl App {
     }
 
     // Keep `help::BINDINGS` in step with these, and with `Input::handle`.
-    async fn on_key(&mut self, key: KeyEvent, outcomes: &Outcomes) -> anyhow::Result<Flow> {
+    async fn on_key(&mut self, key: KeyEvent) -> anyhow::Result<Flow> {
         if let Some(scroll) = &mut self.help {
             match key.code {
                 KeyCode::Up => *scroll = scroll.saturating_sub(1),
@@ -399,12 +363,12 @@ impl App {
             .position(|t| t.keys.is_some_and(|k| chord(k, key)))
         {
             let text = self.input.text().trim().to_owned();
-            self.fire(index, &text, Some(text.clone()), outcomes)?;
+            self.fire(index, &text, Some(text.clone())).await?;
             return Ok(Flow::Continue);
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
-            KeyCode::Char('c') if ctrl => return Ok(self.interrupt()),
+            KeyCode::Char('c') if ctrl => return self.interrupt().await,
             KeyCode::Char('q') if ctrl => return Ok(Flow::Quit),
             KeyCode::Char('d') if ctrl && self.input.is_empty() => return Ok(Flow::Quit),
             KeyCode::Char('z') if ctrl => return Ok(Flow::Suspend),
@@ -424,16 +388,16 @@ impl App {
                 if self.watch.is_some() {
                     self.unwatch();
                 } else if let Some(root) = self.running {
-                    self.harness.cancel(root);
+                    self.cancel(root).await?;
                 } else if let Some((&root, _)) = self.triggered.last() {
                     // E.g. dictation begun by accident: nothing is delivered.
-                    self.harness.cancel(root);
+                    self.cancel(root).await?;
                 }
             }
             KeyCode::Tab | KeyCode::BackTab => self.cycle_menu(key.code == KeyCode::Tab),
             KeyCode::PageUp => self.scroll = self.scroll.saturating_add(self.page),
             KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(self.page),
-            KeyCode::Enter if key.modifiers.is_empty() => self.send(outcomes).await?,
+            KeyCode::Enter if key.modifiers.is_empty() => self.send().await?,
             KeyCode::Char('?') if self.input.is_empty() => self.help = Some(0),
             KeyCode::Home if self.input.is_empty() => self.scroll = usize::MAX,
             KeyCode::End if self.input.is_empty() => self.scroll = 0,
@@ -446,15 +410,20 @@ impl App {
 
     /// Ctrl+C: cancels the running call, or else clears the input, or else
     /// quits.
-    fn interrupt(&mut self) -> Flow {
+    async fn interrupt(&mut self) -> anyhow::Result<Flow> {
         if let Some(root) = self.running {
-            self.harness.cancel(root);
+            self.cancel(root).await?;
         } else if !self.input.is_empty() {
             self.input.clear();
         } else {
-            return Flow::Quit;
+            return Ok(Flow::Quit);
         }
-        Flow::Continue
+        Ok(Flow::Continue)
+    }
+
+    async fn cancel(&self, root: RecordId) -> anyhow::Result<()> {
+        let instance = self.instance.clone();
+        self.client.request(CancelCall { instance, root }).await
     }
 
     /// The wheel scrolls the transcript, or the open menu; a click on a
@@ -506,52 +475,71 @@ impl App {
         Ok(())
     }
 
-    fn on_agent(&mut self, event: AgentEvent) {
-        if let AgentEvent::Inbox { root, inbox, .. } = &event {
-            // The first conversation in a call is the agent's own; a
-            // subagent's runs in its own Root Frame.
-            self.inboxes
-                .entry(*root)
-                .or_insert_with(|| Arc::downgrade(inbox));
-            return;
+    /// Handles what the harness tells of the instance.
+    async fn on_notice(&mut self, notice: Notice) -> anyhow::Result<()> {
+        match notice {
+            Notice::Message {
+                conversation,
+                session,
+                root,
+                agent,
+                message,
+                ..
+            } => self.on_message(
+                root,
+                session,
+                conversation,
+                Item::Message { agent, message },
+            ),
+            Notice::Tree { records, .. } => {
+                self.tree = TreeSnapshot { records };
+                self.prune();
+            }
+            Notice::Ended { root, outcome, .. } => self.on_outcome(root, outcome).await?,
+            Notice::Missed { .. } => self.reload().await?,
+            Notice::Closed { reason, .. } => self.lost(&format!("the instance closed: {reason}")),
+            Notice::Status { .. } => {}
         }
-        let AgentEvent::Message {
-            conversation,
-            session,
-            root,
-            agent,
-            message,
-        } = event
-        else {
+        Ok(())
+    }
+
+    /// Nothing more comes of what was running.
+    fn lost(&mut self, why: &str) {
+        self.running = None;
+        self.triggered.clear();
+        self.tree = TreeSnapshot::default();
+        self.note(why.to_owned(), true);
+    }
+
+    fn on_message(
+        &mut self,
+        root: RecordId,
+        session: Option<SessionId>,
+        conversation: ConversationId,
+        item: Item,
+    ) {
+        let Item::Message { agent, .. } = &item else {
             return;
         };
         let live = self.live.entry(root).or_default();
         if !live.conversations.iter().any(|(id, _)| *id == conversation) {
-            live.conversations.push((conversation, agent.to_string()));
+            live.conversations.push((conversation, agent.clone()));
         }
-        let item = Item::Message {
-            agent: agent.to_string(),
-            message,
-        };
         if session.is_some() && session == self.session {
             self.transcript.push(item.clone());
         }
         live.transcript.push(item);
     }
 
-    async fn on_outcome(
-        &mut self,
-        root: RecordId,
-        outcome: CallOutcome,
-        outcomes: &Outcomes,
-    ) -> anyhow::Result<()> {
+    async fn on_outcome(&mut self, root: RecordId, outcome: CallOutcome) -> anyhow::Result<()> {
         if let Some(fired) = self.triggered.shift_remove(&root) {
-            return self.deliver(fired, outcome, outcomes).await;
+            return self.deliver(fired, outcome).await;
         }
-        if self.running == Some(root) {
-            self.running = None;
+        // Another client's call, or another session's.
+        if self.running != Some(root) {
+            return Ok(());
         }
-        self.inboxes.remove(&root);
+        self.running = None;
         match outcome {
             CallOutcome::Returned { terminal, .. } if terminal.as_str() == REPLY => {}
             CallOutcome::Returned { terminal, data } => {
@@ -577,12 +565,11 @@ impl App {
     /// `prompt` is the prompt's contents, if `text` is them. Fired again
     /// while its call runs, a trigger with `finish` calls that instead, to
     /// tell the call to finish.
-    fn fire(
+    async fn fire(
         &mut self,
         index: usize,
         text: &str,
         prompt: Option<String>,
-        outcomes: &Outcomes,
     ) -> anyhow::Result<()> {
         let trigger = &self.triggers[index];
         let running = self
@@ -593,51 +580,29 @@ impl App {
             Some(finish) if running => (finish, true),
             _ => (&trigger.target, false),
         };
-        let options = CallOptions {
+        let call = StartCall {
+            instance: self.instance.clone(),
+            side: target.side,
+            profile: target.profile.clone(),
+            hook: target.hook.clone(),
+            input: target.input(text),
             session: None,
             caller: Some(format!("trigger:{}", trigger.name)),
         };
-        let instance = self
-            .callee(target.side)
-            .ok_or_else(|| anyhow::anyhow!("the runner declares no patches"))?;
-        let call = instance.call(
-            &target.profile,
-            target.hook.clone(),
-            target.input(text),
-            options,
-        )?;
+        let root = self.client.request(call).await?;
         let fired = Fired {
             index,
             prompt: prompt.filter(|p| !p.is_empty() && !finish),
             finish,
         };
-        self.triggered.insert(call.root(), fired);
-        let outcomes = outcomes.clone();
-        tokio::spawn(async move {
-            let root = call.root();
-            let outcome = call.outcome().await;
-            let _ = outcomes.send((root, outcome));
-        });
+        self.triggered.insert(root, fired);
         Ok(())
-    }
-
-    /// The instance whose patches `side` names.
-    fn callee(&self, side: Side) -> Option<&Arc<ExportInstance>> {
-        match side {
-            Side::Image => Some(&self.export),
-            Side::Runner => self.runner.as_ref(),
-        }
     }
 
     /// Puts a trigger's result where the trigger says. Only a result through
     /// the patch's first terminal (an agent's `reply`) is delivered; another,
     /// e.g. `failed`, is shown as an error.
-    async fn deliver(
-        &mut self,
-        fired: Fired,
-        outcome: CallOutcome,
-        outcomes: &Outcomes,
-    ) -> anyhow::Result<()> {
+    async fn deliver(&mut self, fired: Fired, outcome: CallOutcome) -> anyhow::Result<()> {
         let Fired {
             index,
             prompt,
@@ -651,11 +616,11 @@ impl App {
         };
         let data = match outcome {
             CallOutcome::Returned { terminal, data } => {
-                let first = self
-                    .callee(target.side)
-                    .and_then(|instance| instance.world().profiles().get(&target.profile))
-                    .and_then(|patch| patch.terminals().next())
-                    .map(|(id, _)| id.as_str());
+                let profiles = self.client.welcome().profiles(target.side);
+                let first = profiles
+                    .get(&target.profile)
+                    .and_then(|profile| profile.terminals.keys().next())
+                    .map(NodeId::as_str);
                 if terminal.as_str() != REPLY
                     && first.is_some_and(|first| first != terminal.as_str())
                 {
@@ -701,7 +666,7 @@ impl App {
             Delivery::Send => {
                 self.input.clear();
                 self.input.paste(&text);
-                self.send(outcomes).await?;
+                self.send().await?;
             }
         }
         Ok(())
@@ -724,6 +689,22 @@ impl App {
     }
 
     // MARK: Sessions
+
+    /// Opens on the session the instance was last called for, and follows
+    /// that call if it's still running.
+    async fn resume(&mut self, attached: &Attached) -> anyhow::Result<()> {
+        let sessions = &self.sessions;
+        let last = attached.calls.iter().rev().find_map(|call| {
+            let id = call.session?;
+            let index = sessions.iter().position(|session| session.id == id)?;
+            Some((call, index))
+        });
+        if let Some((call, index)) = last {
+            self.select(index + 1).await?;
+            self.running = call.outcome.is_none().then_some(call.root);
+        }
+        Ok(())
+    }
 
     async fn select(&mut self, index: usize) -> anyhow::Result<()> {
         if self.running.is_some() {
@@ -765,8 +746,8 @@ impl App {
         let items = match self.session {
             None => Vec::new(),
             Some(session) => self
-                .store
-                .transcript(session)
+                .client
+                .request(ReadSession { session })
                 .await?
                 .into_iter()
                 .map(|entry| Item::Message {
@@ -779,7 +760,11 @@ impl App {
         for live in self.live.values_mut() {
             let mut items = Vec::new();
             for (conversation, agent) in &live.conversations {
-                for message in self.store.messages(*conversation).await? {
+                let read = ReadConversation {
+                    instance: self.instance.clone(),
+                    conversation: *conversation,
+                };
+                for message in self.client.request(read).await? {
                     items.push(Item::Message {
                         agent: agent.clone(),
                         message,
@@ -816,11 +801,17 @@ impl App {
         }
     }
 
+    /// Whether the patch's agents' providers all take images.
+    fn takes_images(&self) -> bool {
+        let patch = self.patches.get(&self.patch);
+        patch.is_some_and(|patch| patch.images)
+    }
+
     /// Attaches an image to the message, inserting its token at the cursor,
     /// if the patch's providers take images.
     fn attach(&mut self, bytes: &[u8]) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.images.contains(&self.patch),
+            self.takes_images(),
             "patch `{}`'s providers don't all declare `image`, so it can't take images",
             self.patch
         );
@@ -830,7 +821,7 @@ impl App {
         Ok(())
     }
 
-    async fn send(&mut self, outcomes: &Outcomes) -> anyhow::Result<()> {
+    async fn send(&mut self) -> anyhow::Result<()> {
         let text = self.input.text().trim().to_owned();
         if text.is_empty() {
             return Ok(());
@@ -838,28 +829,33 @@ impl App {
         if let Some((index, args)) = self.command(&text) {
             let args = args.to_owned();
             self.input.submit(text);
-            return self.fire(index, &args, None, outcomes);
+            return self.fire(index, &args, None).await;
         }
         let (message, images) = self.attachments.resolve(&text);
         if let Some(root) = self.running {
             // Said while the call runs: the conversation hears it at its
             // next turn boundary.
-            let inbox = self.inboxes.get(&root).and_then(Weak::upgrade);
-            match inbox {
-                Some(inbox) if images.is_empty() => {
-                    inbox.say(message);
-                    self.input.submit(text);
-                    self.note("queued for the next turn".to_owned(), false);
-                }
-                Some(_) => self.note(
+            if !images.is_empty() {
+                self.note(
                     "images can't be sent while a call runs; Esc cancels it".to_owned(),
                     true,
-                ),
-                None => self.note("a call is running; Esc cancels it".to_owned(), true),
+                );
+                return Ok(());
+            }
+            let say = SayToCall {
+                instance: self.instance.clone(),
+                root,
+                text: message,
+            };
+            if self.client.request(say).await? {
+                self.input.submit(text);
+                self.note("queued for the next turn".to_owned(), false);
+            } else {
+                self.note("a call is running; Esc cancels it".to_owned(), true);
             }
             return Ok(());
         }
-        if !images.is_empty() && !self.images.contains(&self.patch) {
+        if !images.is_empty() && !self.takes_images() {
             self.note(
                 format!(
                     "patch `{}`'s providers don't all declare `image`; remove the images to send",
@@ -872,9 +868,8 @@ impl App {
         let patch = self
             .patches
             .get(&self.patch)
-            .cloned()
             .ok_or_else(|| anyhow::anyhow!("unknown patch `{}`", self.patch))?;
-        let hooks: Vec<NodeId> = patch.hooks().map(|(hook, _)| hook.clone()).collect();
+        let hooks: Vec<NodeId> = patch.hooks.keys().cloned().collect();
         let [hook] = hooks.as_slice() else {
             self.note(
                 format!(
@@ -891,8 +886,12 @@ impl App {
             Some(session) => session,
             None => {
                 let title: String = text.chars().take(48).collect();
-                let session = self.store.create_session(&self.patch, &title).await?;
-                self.sessions = self.store.sessions().await?;
+                let create = CreateSession {
+                    profile: self.patch.clone(),
+                    title,
+                };
+                let session = self.client.request(create).await?.id;
+                self.sessions = self.client.request(ListSessions {}).await?;
                 self.selected = self
                     .sessions
                     .iter()
@@ -902,23 +901,19 @@ impl App {
                 session
             }
         };
-        let options = CallOptions {
+        let call = StartCall {
+            instance: self.instance.clone(),
+            side: Side::Image,
+            profile: self.patch.clone(),
+            hook,
+            input: input(message, images),
             session: Some(session),
             caller: Some("tui".to_owned()),
         };
-        let call = self
-            .export
-            .call(&self.patch, hook, input(message, images), options)?;
+        let root = self.client.request(call).await?;
         self.input.submit(text);
         self.scroll = 0;
-        self.running = Some(call.root());
-        let outcomes = outcomes.clone();
-        tokio::spawn(async move {
-            let root = call.root();
-            let outcome = call.outcome().await;
-            // The UI may have quit; nothing is left to report to.
-            let _ = outcomes.send((root, outcome));
-        });
+        self.running = Some(root);
         Ok(())
     }
 
@@ -1289,9 +1284,12 @@ mod tests {
                 "root"
             } else {
                 "intrinsic"
-            },
+            }
+            .into(),
             state: RecordState::Running,
             caller,
+            actor: None,
+            instance: None,
         }
     }
 

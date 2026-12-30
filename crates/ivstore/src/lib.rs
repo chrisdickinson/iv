@@ -1,19 +1,35 @@
 //! Postgres storage for conversations and the Activation Tree.
 
+use std::sync::Arc;
+
 use anyhow::Context;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use ivagent::{ConversationStore, Entry, NewConversation, Session};
-use ivcore::{RecordId, SessionId, TreeChange, TreeStore};
+use ivcore::{Principal, RecordId, SessionId, TreeChange, TreeStore};
 use ivllm::{ConversationId, ConversationStatus, Message};
 use serde_json::json;
-use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
+use sqlx::{PgConnection, PgPool};
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 #[derive(Clone, Debug)]
 pub struct PgStore {
     pool: PgPool,
+    /// The connection that holds this process as using the database.
+    presence: Arc<Mutex<Option<PgConnection>>>,
+}
+
+/// The advisory lock every process using the database shares, and one takes
+/// for itself to clean up after those that are gone.
+const PRESENCE: i64 = 0x6976_0001;
+
+/// What [`PgStore::settle`] cleaned up.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Settled {
+    pub abandoned: u64,
+    pub conversations: u64,
 }
 
 impl PgStore {
@@ -23,7 +39,10 @@ impl PgStore {
             .acquire_timeout(std::time::Duration::from_secs(5))
             .connect(url)
             .await?;
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            presence: Arc::default(),
+        })
     }
 
     pub async fn migrate(&self) -> anyhow::Result<()> {
@@ -31,10 +50,44 @@ impl PgStore {
         Ok(())
     }
 
+    /// Cleans up after processes that ended with calls running, unless another
+    /// is using the database: those may be its calls. Returns `None` if so.
+    ///
+    /// The database holds this process as using it until the process ends.
+    pub async fn settle(&self) -> anyhow::Result<Option<Settled>> {
+        // Its session holds the lock, so it never returns to the pool.
+        let mut presence = self.pool.acquire().await?.detach();
+        let alone: bool = sqlx::query_scalar("select pg_try_advisory_lock($1)")
+            .bind(PRESENCE)
+            .fetch_one(&mut presence)
+            .await?;
+        let settled = if alone {
+            Some(Settled {
+                abandoned: self.abandon_stale_records().await?,
+                conversations: self.settle_stale_conversations().await?,
+            })
+        } else {
+            None
+        };
+        // Waits for another process that's cleaning up.
+        sqlx::query("select pg_advisory_lock_shared($1)")
+            .bind(PRESENCE)
+            .execute(&mut presence)
+            .await?;
+        if alone {
+            sqlx::query("select pg_advisory_unlock($1)")
+                .bind(PRESENCE)
+                .execute(&mut presence)
+                .await?;
+        }
+        self.presence.lock().await.replace(presence);
+        Ok(settled)
+    }
+
     /// Removes records left by a previous process, logging each as
     /// abandoned, and returns how many there were. The harness does not yet
     /// resume durable execution, so these records can never complete.
-    pub async fn abandon_stale_records(&self) -> anyhow::Result<u64> {
+    async fn abandon_stale_records(&self) -> anyhow::Result<u64> {
         let mut tx = self.pool.begin().await?;
         sqlx::query(
             "insert into activation_events (record_id, kind) \
@@ -54,9 +107,7 @@ impl PgStore {
 impl PgStore {
     /// Marks conversations a previous process left in progress as inactive,
     /// so their sessions can resume them, and returns how many there were.
-    /// Like [`Self::abandon_stale_records`], this assumes one process owns
-    /// the database.
-    pub async fn settle_stale_conversations(&self) -> anyhow::Result<u64> {
+    async fn settle_stale_conversations(&self) -> anyhow::Result<u64> {
         let settled = sqlx::query(
             "update conversations set status = $1, updated_at = now() \
              where status = $2",
@@ -72,34 +123,67 @@ impl PgStore {
 
 // MARK: Conversations
 
+#[derive(sqlx::FromRow)]
+struct SessionRow {
+    id: Uuid,
+    owner: String,
+    agent: String,
+    title: String,
+    created_at: DateTime<Utc>,
+}
+
+impl From<SessionRow> for Session {
+    fn from(row: SessionRow) -> Self {
+        Self {
+            id: row.id.into(),
+            owner: row.owner.into(),
+            agent: row.agent,
+            title: row.title,
+            created_at: row.created_at,
+        }
+    }
+}
+
 #[async_trait]
 impl ConversationStore for PgStore {
-    async fn create_session(&self, agent: &str, title: &str) -> anyhow::Result<SessionId> {
-        let id = SessionId::generate();
-        sqlx::query("insert into sessions (id, agent, title) values ($1, $2, $3)")
-            .bind(id.as_uuid())
-            .bind(agent)
-            .bind(title)
-            .execute(&self.pool)
-            .await?;
-        Ok(id)
+    async fn create_session(
+        &self,
+        owner: &Principal,
+        agent: &str,
+        title: &str,
+    ) -> anyhow::Result<Session> {
+        let row: SessionRow = sqlx::query_as(
+            "insert into sessions (id, owner, agent, title) values ($1, $2, $3, $4) \
+             returning id, owner, agent, title, created_at",
+        )
+        .bind(SessionId::generate().as_uuid())
+        .bind(owner.as_str())
+        .bind(agent)
+        .bind(title)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.into())
     }
 
-    async fn sessions(&self) -> anyhow::Result<Vec<Session>> {
-        let rows: Vec<(Uuid, String, String, DateTime<Utc>)> = sqlx::query_as(
-            "select id, agent, title, created_at from sessions order by created_at desc",
+    async fn sessions(&self, owner: &Principal) -> anyhow::Result<Vec<Session>> {
+        let rows: Vec<SessionRow> = sqlx::query_as(
+            "select id, owner, agent, title, created_at from sessions \
+             where owner = $1 order by created_at desc",
         )
+        .bind(owner.as_str())
         .fetch_all(&self.pool)
         .await?;
-        Ok(rows
-            .into_iter()
-            .map(|(id, agent, title, created_at)| Session {
-                id: id.into(),
-                agent,
-                title,
-                created_at,
-            })
-            .collect())
+        Ok(rows.into_iter().map(Session::from).collect())
+    }
+
+    async fn session(&self, id: SessionId) -> anyhow::Result<Option<Session>> {
+        let row: Option<SessionRow> = sqlx::query_as(
+            "select id, owner, agent, title, created_at from sessions where id = $1",
+        )
+        .bind(id.as_uuid())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(Session::from))
     }
 
     async fn transcript(&self, session: SessionId) -> anyhow::Result<Vec<Entry>> {
@@ -227,8 +311,8 @@ impl TreeStore for PgStore {
                     sqlx::query(
                         "insert into activation_records \
                          (id, parent_id, patch, node, hook, session_id, caller, input, causes, \
-                          via, state, image) \
-                         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+                          via, state, image, owner, actor) \
+                         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
                     )
                     .bind(record.id.as_uuid())
                     .bind(record.parent.map(|parent| parent.as_uuid()))
@@ -248,6 +332,8 @@ impl TreeStore for PgStore {
                     .bind(record.via.as_deref())
                     .bind(record.state)
                     .bind(record.image.map(|image| image.to_string()))
+                    .bind(record.owner.as_ref().map(Principal::as_str))
+                    .bind(record.actor.as_ref().map(Principal::as_str))
                     .execute(&mut *tx)
                     .await?;
                     let detail = json!({
@@ -258,6 +344,8 @@ impl TreeStore for PgStore {
                         "image": record.image,
                         "causes": record.causes,
                         "via": record.via,
+                        "owner": record.owner,
+                        "actor": record.actor,
                     });
                     (record.id, "created", Some(detail))
                 }

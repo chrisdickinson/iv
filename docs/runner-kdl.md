@@ -7,7 +7,7 @@
 [**Configuration**](../taxonomy.md#configuration), MCP servers, middleware,
 triggers, and the database. A [**Runner**](../taxonomy.md#runner) reads it
 and [**Link**](../taxonomy.md#link)s an [**Image**](../taxonomy.md#image)
-against it. Each entry below is one node, named by its path: `instance
+against it: `ivcli`, or `ivsrv serve` for [several clients](server.md). Each entry below is one node, named by its path: `instance
 profile` is a `profile` inside an `instance`.
 
 What the harness *is* (its exports, inputs and provider slots) is iv.kdl's, and

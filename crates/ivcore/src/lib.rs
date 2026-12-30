@@ -14,10 +14,10 @@ pub mod schema;
 pub mod tree;
 
 pub use action::{ActionContext, Behavior, Emission, Intrinsic, Signature, intrinsic};
-pub use harness::{Call, CallError, CallOptions, CallOutcome, HarnessHandle, spawn};
+pub use harness::{Authority, Call, CallError, CallOptions, CallOutcome, HarnessHandle, spawn};
 pub use name::{
     ImageHash, ImageHashError, InstanceId, InstanceIdError, NodeId, OUT, OutputName, PatchName,
-    RecordId, SessionId,
+    Principal, RecordId, SessionId,
 };
 pub use patch::{
     BuildError, Edge, IntrinsicRef, LinkError, Node, NodeKind, NodeSpec, NotData, Patch,

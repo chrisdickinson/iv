@@ -10,7 +10,7 @@ use ivagent::mcp::server::{self, Handler};
 use ivagent::mcp::{Auth, McpServer, Transport};
 use ivagent::serve::Workspace;
 use ivagent::{ExportInstance, FactoryBinding, Makes, RemoteFactory, Runtime};
-use ivcore::{HarnessHandle, Schema};
+use ivcore::{HarnessHandle, Principal, Schema};
 use ivllm::{FinishReason, Message, Provider, ProviderError, Request, Response, ToolChoice, Usage};
 
 pub mod mcp;
@@ -37,12 +37,8 @@ pub fn host(root: impl Into<PathBuf>) -> IndexMap<String, FactoryBinding> {
 /// of its inputs.
 #[track_caller]
 pub fn instantiate(runtime: &Runtime, harness: &HarnessHandle) -> Arc<ExportInstance> {
-    let world = &runtime.exports;
-    let inputs = world.inputs().into_iter();
-    let inputs = inputs
-        .map(|(name, _)| (name.to_owned(), world.mint(name).unwrap()))
-        .collect();
-    runtime.instantiate(harness, inputs).unwrap()
+    let owner = Principal::local();
+    runtime.instantiate_minting(harness, owner).unwrap()
 }
 
 /// Serves `handler` on a local port, for as long as the test's runtime runs.

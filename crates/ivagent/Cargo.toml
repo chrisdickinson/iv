@@ -29,6 +29,8 @@ serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+# The client end of a harness served over a WebSocket.
+tokio-tungstenite.workspace = true
 tracing.workspace = true
 url.workspace = true
 

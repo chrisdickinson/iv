@@ -5,19 +5,22 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
-use ivcore::{RecordId, SessionId};
+use ivcore::{Authority, Principal, RecordId, SessionId};
 use ivllm::{ConversationId, ConversationStatus, Message};
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Session {
     pub id: SessionId,
+    /// Who the session belongs to.
+    pub owner: Principal,
     pub agent: String,
     pub title: String,
     pub created_at: DateTime<Utc>,
 }
 
 /// A message in a session's transcript.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
     pub conversation: ConversationId,
     pub agent: String,
@@ -37,10 +40,18 @@ pub struct NewConversation<'a> {
 
 #[async_trait]
 pub trait ConversationStore: Send + Sync {
-    async fn create_session(&self, agent: &str, title: &str) -> anyhow::Result<SessionId>;
+    async fn create_session(
+        &self,
+        owner: &Principal,
+        agent: &str,
+        title: &str,
+    ) -> anyhow::Result<Session>;
 
-    /// Returns every session, newest first.
-    async fn sessions(&self) -> anyhow::Result<Vec<Session>>;
+    /// Returns `owner`'s sessions, newest first.
+    async fn sessions(&self, owner: &Principal) -> anyhow::Result<Vec<Session>>;
+
+    /// Returns a session, if there is one, whoever owns it.
+    async fn session(&self, id: SessionId) -> anyhow::Result<Option<Session>>;
 
     /// Returns the messages of every conversation in `session`, oldest
     /// first.
@@ -70,7 +81,8 @@ pub trait ConversationStore: Send + Sync {
     ) -> anyhow::Result<()>;
 }
 
-/// Published as agents converse, for live display.
+/// Published as agents converse, for live display. One channel carries every
+/// export instance's, so whoever forwards them checks `authority` first.
 #[derive(Clone, Debug)]
 pub enum AgentEvent {
     Message {
@@ -78,6 +90,8 @@ pub enum AgentEvent {
         session: Option<SessionId>,
         /// The Root Frame of the call the conversation runs in.
         root: RecordId,
+        /// Who that call is for and by.
+        authority: Authority,
         agent: Arc<str>,
         message: Message,
     },
@@ -85,6 +99,7 @@ pub enum AgentEvent {
         conversation: ConversationId,
         session: Option<SessionId>,
         root: RecordId,
+        authority: Authority,
         agent: Arc<str>,
         status: ConversationStatus,
     },
@@ -94,9 +109,21 @@ pub enum AgentEvent {
         conversation: ConversationId,
         session: Option<SessionId>,
         root: RecordId,
+        authority: Authority,
         agent: Arc<str>,
         inbox: Arc<crate::inbox::Inbox>,
     },
+}
+
+impl AgentEvent {
+    /// Who the call the event is of is for and by.
+    pub fn authority(&self) -> &Authority {
+        match self {
+            Self::Message { authority, .. }
+            | Self::Status { authority, .. }
+            | Self::Inbox { authority, .. } => authority,
+        }
+    }
 }
 
 // MARK: Memory
@@ -134,19 +161,35 @@ impl MemoryStore {
 
 #[async_trait]
 impl ConversationStore for MemoryStore {
-    async fn create_session(&self, agent: &str, title: &str) -> anyhow::Result<SessionId> {
-        let id = SessionId::generate();
-        self.lock().sessions.push(Session {
-            id,
+    async fn create_session(
+        &self,
+        owner: &Principal,
+        agent: &str,
+        title: &str,
+    ) -> anyhow::Result<Session> {
+        let session = Session {
+            id: SessionId::generate(),
+            owner: owner.clone(),
             agent: agent.to_owned(),
             title: title.to_owned(),
             created_at: Utc::now(),
-        });
-        Ok(id)
+        };
+        self.lock().sessions.push(session.clone());
+        Ok(session)
     }
 
-    async fn sessions(&self) -> anyhow::Result<Vec<Session>> {
-        Ok(self.lock().sessions.iter().rev().cloned().collect())
+    async fn sessions(&self, owner: &Principal) -> anyhow::Result<Vec<Session>> {
+        let memory = self.lock();
+        let sessions = memory.sessions.iter().rev();
+        Ok(sessions
+            .filter(|session| session.owner == *owner)
+            .cloned()
+            .collect())
+    }
+
+    async fn session(&self, id: SessionId) -> anyhow::Result<Option<Session>> {
+        let memory = self.lock();
+        Ok(memory.sessions.iter().find(|s| s.id == id).cloned())
     }
 
     async fn transcript(&self, session: SessionId) -> anyhow::Result<Vec<Entry>> {

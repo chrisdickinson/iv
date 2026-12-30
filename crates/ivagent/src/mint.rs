@@ -44,7 +44,7 @@ use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore, watch};
 use crate::Services;
 use crate::address::Side;
 use crate::attach::{self, Connection, Remote, Route};
-use crate::export::{ExportInstance, ExportWorld};
+use crate::export::{ExportInstance, ExportWorld, Within};
 use crate::image::{InstanceOwner, PatchBinding};
 use crate::interface::{Linked, ProfileSpec};
 use crate::link::{LinkedWorld, Registry};
@@ -1028,7 +1028,7 @@ impl Core {
             Backing::Substrate => {
                 let made = minted.profiles.get(profile);
                 if let Some(attachment) = made.and_then(Linked::attachment) {
-                    attachment.attach(&attach::Scope::Runner).await?;
+                    attachment.attach(&attach::Scope::of(ctx)).await?;
                 }
                 let (_, implementation) =
                     made.and_then(|made| made.tool(tool)).ok_or_else(|| {
@@ -1038,7 +1038,7 @@ impl Core {
             }
             Backing::Harness => {
                 if let Some(attachment) = spec.linked.attachment() {
-                    attachment.attach(&attach::Scope::Runner).await?;
+                    attachment.attach(&attach::Scope::of(ctx)).await?;
                 }
                 let (_, implementation) = spec.linked.tool(tool).ok_or_else(|| {
                     anyhow::anyhow!("instance profile `{profile}` has no tool `{tool}`")
@@ -1144,7 +1144,13 @@ impl Core {
             }
             let importer = self.home(agents, &frame);
             let importer = importer.as_ref().map(Arc::downgrade);
-            let export = module.instantiate_passing(id, &ctx.harness, inputs, importer);
+            let export = module.instantiate_passing(
+                id,
+                &ctx.harness,
+                inputs,
+                importer,
+                Within::from(&ctx.authority),
+            );
             tracing::debug!(instance = %spec.name, %id, "instantiated a module");
             minted.export = Some(export);
         } else if let Some(placement) = &spec.placement {

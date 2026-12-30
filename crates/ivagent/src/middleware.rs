@@ -464,6 +464,7 @@ impl Middleware for PatchIntercept {
         let options = CallOptions {
             session: None,
             caller: Some(format!("intercept:{}", ctx.record)),
+            authority: ctx.authority.clone(),
         };
         // The instance the call resolves to, as minted for this frame.
         let instance = site.minted.or_else(|| {

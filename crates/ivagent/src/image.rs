@@ -14,7 +14,9 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
-use ivcore::{HarnessHandle, ImageHash, InstanceId, LinkError, NodeSpec, PatchSpec, Schema};
+use ivcore::{
+    HarnessHandle, ImageHash, InstanceId, LinkError, NodeSpec, PatchSpec, Principal, Schema,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -489,15 +491,32 @@ impl Runtime {
         }
     }
 
-    /// Mints an instance of the image's exported world, whose calls `harness`
-    /// runs, with one of the runner's own patches beside it, passing it an
-    /// instance for each of its inputs, by name: see [`ExportWorld::mint`].
+    /// Mints an instance of the image's exported world for `owner`, whose calls
+    /// `harness` runs, with one of the runner's own patches beside it, passing
+    /// it an instance for each of its inputs, by name: see
+    /// [`ExportWorld::mint`].
     pub fn instantiate(
         &self,
         harness: &HarnessHandle,
+        owner: Principal,
         inputs: IndexMap<String, Arc<Mint>>,
     ) -> Result<Arc<ExportInstance>, ExportError> {
-        self.exports.instantiate(harness, inputs)
+        self.exports.instantiate(harness, owner, inputs)
+    }
+
+    /// Instantiates the image's exported world for `owner` as
+    /// [`Runtime::instantiate`] does, passing it a new instance for each of
+    /// its inputs.
+    pub fn instantiate_minting(
+        &self,
+        harness: &HarnessHandle,
+        owner: Principal,
+    ) -> anyhow::Result<Arc<ExportInstance>> {
+        let inputs = self.exports.inputs().into_iter();
+        let inputs = inputs
+            .map(|(name, _)| Ok((name.to_owned(), self.exports.mint(name)?)))
+            .collect::<anyhow::Result<_>>()?;
+        Ok(self.instantiate(harness, owner, inputs)?)
     }
 
     /// Waits until every instance is disposed, once its owner let go of it:

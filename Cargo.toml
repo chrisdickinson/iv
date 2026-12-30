@@ -15,6 +15,7 @@ ivagent = { path = "crates/ivagent" }
 ivconfig = { path = "crates/ivconfig" }
 ivcore = { path = "crates/ivcore" }
 ivllm = { path = "crates/ivllm" }
+ivsrv = { path = "apps/ivsrv" }
 ivscript = { path = "crates/ivscript" }
 ivstore = { path = "crates/ivstore" }
 ivtui = { path = "crates/ivtui" }
@@ -30,8 +31,8 @@ aws-sdk-bedrockruntime = { version = "1.158.0", default-features = false, featur
 aws-sdk-lambdamicrovms = { version = "1.28.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
 aws-smithy-types = "1.9.5"
 # Serves MCP over streamable HTTP: routing, server-sent events and keep-alives
-# over the hyper that's already in the tree.
-axum = { version = "0.8.9", default-features = false, features = ["http1", "http2", "json", "tokio"] }
+# over the hyper that's already in the tree. `ws` serves the harness to clients.
+axum = { version = "0.8.9", default-features = false, features = ["http1", "http2", "json", "tokio", "ws"] }
 # PKCE challenges and `state` for MCP OAuth, base64url-encoded. Already in the
 # tree through reqwest.
 base64 = "0.23.1"
@@ -81,7 +82,7 @@ sqlx = { version = "0.9.1", default-features = false, features = [
 kdl = "6"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
-# Speaks to Rex's server, over a Unix socket, for the `Rex` tools.
+# Speaks to Rex's server, over a Unix socket, for the `Rex` tools, and to ivsrv.
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }

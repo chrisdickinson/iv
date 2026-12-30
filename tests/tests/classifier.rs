@@ -225,7 +225,11 @@ async fn run(
 ) -> String {
     let export = linked
         .runtime
-        .instantiate(&ivcore::spawn(None), IndexMap::new())
+        .instantiate(
+            &ivcore::spawn(None),
+            ivcore::Principal::local(),
+            IndexMap::new(),
+        )
         .unwrap();
     let outcome = export
         .call(
@@ -305,7 +309,12 @@ async fn test_the_judge_searches_a_session_and_allows() {
         Message::assistant(r#"{"allow": {}}"#),
     ]));
     let linked = link("cls-allow", vec![classify()], &coder, &judge);
-    let session = linked.store.create_session("coder", "s").await.unwrap();
+    let session = linked
+        .store
+        .create_session(&ivcore::Principal::local(), "coder", "s")
+        .await
+        .unwrap()
+        .id;
     let result = run(&linked, &coder, "Make a file called made", Some(session)).await;
     let result: Value = serde_json::from_str(&result).unwrap();
     assert_eq!(result, json!({"status": 0, "stdout": "ok\n", "stderr": ""}));

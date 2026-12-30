@@ -220,7 +220,8 @@ impl fmt::Display for Pattern {
 // MARK: Patches
 
 /// Whose patch the runner names: the image's, or one of its own.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Side {
     /// One the image exports, as a profile of its incoming world.
     Image,

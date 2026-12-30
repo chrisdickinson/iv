@@ -375,7 +375,11 @@ fn export(
 ) -> (Runtime, Arc<ExportInstance>) {
     let runtime = try_link(name, factories, runner, &[]).unwrap();
     let export = runtime
-        .instantiate(&ivcore::spawn(None), IndexMap::new())
+        .instantiate(
+            &ivcore::spawn(None),
+            ivcore::Principal::local(),
+            IndexMap::new(),
+        )
         .unwrap();
     (runtime, export)
 }
@@ -423,7 +427,11 @@ async fn test_worlds_share_their_factorys_max() {
     assert_eq!(who(&first, "a").await, "vms made a of box");
     // `c`'s of another world, and waits for `a` to be disposed.
     let second = runtime
-        .instantiate(&ivcore::spawn(None), IndexMap::new())
+        .instantiate(
+            &ivcore::spawn(None),
+            ivcore::Principal::local(),
+            IndexMap::new(),
+        )
         .unwrap();
     let mut waiting = std::pin::pin!(who(&second, "c"));
     assert!(tokio::time::timeout(SOON, &mut waiting).await.is_err());
@@ -585,7 +593,11 @@ async fn test_the_factory_chosen_disposes_what_it_made() {
         let outer: Vec<Layer> = outer.map(requests).into_iter().collect();
         let runtime = try_link(&format!("dispose-{name}"), factories, &runner, &outer).unwrap();
         let export = runtime
-            .instantiate(&ivcore::spawn(None), IndexMap::new())
+            .instantiate(
+                &ivcore::spawn(None),
+                ivcore::Principal::local(),
+                IndexMap::new(),
+            )
             .unwrap();
         let who = who(&export, "a").await;
         if made {
@@ -685,7 +697,11 @@ patch guard {
 /// Calls the runner's own patch `read`.
 async fn read_own(runtime: &Runtime) -> String {
     let export = runtime
-        .instantiate(&ivcore::spawn(None), IndexMap::new())
+        .instantiate(
+            &ivcore::spawn(None),
+            ivcore::Principal::local(),
+            IndexMap::new(),
+        )
         .unwrap();
     who(&export.runner().unwrap(), "read").await
 }
@@ -741,7 +757,11 @@ async fn test_export_instances_share_none_of_the_runners_instances() {
     let intercept = r#"    intercept "a" invoke="patch:guard""#;
     let (runtime, one) = export("paired", factories, &boxed(intercept));
     let two = runtime
-        .instantiate(&ivcore::spawn(None), IndexMap::new())
+        .instantiate(
+            &ivcore::spawn(None),
+            ivcore::Principal::local(),
+            IndexMap::new(),
+        )
         .unwrap();
     for (export, expected) in [(&one, 1), (&two, 2)] {
         who(export, "a").await;
@@ -879,7 +899,11 @@ async fn test_only_one_factory_makes_an_instance() {
         let runtime = try_link(name, all, "", &[trying]).unwrap();
         who(
             &runtime
-                .instantiate(&ivcore::spawn(None), IndexMap::new())
+                .instantiate(
+                    &ivcore::spawn(None),
+                    ivcore::Principal::local(),
+                    IndexMap::new(),
+                )
                 .unwrap(),
             "a",
         )
@@ -916,7 +940,11 @@ async fn test_an_intercept_is_told_the_factory() {
     ] {
         let runtime = try_link(name, factories(), "", &layers).unwrap();
         let export = runtime
-            .instantiate(&ivcore::spawn(None), IndexMap::new())
+            .instantiate(
+                &ivcore::spawn(None),
+                ivcore::Principal::local(),
+                IndexMap::new(),
+            )
             .unwrap();
         let error = who(&export, "a").await;
         assert!(error.contains(&format!("{told} mayn't make a")), "{error}");

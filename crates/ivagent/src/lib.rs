@@ -23,6 +23,7 @@ pub mod mint;
 pub mod object;
 pub mod script;
 pub mod serve;
+pub mod server;
 pub mod store;
 pub mod template;
 pub mod text;

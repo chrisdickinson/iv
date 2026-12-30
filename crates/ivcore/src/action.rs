@@ -9,7 +9,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::harness::HarnessHandle;
+use crate::harness::{Authority, HarnessHandle};
 use crate::name::{OutputName, RecordId, SessionId};
 use crate::schema::Schema;
 
@@ -91,6 +91,8 @@ pub struct ActionContext {
     pub root: RecordId,
     /// The session the Root Frame was called with, if any.
     pub session: Option<SessionId>,
+    /// Who the Root Frame was called for and by.
+    pub authority: Authority,
     /// A handle for making further calls, e.g. from tool implementations.
     pub harness: HarnessHandle,
 }

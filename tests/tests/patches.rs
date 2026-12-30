@@ -143,7 +143,11 @@ fn link(source: &str, root: &Path, provider: Arc<ScriptedProvider>) -> Runtime {
 
 async fn run(runtime: &Runtime, input: Value) -> CallOutcome {
     let export = runtime
-        .instantiate(&ivcore::spawn(None), IndexMap::new())
+        .instantiate(
+            &ivcore::spawn(None),
+            ivcore::Principal::local(),
+            IndexMap::new(),
+        )
         .unwrap();
     export
         .call("review", "start", input, CallOptions::default())

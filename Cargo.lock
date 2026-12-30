@@ -617,6 +617,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "31b698c5f9a010f6573133b09e0de5408834d0c82f8d7475a89fc1867a71cd90"
 dependencies = [
  "axum-core",
+ "base64 0.22.1",
  "bytes",
  "futures-util",
  "http",
@@ -633,8 +634,10 @@ dependencies = [
  "serde_core",
  "serde_json",
  "serde_path_to_error",
+ "sha1 0.10.7",
  "sync_wrapper",
  "tokio",
+ "tokio-tungstenite",
  "tower",
  "tower-layer",
  "tower-service",
@@ -2243,6 +2246,7 @@ dependencies = [
  "sha2 0.11.3",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-tungstenite",
  "tracing",
  "url",
 ]
@@ -2252,15 +2256,13 @@ name = "ivcli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "clap",
- "futures",
- "indexmap",
  "ivagent",
  "ivconfig",
  "ivcore",
  "ivllm",
- "ivscript",
- "ivstore",
+ "ivsrv",
  "ivtui",
  "serde_json",
  "tokio",
@@ -2348,10 +2350,14 @@ dependencies = [
  "anyhow",
  "axum",
  "clap",
+ "futures",
  "indexmap",
  "ivagent",
  "ivconfig",
  "ivcore",
+ "ivscript",
+ "ivstore",
+ "ivtui",
  "serde_json",
  "tokio",
  "tracing",
@@ -2370,6 +2376,7 @@ dependencies = [
  "ivllm",
  "serde_json",
  "sqlx",
+ "tokio",
  "uuid",
 ]
 

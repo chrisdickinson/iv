@@ -225,7 +225,11 @@ fn link(factory: Arc<dyn InstanceFactory>, middleware: Arc<[Layer]>) -> Runtime 
 /// Runs `args` in a new VM.
 async fn look(runtime: &Runtime, args: &[&str]) -> CallOutcome {
     let export = runtime
-        .instantiate(&ivcore::spawn(None), IndexMap::new())
+        .instantiate(
+            &ivcore::spawn(None),
+            ivcore::Principal::local(),
+            IndexMap::new(),
+        )
         .unwrap();
     let input = json!({"args": args});
     export
