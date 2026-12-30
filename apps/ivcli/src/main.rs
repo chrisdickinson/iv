@@ -19,6 +19,7 @@ use tokio::sync::broadcast;
 use crate::remote::Using;
 
 mod nvim;
+mod own;
 mod remote;
 
 #[derive(Parser)]
@@ -34,6 +35,11 @@ struct Cli {
     /// the `nvim` tools have an editor to drive.
     #[arg(long, env = "IV_NO_NVIM", value_parser = clap::builder::FalseyValueParser::new())]
     no_nvim: bool,
+    /// The TUI's own harness: a runner of patches that work on the prompt, run
+    /// here even with `--server`. By default, `tui.kdl` beside `--runner`, if
+    /// it's there.
+    #[arg(long, env = "IV_TUI", value_name = "PATH")]
+    tui: Option<PathBuf>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -157,6 +163,7 @@ async fn main() -> anyhow::Result<()> {
     if matches!(command, Command::Tui { server: None, .. }) && !cli.no_nvim {
         nvim::exec();
     }
+    let own = own::Source::new(cli.tui, &cli.source.runner);
     let command = match command {
         Command::Tui {
             profile,
@@ -171,7 +178,9 @@ async fn main() -> anyhow::Result<()> {
                 }),
                 (None, None) => Using::New(Lifetime::Connection),
             };
-            return remote::tui(&server, profile, using).await;
+            return own
+                .with(async |own| remote::tui(&server, own, profile, using).await)
+                .await;
         }
         Command::Instances { server, close } => {
             return remote::instances(&server, close.map(InstanceRef::from)).await;
@@ -232,7 +241,9 @@ async fn main() -> anyhow::Result<()> {
             let host = loaded.host(LIMIT).await?;
             let connected = host.connect(Identity::local(), "ivtui").await?;
             let using = Using::New(Lifetime::Connection);
-            let result = remote::run(connected, profile, using).await;
+            let result = own
+                .with(async |own| remote::run(connected, own, profile, using).await)
+                .await;
             if !host.shutdown(CLOSING).await {
                 eprintln!("some instances weren't cleaned up within {CLOSING:?}");
             }

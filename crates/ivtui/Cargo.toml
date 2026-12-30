@@ -30,5 +30,10 @@ unicode-width.workspace = true
 [target.'cfg(unix)'.dependencies]
 signal-hook.workspace = true
 
+[dev-dependencies]
+ivconfig.workspace = true
+# Runs the harnesses the TUI is tested against.
+ivsrv.workspace = true
+
 [lints]
 workspace = true

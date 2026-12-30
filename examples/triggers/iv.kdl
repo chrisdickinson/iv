@@ -1,6 +1,6 @@
-// A chat. What works on the prompt you're typing isn't the harness's:
-// runner.kdl has patches of its own for that, `tidy` and `title`, and binds
-// them to commands and keys.
+// A chat. What works on the prompt you're typing isn't this harness's: the TUI
+// runs one of its own for that, tui.kdl, with patches `tidy` and `title`, and
+// binds them to commands and keys.
 
 export {
     profile chat "patch:chat"

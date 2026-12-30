@@ -3,7 +3,8 @@
 Alt+V (or `/voice`) in the TUI listens on the microphone until you pause,
 then puts what you said into the prompt at the cursor. Press Alt+V again to
 stop listening and transcribe now; press Esc to stop and throw it away. The
-status line shows when it's listening. Speech is transcribed on the Mac by
+status line shows when it's listening. It uses this machine's microphone, even
+with `--server`. Speech is transcribed on the Mac by
 Apple's SpeechAnalyzer; nothing leaves it.
 
 ## Set up (macOS 26 or later)
@@ -13,7 +14,7 @@ just voice
 ```
 
 That builds `utils/iv-voice`, a small Swift MCP server, into
-`target/iv-voice`, where runner.kdl's `implement Voice` finds it. The first
+`target/iv-voice`, where tui.kdl's `implement Voice` finds it. The first
 time it listens, macOS asks to let your terminal use the microphone; allow it
 in System Settings → Privacy & Security → Microphone if you missed the prompt.
 The first transcription in a language may download its speech model.
@@ -27,8 +28,9 @@ The first transcription in a language may download its speech model.
   (`notifications/cancelled`, which iv sends when a call is cancelled) stops
   recording and answers nothing.
 - The TUI defines the `Voice` interface they implement, in
-  `crates/ivtui/src/tui.kdl`. Dictation isn't part of the harness, so
-  runner.kdl declares the rest: a world and instance of it, and two
+  `crates/ivtui/src/tui.kdl`. Dictation is the TUI's, so
+  [tui.kdl](server.md#the-tuis-own-harness), which the TUI runs beside itself,
+  declares the rest: a world and instance of it, and two
   [patches](runner-kdl.md#patch). `voice` calls `transcribe`; `voice-stop`
   calls `stop`.
 - Its `trigger voice` binds `voice` to Alt+V and `/voice`, `into

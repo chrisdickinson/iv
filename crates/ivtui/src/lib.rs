@@ -36,6 +36,8 @@ use crate::menu::{Kind, Menu, Outcome, Row, Target};
 use crate::transcript::{Item, Transcript};
 
 mod attach;
+#[cfg(test)]
+mod harnesses;
 mod help;
 mod input;
 mod menu;
@@ -64,83 +66,30 @@ fn here() -> PathBuf {
     PathBuf::from(".")
 }
 
-pub struct Options {
-    /// The harness, wherever it runs.
+/// A connection to a harness, and an instance to call into.
+pub struct Connected {
     pub client: Client,
     pub notices: Notices,
-    /// The instance of the image's exported world the TUI calls into. If
-    /// it's been used before, the TUI opens on the session it was last used
-    /// for.
     pub attached: Attached,
+}
+
+pub struct Options {
+    /// The harness the user talks to, wherever it runs. If its instance has
+    /// been used before, the TUI opens on the session it was last used for.
+    pub server: Connected,
+    /// A harness beside the TUI, whose triggers work on the prompt. Its
+    /// bindings win over the server's. An error says why it isn't running; the
+    /// TUI shows it, and does without.
+    pub own: anyhow::Result<Option<Connected>>,
     /// The exported profile new sessions talk to.
     pub patch: String,
 }
 
 /// Runs the TUI until the user quits.
 pub async fn run(options: Options) -> anyhow::Result<()> {
-    let Options {
-        client,
-        notices,
-        attached,
-        patch,
-    } = options;
-    let patches = client.welcome().image_profiles.clone();
-    anyhow::ensure!(
-        patches.contains_key(&patch),
-        "the image exports no profile `{patch}` for the TUI to talk to; add one, e.g. `export {{ \
-         profile {patch} \"patch:assistant\" }}`"
-    );
-    let triggers = client.welcome().triggers.clone();
-    let sessions = client.request(ListSessions {}).await?;
-    // The TUI's own keys win; a trigger bound to one is left out, and said.
-    let (triggers, shadowed): (Vec<_>, Vec<_>) = triggers
-        .into_iter()
-        .partition(|trigger| !trigger.keys.is_some_and(reserved));
-    let mut app = App {
-        client,
-        instance: attached.info.instance.clone(),
-        patches,
-        default_patch: patch.clone(),
-        patch,
-        sessions,
-        selected: 0,
-        session: None,
-        transcript: Transcript::default(),
-        input: Input::default(),
-        attachments: Attachments::default(),
-        menu: None,
-        watch: None,
-        live: HashMap::new(),
-        running: None,
-        tree: TreeSnapshot::default(),
-        scroll: 0,
-        seen: (0, 0),
-        page: 10,
-        areas: Areas::default(),
-        detail: false,
-        help: None,
-        mouse: true,
-        focused: true,
-        tick: 0,
-        triggers,
-        triggered: IndexMap::new(),
-    };
-    for trigger in shadowed {
-        let keys = trigger
-            .keys
-            .map(|keys| keys.to_string())
-            .unwrap_or_default();
-        app.note(
-            format!(
-                "trigger `{}`: {keys} is the TUI's own; it's left unbound",
-                trigger.name
-            ),
-            true,
-        );
-    }
-    app.resume(&attached).await?;
+    let (mut app, heard) = App::open(options).await?;
     let mut terminal = tty::init(app.mouse)?;
-    let result = app.run(&mut terminal, notices).await;
+    let result = app.run(&mut terminal, heard).await;
     tty::restore();
     result
 }
@@ -164,10 +113,41 @@ struct Areas {
     patches: Rect,
 }
 
+/// Which harness something runs in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Home {
+    /// The one the user talks to.
+    Server,
+    /// The TUI's own.
+    Own,
+}
+
+/// A harness the TUI calls.
+struct Harness {
+    client: Client,
+    /// What it calls into.
+    instance: InstanceRef,
+    /// What's running there.
+    records: Vec<RecordView>,
+}
+
+/// What each harness tells of its instance, until it hangs up.
+struct Heard {
+    server: Option<Notices>,
+    own: Option<Notices>,
+}
+
+/// A trigger, and the harness that runs its patches. One whose bindings the
+/// TUI's own triggers all take has none left, and is only listed.
+struct Bound {
+    home: Home,
+    trigger: Trigger,
+}
+
 /// A call's conversations as they happen, kept while its Root Frame is in
 /// the tree, or while it's watched.
-#[derive(Default)]
 struct Live {
+    home: Home,
     /// Each conversation seen, and its agent: to rebuild the transcript
     /// from the store after missing events.
     conversations: Vec<(ConversationId, String)>,
@@ -176,10 +156,20 @@ struct Live {
     label: String,
 }
 
+impl Live {
+    fn new(home: Home) -> Self {
+        Self {
+            home,
+            conversations: Vec::new(),
+            transcript: Transcript::default(),
+            label: String::new(),
+        }
+    }
+}
+
 struct App {
-    client: Client,
-    /// What it calls into.
-    instance: InstanceRef,
+    server: Harness,
+    own: Option<Harness>,
     /// The exported world's profiles.
     patches: IndexMap<String, Profile>,
     /// The patch new sessions start with; the sessions list names others.
@@ -200,6 +190,7 @@ struct App {
     live: HashMap<RecordId, Live>,
     /// The Root Frame of the call in flight.
     running: Option<RecordId>,
+    /// What's running in every harness.
     tree: TreeSnapshot,
     /// Lines scrolled back from the bottom of the transcript.
     scroll: usize,
@@ -220,7 +211,7 @@ struct App {
     /// it, the cursor hides.
     focused: bool,
     tick: usize,
-    triggers: Vec<Trigger>,
+    triggers: Vec<Bound>,
     /// Root Frames that triggers started, oldest first.
     triggered: IndexMap<RecordId, Fired>,
 }
@@ -236,15 +227,148 @@ struct Fired {
     finish: bool,
 }
 
+impl Harness {
+    fn new(connected: Connected) -> (Self, Notices) {
+        let Connected {
+            client,
+            notices,
+            attached,
+        } = connected;
+        let harness = Self {
+            client,
+            instance: attached.info.instance,
+            records: Vec::new(),
+        };
+        (harness, notices)
+    }
+}
+
+impl Heard {
+    fn any(&self) -> bool {
+        self.server.is_some() || self.own.is_some()
+    }
+
+    /// Returns the next notice, or `None` for a harness that hung up. Never
+    /// returns once both have.
+    async fn next(&mut self) -> (Home, Option<Notice>) {
+        let Self { server, own } = self;
+        async fn hear(notices: &mut Option<Notices>) -> Option<Notice> {
+            match notices {
+                Some(notices) => notices.recv().await,
+                None => std::future::pending().await,
+            }
+        }
+        let (home, notice) = tokio::select! {
+            notice = hear(server) => (Home::Server, notice),
+            notice = hear(own) => (Home::Own, notice),
+        };
+        if notice.is_none() {
+            match home {
+                Home::Server => *server = None,
+                Home::Own => *own = None,
+            }
+        }
+        (home, notice)
+    }
+}
+
 impl App {
+    /// Opens on the session the server's instance was last used for, if any.
+    async fn open(options: Options) -> anyhow::Result<(Self, Heard)> {
+        let Options { server, own, patch } = options;
+        let welcome = server.client.welcome();
+        let patches = welcome.image_profiles.clone();
+        anyhow::ensure!(
+            patches.contains_key(&patch),
+            "the image exports no profile `{patch}` for the TUI to talk to; add one, e.g. `export \
+             {{ profile {patch} \"patch:assistant\" }}`"
+        );
+        let (own, broken) = match own {
+            Ok(own) => (own, None),
+            Err(error) => (None, Some(error)),
+        };
+        let own_triggers = own
+            .as_ref()
+            .map(|own| own.client.welcome().triggers.clone());
+        let mut taken = Vec::new();
+        // The TUI's own keys win; a trigger bound to one is left out, and said.
+        let mut free = |triggers: Vec<Trigger>| {
+            let (free, shadowed): (Vec<_>, Vec<_>) = triggers
+                .into_iter()
+                .partition(|trigger| !trigger.keys.is_some_and(reserved));
+            taken.extend(shadowed);
+            free
+        };
+        let own_triggers = free(own_triggers.unwrap_or_default());
+        let triggers = bind(own_triggers, free(welcome.triggers.clone()));
+        let sessions = server.client.request(ListSessions {}).await?;
+        let attached = server.attached.clone();
+        let (server, server_notices) = Harness::new(server);
+        let (own, own_notices) = own.map(Harness::new).unzip();
+        let mut app = Self {
+            server,
+            own,
+            patches,
+            default_patch: patch.clone(),
+            patch,
+            sessions,
+            selected: 0,
+            session: None,
+            transcript: Transcript::default(),
+            input: Input::default(),
+            attachments: Attachments::default(),
+            menu: None,
+            watch: None,
+            live: HashMap::new(),
+            running: None,
+            tree: TreeSnapshot::default(),
+            scroll: 0,
+            seen: (0, 0),
+            page: 10,
+            areas: Areas::default(),
+            detail: false,
+            help: None,
+            mouse: true,
+            focused: true,
+            tick: 0,
+            triggers,
+            triggered: IndexMap::new(),
+        };
+        // First, since it replaces the transcript.
+        app.resume(&attached).await?;
+        if let Some(error) = broken {
+            app.note(
+                format!("the TUI's own harness isn't running: {error:#}"),
+                true,
+            );
+        }
+        for trigger in taken {
+            let keys = trigger
+                .keys
+                .map(|keys| keys.to_string())
+                .unwrap_or_default();
+            app.note(
+                format!(
+                    "trigger `{}`: {keys} is the TUI's own; it's left unbound",
+                    trigger.name
+                ),
+                true,
+            );
+        }
+        let heard = Heard {
+            server: Some(server_notices),
+            own: own_notices,
+        };
+        Ok((app, heard))
+    }
+
     async fn run(
         &mut self,
         terminal: &mut DefaultTerminal,
-        mut notices: Notices,
+        mut heard: Heard,
     ) -> anyhow::Result<()> {
         let mut input = EventStream::new();
         let mut ticker = tokio::time::interval(Duration::from_millis(120));
-        let mut connected = true;
 
         loop {
             terminal.draw(|frame| self.draw(frame))?;
@@ -264,17 +388,11 @@ impl App {
                     Some(Err(error)) => return Err(error.into()),
                     None => break,
                 },
-                notice = notices.recv(), if connected => match notice {
-                    Some(notice) => {
-                        if let Err(error) = self.on_notice(notice).await {
-                            self.note(format!("{error:#}"), true);
-                        }
+                (home, notice) = heard.next(), if heard.any() => {
+                    if let Err(error) = self.on_heard(home, notice).await {
+                        self.note(format!("{error:#}"), true);
                     }
-                    None => {
-                        connected = false;
-                        self.lost("the harness disconnected");
-                    }
-                },
+                }
                 _ = ticker.tick(), if self.busy() => {
                     self.tick = self.tick.wrapping_add(1);
                 }
@@ -360,7 +478,7 @@ impl App {
         if let Some(index) = self
             .triggers
             .iter()
-            .position(|t| t.keys.is_some_and(|k| chord(k, key)))
+            .position(|bound| bound.trigger.keys.is_some_and(|keys| chord(keys, key)))
         {
             let text = self.input.text().trim().to_owned();
             self.fire(index, &text, Some(text.clone())).await?;
@@ -422,8 +540,18 @@ impl App {
     }
 
     async fn cancel(&self, root: RecordId) -> anyhow::Result<()> {
-        let instance = self.instance.clone();
-        self.client.request(CancelCall { instance, root }).await
+        let fired = self.triggered.get(&root);
+        let home = fired.map_or(Home::Server, |fired| self.triggers[fired.index].home);
+        let harness = self.harness(home)?;
+        let instance = harness.instance.clone();
+        harness.client.request(CancelCall { instance, root }).await
+    }
+
+    fn harness(&self, home: Home) -> anyhow::Result<&Harness> {
+        match home {
+            Home::Server => Ok(&self.server),
+            Home::Own => self.own.as_ref().context("the TUI has no harness"),
+        }
     }
 
     /// The wheel scrolls the transcript, or the open menu; a click on a
@@ -475,8 +603,13 @@ impl App {
         Ok(())
     }
 
-    /// Handles what the harness tells of the instance.
-    async fn on_notice(&mut self, notice: Notice) -> anyhow::Result<()> {
+    /// Handles what `home` tells of its instance: a notice, or that it hung
+    /// up.
+    async fn on_heard(&mut self, home: Home, notice: Option<Notice>) -> anyhow::Result<()> {
+        let Some(notice) = notice else {
+            self.lost(home, "disconnected");
+            return Ok(());
+        };
         match notice {
             Notice::Message {
                 conversation,
@@ -486,33 +619,55 @@ impl App {
                 message,
                 ..
             } => self.on_message(
+                home,
                 root,
                 session,
                 conversation,
                 Item::Message { agent, message },
             ),
             Notice::Tree { records, .. } => {
-                self.tree = TreeSnapshot { records };
-                self.prune();
+                self.set_records(home, records);
+                self.prune(home);
             }
             Notice::Ended { root, outcome, .. } => self.on_outcome(root, outcome).await?,
             Notice::Missed { .. } => self.reload().await?,
-            Notice::Closed { reason, .. } => self.lost(&format!("the instance closed: {reason}")),
+            Notice::Closed { reason, .. } => {
+                self.lost(home, &format!("closed the instance: {reason}"));
+            }
             Notice::Status { .. } => {}
         }
         Ok(())
     }
 
-    /// Nothing more comes of what was running.
-    fn lost(&mut self, why: &str) {
-        self.running = None;
-        self.triggered.clear();
-        self.tree = TreeSnapshot::default();
-        self.note(why.to_owned(), true);
+    fn set_records(&mut self, home: Home, records: Vec<RecordView>) {
+        match (home, &mut self.own) {
+            (Home::Server, _) => self.server.records = records,
+            (Home::Own, Some(own)) => own.records = records,
+            (Home::Own, None) => return,
+        }
+        let own = self.own.iter().flat_map(|own| &own.records);
+        self.tree.records = self.server.records.iter().chain(own).cloned().collect();
+    }
+
+    /// Nothing more comes of what was running in `home`.
+    fn lost(&mut self, home: Home, why: &str) {
+        let triggers = &self.triggers;
+        self.triggered
+            .retain(|_, fired| triggers[fired.index].home != home);
+        self.set_records(home, Vec::new());
+        let who = match home {
+            Home::Server => {
+                self.running = None;
+                "the harness"
+            }
+            Home::Own => "the TUI's own harness",
+        };
+        self.note(format!("{who} {why}"), true);
     }
 
     fn on_message(
         &mut self,
+        home: Home,
         root: RecordId,
         session: Option<SessionId>,
         conversation: ConversationId,
@@ -521,7 +676,7 @@ impl App {
         let Item::Message { agent, .. } = &item else {
             return;
         };
-        let live = self.live.entry(root).or_default();
+        let live = self.live.entry(root).or_insert_with(|| Live::new(home));
         if !live.conversations.iter().any(|(id, _)| *id == conversation) {
             live.conversations.push((conversation, agent.clone()));
         }
@@ -571,7 +726,8 @@ impl App {
         text: &str,
         prompt: Option<String>,
     ) -> anyhow::Result<()> {
-        let trigger = &self.triggers[index];
+        let Bound { home, trigger } = &self.triggers[index];
+        let harness = self.harness(*home)?;
         let running = self
             .triggered
             .values()
@@ -581,7 +737,7 @@ impl App {
             _ => (&trigger.target, false),
         };
         let call = StartCall {
-            instance: self.instance.clone(),
+            instance: harness.instance.clone(),
             side: target.side,
             profile: target.profile.clone(),
             hook: target.hook.clone(),
@@ -589,7 +745,7 @@ impl App {
             session: None,
             caller: Some(format!("trigger:{}", trigger.name)),
         };
-        let root = self.client.request(call).await?;
+        let root = harness.client.request(call).await?;
         let fired = Fired {
             index,
             prompt: prompt.filter(|p| !p.is_empty() && !finish),
@@ -608,7 +764,7 @@ impl App {
             prompt,
             finish,
         } = fired;
-        let trigger = &self.triggers[index];
+        let Bound { home, trigger } = &self.triggers[index];
         let name = trigger.name.clone();
         let target = match (&trigger.finish, finish) {
             (Some(finish), true) => finish,
@@ -616,7 +772,7 @@ impl App {
         };
         let data = match outcome {
             CallOutcome::Returned { terminal, data } => {
-                let profiles = self.client.welcome().profiles(target.side);
+                let profiles = self.harness(*home)?.client.welcome().profiles(target.side);
                 let first = profiles
                     .get(&target.profile)
                     .and_then(|profile| profile.terminals.keys().next())
@@ -679,7 +835,7 @@ impl App {
         let index = self
             .triggers
             .iter()
-            .position(|trigger| trigger.command.as_deref() == Some(name))?;
+            .position(|bound| bound.trigger.command.as_deref() == Some(name))?;
         Some((index, args.trim()))
     }
 
@@ -746,6 +902,7 @@ impl App {
         let items = match self.session {
             None => Vec::new(),
             Some(session) => self
+                .server
                 .client
                 .request(ReadSession { session })
                 .await?
@@ -758,13 +915,17 @@ impl App {
         };
         self.transcript.replace(items);
         for live in self.live.values_mut() {
+            let harness = match live.home {
+                Home::Server => &self.server,
+                Home::Own => self.own.as_ref().context("the TUI has no harness")?,
+            };
             let mut items = Vec::new();
             for (conversation, agent) in &live.conversations {
                 let read = ReadConversation {
-                    instance: self.instance.clone(),
+                    instance: harness.instance.clone(),
                     conversation: *conversation,
                 };
-                for message in self.client.request(read).await? {
+                for message in harness.client.request(read).await? {
                     items.push(Item::Message {
                         agent: agent.clone(),
                         message,
@@ -843,11 +1004,11 @@ impl App {
                 return Ok(());
             }
             let say = SayToCall {
-                instance: self.instance.clone(),
+                instance: self.server.instance.clone(),
                 root,
                 text: message,
             };
-            if self.client.request(say).await? {
+            if self.server.client.request(say).await? {
                 self.input.submit(text);
                 self.note("queued for the next turn".to_owned(), false);
             } else {
@@ -890,8 +1051,8 @@ impl App {
                     profile: self.patch.clone(),
                     title,
                 };
-                let session = self.client.request(create).await?.id;
-                self.sessions = self.client.request(ListSessions {}).await?;
+                let session = self.server.client.request(create).await?.id;
+                self.sessions = self.server.client.request(ListSessions {}).await?;
                 self.selected = self
                     .sessions
                     .iter()
@@ -902,7 +1063,7 @@ impl App {
             }
         };
         let call = StartCall {
-            instance: self.instance.clone(),
+            instance: self.server.instance.clone(),
             side: Side::Image,
             profile: self.patch.clone(),
             hook,
@@ -910,7 +1071,7 @@ impl App {
             session: Some(session),
             caller: Some("tui".to_owned()),
         };
-        let root = self.client.request(call).await?;
+        let root = self.server.client.request(call).await?;
         self.input.submit(text);
         self.scroll = 0;
         self.running = Some(root);
@@ -972,7 +1133,12 @@ impl App {
             Target::Patch(Some(root)) => {
                 let label = self.tree.records.iter().find(|record| record.id == root);
                 let label = label.map(|record| record.label.clone());
-                let live = self.live.entry(root).or_default();
+                let runs = |own: &Harness| own.records.iter().any(|record| record.id == root);
+                let home = match self.own.as_ref().is_some_and(runs) {
+                    true => Home::Own,
+                    false => Home::Server,
+                };
+                let live = self.live.entry(root).or_insert_with(|| Live::new(home));
                 if let Some(label) = label {
                     live.label = label;
                 }
@@ -988,16 +1154,17 @@ impl App {
         self.watch = None;
         self.scroll = 0;
         self.seen = (0, 0);
-        self.prune();
+        self.prune(Home::Server);
+        self.prune(Home::Own);
     }
 
-    /// Forgets the conversations of calls that have left the tree, unless
-    /// they're watched.
-    fn prune(&mut self) {
+    /// Forgets the conversations of `home`'s calls that have left the tree,
+    /// unless they're watched. Another harness's may be ahead of its tree.
+    fn prune(&mut self, home: Home) {
         let roots: Vec<RecordId> = self.roots().map(|record| record.id).collect();
         let watch = self.watch;
         self.live
-            .retain(|root, _| roots.contains(root) || Some(*root) == watch);
+            .retain(|root, live| live.home != home || roots.contains(root) || Some(*root) == watch);
     }
 
     fn roots(&self) -> impl Iterator<Item = &RecordView> {
@@ -1110,6 +1277,28 @@ impl App {
         }
         rows
     }
+}
+
+/// Returns every trigger, the TUI's own first. A command or keys one of its
+/// own takes don't fire the server's.
+fn bind(own: Vec<Trigger>, server: Vec<Trigger>) -> Vec<Bound> {
+    let server: Vec<Trigger> = server
+        .into_iter()
+        .map(|mut trigger| {
+            trigger
+                .command
+                .take_if(|command| own.iter().any(|t| t.command.as_ref() == Some(command)));
+            trigger
+                .keys
+                .take_if(|keys| own.iter().any(|t| t.keys == Some(*keys)));
+            trigger
+        })
+        .collect();
+    let bound = |home| move |trigger| Bound { home, trigger };
+    own.into_iter()
+        .map(bound(Home::Own))
+        .chain(server.into_iter().map(bound(Home::Server)))
+        .collect()
 }
 
 /// Spinner frames, for anything running.

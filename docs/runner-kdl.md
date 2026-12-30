@@ -7,7 +7,9 @@
 [**Configuration**](../taxonomy.md#configuration), MCP servers, middleware,
 triggers, and the database. A [**Runner**](../taxonomy.md#runner) reads it
 and [**Link**](../taxonomy.md#link)s an [**Image**](../taxonomy.md#image)
-against it: `ivcli`, or `ivsrv serve` for [several clients](server.md). Each entry below is one node, named by its path: `instance
+against it: `ivcli`, or `ivsrv serve` for [several clients](server.md). The
+TUI has a file like it, [`tui.kdl`](server.md#the-tuis-own-harness), for
+patches that work on the prompt. Each entry below is one node, named by its path: `instance
 profile` is a `profile` inside an `instance`.
 
 What the harness *is* (its exports, inputs and provider slots) is iv.kdl's, and
@@ -449,6 +451,11 @@ root ".."
 Calls a patch from the TUI, as a command (`/refine some text`) or with keys,
 passing the prompt's contents to a hook taking `{text}` or an object with one
 string property.
+
+In runner.kdl, its patch runs where the harness does. One that works on the
+prompt, or uses the microphone, belongs in
+[`tui.kdl`](server.md#the-tuis-own-harness), which wins where they share a
+command or keys.
 
 - `call`: what to call: `"patch:<name>[/<hook>]"` for one of the runner's
   [patches](#patch), or `"./<profile>[/<hook>]"` for one the image exports.

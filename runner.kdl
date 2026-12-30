@@ -118,122 +118,18 @@ provider main {
 //     capabilities "tools" "structured_output" "image" context_size=4096
 // }
 
-// A trigger calls a patch from the TUI: as a command (`/refine some text`) or
-// with keys, which pass the prompt's contents. `call` names a hook of it by
-// address, its only hook if left off. The hook takes `{text}`, or an object
-// with one string property. `into` says where the result
-// goes: "input" (the prompt, at the cursor), "replace" (the prompt, in place
-// of the text it took, unless that changed; the patch stands in for the TUI's
-// `Refine`, so it returns `{text}`), "send" (as your message), or
-// "note" (the transcript; the default). Only a result through the patch's
-// first terminal is delivered; another (e.g. `error`) shows as an error.
-// Esc cancels a trigger's call (when no agent turn is running), and nothing
-// is delivered. `finish` names a hook, the same way, that the trigger calls
-// instead when it fires again while its call runs, to tell it to finish.
-// Keys need `ctrl-` or `alt-` (or are `f3` to `f24`), and can't be ones the
-// TUI uses; F1 lists triggers.
-
-// The runner's own patches: what its triggers and middleware call that isn't
-// the harness's. They're written as iv.kdl's are, with worlds and instances of
-// their own (an `instance` naming a world declares one; its children configure
-// it), and agents that name this file's providers. Each may use the prelude's
-// interfaces and the TUI's, such as `Voice` and `Refine`
-// (crates/ivtui/src/tui.kdl). An `input` gets the instance of that name. A
-// trigger or an intercept calls one by address, `patch:<name>[/<hook>]`; one
-// the image exports is `./<profile>[/<hook>]`. Middleware and factories cover
-// them as they do the harness, naming their instances `runner/<name>`.
-
-// Dictation into the prompt, with iv-voice (`just voice` builds it; macOS 26
-// or later). It's spawned when first used: the first time, macOS asks to let
-// your terminal use the microphone. Alt+V again stops listening and
-// transcribes; Esc stops and discards.
-implement Voice {
-    command "target/iv-voice"
-}
-
-world Voice {
-    profile mic "Voice"
-}
-
-instance voice "Voice"
-
-// Dictates into the TUI's prompt. `trigger voice` calls it with the prompt's
-// text, which listening doesn't need.
-patch voice {
-    input voice "Voice"
-    hook start {
-        param text "string"
-        out "options"
-    }
-    render options {
-        out "listen"
-    }
-    call listen "voice/mic/transcribe" {
-        success "success"
-        error "error"
-    }
-    terminal success {
-        param text "string"
-    }
-    terminal error {
-        param error "string"
-    }
-}
-
-// Ends `voice`'s recording, which then transcribes what it heard: the
-// trigger's `finish`, called when Alt+V is pressed again while it listens.
-patch voice-stop {
-    input voice "Voice"
-    hook start {
-        param text "string"
-        out "options"
-    }
-    render options {
-        out "stop"
-    }
-    call stop "voice/mic/stop" {
-        success "success"
-        error "error"
-    }
-    terminal success {
-        param stopped "boolean"
-    }
-    terminal error {
-        param error "string"
-    }
-}
-
-trigger voice {
-    call "patch:voice"
-    command "/voice"
-    keys "alt-v"
-    into "input"
-    finish "patch:voice-stop"
-}
-
-// Rewrites the prompt you're typing.
-patch refine {
-    hook start {
-        param text "string"
-        out "refine"
-    }
-    agent refine {
-        provider "main"
-        system "Rewrite the user's text to be shorter and clearer, keeping its meaning. If it asks a question, keep it a question; never answer it. Reply with only the rewrite."
-        prompt "Rewrite this:\n\n{{text}}"
-        reply "reply"
-    }
-    terminal reply {
-        param text "string"
-    }
-}
-
-trigger refine {
-    call "patch:refine"
-    command "/refine"
-    keys "ctrl-alt-t"
-    into "replace"
-}
+// This file may declare patches of its own, for its middleware to call, that
+// aren't the harness's. They're written as iv.kdl's are, with worlds and
+// instances of their own (an `instance` naming a world declares one; its
+// children configure it), and agents that name this file's providers. An
+// intercept calls one by address, `patch:<name>[/<hook>]`; one the image
+// exports is `./<profile>[/<hook>]`. Middleware and factories cover them as they
+// do the harness, naming their instances `runner/<name>`.
+//
+// Patches that work on the prompt, `voice` and `refine`, are in tui.kdl, which
+// the TUI runs itself. A `trigger` here works too, for every client: it runs
+// where this harness does, and gives way to the TUI's where they share a command
+// or keys.
 
 // An MCP server can implement an interface in place of the built-in one, in
 // every instance (or one profile of one instance, with `implement <profile>`

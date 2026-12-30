@@ -56,6 +56,31 @@ The harness runs on the server, and so do its tools. The `Neovim`, `Rex` and
 `Voice` interfaces reach the editor, terminal and microphone the server runs
 beside, not the client's.
 
+What works on the prompt, such as dictation, belongs beside the TUI instead.
+The TUI runs a harness of its own for that, whichever server it's connected to.
+
+## The TUI's own harness
+
+`tui.kdl` describes it. It's written as [`runner.kdl`](runner-kdl.md) is:
+providers, MCP servers, [patches](runner-kdl.md#patch), and the
+[triggers](runner-kdl.md#trigger) that call them. The TUI reads the one beside
+`--runner` (in this directory, by default), or the one `--tui` or `IV_TUI`
+names.
+
+- It has no iv.kdl, so a trigger's `call` is always `patch:<name>`. To send what
+  a patch returns to the harness you're talking to, use `into "send"`: the TUI
+  sends it as your message.
+- It keeps nothing: `database_url` is an error, and what it's running ends when
+  the TUI quits, detached or not.
+- Where a trigger of the server's has the same command or keys as one here, this
+  one wins, for just that command or those keys. F1 lists whose each is.
+- With no `tui.kdl`, the TUI has only the server's triggers. If there's one that
+  won't start (a mistake in it, or a missing API key), the TUI says why and
+  goes on without it, and the server's triggers have their bindings back.
+- A call that fails, for example because its model isn't running, shows as an
+  error. It isn't tried again on the server, which would send your prompt
+  there without asking.
+
 ## The protocol
 
 JSON-RPC 2.0 over a WebSocket at `/iv`, one message per text frame. The first

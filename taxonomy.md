@@ -778,8 +778,10 @@ and the directory relative profile paths resolve against. It may declare
 **Patches** of its own, for its triggers and middleware to call: they build
 into a second **Image**, linked beside the harness's and reaching nothing of
 it but the call they intercept. Factories and middleware cover both, naming
-the runner's own instances `runner/<name>`. See the
-[runner.kdl reference](docs/runner-kdl.md).
+the runner's own instances `runner/<name>`. A frontend may be a runner with
+only patches of its own and no **Image** to link them beside, as the TUI is for
+those that work on the prompt (`tui.kdl`). See the [runner.kdl
+reference](docs/runner-kdl.md).
 
 ---
 

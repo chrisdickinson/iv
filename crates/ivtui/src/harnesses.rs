@@ -1,0 +1,336 @@
+//! Tests of the TUI with two harnesses: a server's, and its own.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ivagent::MemoryStore;
+use ivagent::server::protocol::{AttachInstance, Attached, CreateInstance, Lifetime, Notice};
+use ivagent::server::{self, Client, Host, Identity};
+use ivconfig::{Config, RunnerConfig};
+use ivcore::RecordId;
+use ivsrv::Harness;
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use tokio::net::TcpListener;
+
+use crate::transcript::Item;
+use crate::{App, Connected, Heard, Home, Live, Options};
+
+const CHAT: &str = r#"
+export { profile chat "patch:chat" }
+
+patch chat {
+    hook start {
+        param message "string"
+        out "say"
+    }
+    render say {
+        field text "{{message}}"
+        out "reply"
+    }
+    terminal reply { param text "string" }
+}
+"#;
+
+/// A runner whose `/tidy` and Ctrl+Alt+T put who ran it in the prompt.
+fn tidy(who: &str) -> String {
+    format!(
+        r#"
+patch tidy {{
+    hook start {{
+        param text "string"
+        out "say"
+    }}
+    render say {{
+        field text "{who} tidied {{{{text}}}}"
+        out "reply"
+    }}
+    terminal reply {{ param text "string" }}
+}}
+trigger tidy {{
+    call "patch:tidy"
+    command "/tidy"
+    keys "ctrl-alt-t"
+    into "replace"
+}}
+"#
+    )
+}
+
+/// Connects to a harness running `runner`, with [`CHAT`] if it's a `server`.
+async fn connect(runner: &str, server: bool) -> (Arc<Host>, Connected) {
+    let path = Path::new("runner.kdl");
+    let runner = RunnerConfig::parse_for(runner, path, crate::INTERFACES).unwrap();
+    let harness = if server {
+        let config = Config::parse(CHAT, Path::new("iv.kdl")).unwrap();
+        let image = ivconfig::build(&config).unwrap();
+        Harness::link(&image, runner, Arc::new(MemoryStore::default()), None)
+    } else {
+        Harness::own(runner)
+    };
+    let host = harness.unwrap().host(ivsrv::LIMIT).await.unwrap();
+    let connected = host.connect(Identity::local(), "test").await.unwrap();
+    let (client, notices) = connected;
+    let lifetime = Lifetime::Connection;
+    let attached = client.request(CreateInstance { lifetime }).await.unwrap();
+    let connected = Connected {
+        client,
+        notices,
+        attached,
+    };
+    (host, connected)
+}
+
+impl App {
+    /// Handles notices until no trigger's call is running.
+    async fn settle(&mut self, heard: &mut Heard) {
+        let settling = async {
+            while !self.triggered.is_empty() {
+                let (home, notice) = heard.next().await;
+                self.on_heard(home, notice).await.unwrap();
+            }
+        };
+        let settled = tokio::time::timeout(Duration::from_secs(10), settling).await;
+        settled.expect("the triggers' calls end");
+    }
+
+    /// Types `text` and presses Enter.
+    async fn enter(&mut self, text: &str) {
+        self.input.clear();
+        self.input.paste(text);
+        self.send().await.unwrap();
+    }
+
+    fn errors(&self) -> Vec<&str> {
+        let items = self.transcript.items().iter();
+        items
+            .filter_map(|item| match item {
+                Item::Note { text, error: true } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Asks each harness what was called in its instance: the server's, then
+    /// the TUI's own.
+    async fn calls(&self) -> Vec<Vec<String>> {
+        let mut calls = Vec::new();
+        for harness in std::iter::once(&self.server).chain(&self.own) {
+            let instance = harness.instance.clone();
+            let Attached { calls: made, .. } = harness
+                .client
+                .request(AttachInstance { instance })
+                .await
+                .unwrap();
+            calls.push(made.into_iter().map(|call| call.profile).collect());
+        }
+        calls
+    }
+
+    fn screen(&mut self) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(120, 60)).unwrap();
+        terminal.draw(|frame| self.draw(frame)).unwrap();
+        terminal.backend().to_string()
+    }
+}
+
+#[tokio::test]
+async fn test_a_trigger_runs_in_the_tuis_own_harness() {
+    let (_server_host, server) = connect("", true).await;
+    let (_own_host, own) = connect(&tidy("the TUI"), false).await;
+    let (mut app, mut heard) = App::open(Options {
+        server,
+        own: Ok(Some(own)),
+        patch: "chat".to_owned(),
+    })
+    .await
+    .unwrap();
+
+    app.enter("/tidy this").await;
+    app.settle(&mut heard).await;
+
+    assert_eq!(app.input.text(), "the TUI tidied this");
+    assert_eq!(app.calls().await, [vec![], vec!["tidy".to_owned()]]);
+    assert!(app.sessions.is_empty());
+}
+
+#[tokio::test]
+async fn test_the_tuis_bindings_win_over_the_servers() {
+    let more = r#"
+trigger other {
+    call "patch:tidy"
+    command "/other"
+    keys "ctrl-alt-t"
+    into "replace"
+}
+"#;
+    // `other` shares its keys with the TUI's, and `tidy` everything.
+    let alone = tidy("the server").replace(r#"    keys "ctrl-alt-t""#, "");
+    let (_server_host, server) = connect(&(alone + more), true).await;
+    let (_own_host, own) = connect(&tidy("the TUI"), false).await;
+    let (mut app, mut heard) = App::open(Options {
+        server,
+        own: Ok(Some(own)),
+        patch: "chat".to_owned(),
+    })
+    .await
+    .unwrap();
+
+    app.enter("/tidy this").await;
+    app.settle(&mut heard).await;
+    assert_eq!(app.input.text(), "the TUI tidied this");
+    app.enter("/other this").await;
+    app.settle(&mut heard).await;
+    assert_eq!(app.input.text(), "the server tidied this");
+
+    app.help = Some(0);
+    let screen = app.screen();
+    let at = |text: &str| {
+        let found = screen.find(text);
+        found.unwrap_or_else(|| panic!("no `{text}` in:\n{screen}"))
+    };
+    let own = at("the TUI's triggers");
+    let bound = at("/tidy Ctrl+Alt+T");
+    let server = at("the harness's triggers");
+    assert!(own < bound && bound < server);
+    assert!(server < at("tidy (the TUI's is used)"));
+    assert!(server < at("/other  other"));
+}
+
+#[tokio::test]
+async fn test_the_servers_triggers_stand_in_for_a_harness_that_wont_start() {
+    let (_server_host, server) = connect(&tidy("the server"), true).await;
+    let (mut app, mut heard) = App::open(Options {
+        server,
+        own: Err(anyhow::anyhow!("no such file")),
+        patch: "chat".to_owned(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        app.errors(),
+        ["the TUI's own harness isn't running: no such file"]
+    );
+
+    app.enter("/tidy this").await;
+    app.settle(&mut heard).await;
+    assert_eq!(app.input.text(), "the server tidied this");
+}
+
+#[tokio::test]
+async fn test_a_trigger_is_cancelled_where_it_runs() {
+    // A model that never answers.
+    let model = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let slow = format!(
+        r#"
+provider main {{
+    kind "openai"
+    base_url "http://{}/v1"
+    model "slow"
+}}
+patch slow {{
+    hook start {{
+        param text "string"
+        out "agent"
+    }}
+    agent agent {{
+        provider "main"
+        prompt "{{{{text}}}}"
+        reply "reply"
+    }}
+    terminal reply {{ param text "string" }}
+}}
+trigger slow {{
+    call "patch:slow"
+    command "/slow"
+    into "input"
+}}
+"#,
+        model.local_addr().unwrap()
+    );
+    let (_server_host, server) = connect("", true).await;
+    let (_own_host, own) = connect(&slow, false).await;
+    let (mut app, mut heard) = App::open(Options {
+        server,
+        own: Ok(Some(own)),
+        patch: "chat".to_owned(),
+    })
+    .await
+    .unwrap();
+
+    app.enter("/slow this").await;
+    model.accept().await.unwrap();
+    // It shows among what's running, though the server says nothing is.
+    let (&root, _) = app.triggered.first().unwrap();
+    while !app.roots().any(|record| record.id == root) {
+        let (home, notice) = heard.next().await;
+        app.on_heard(home, notice).await.unwrap();
+    }
+    app.cancel(root).await.unwrap();
+    app.settle(&mut heard).await;
+
+    let notes = app.transcript.items().iter();
+    let mut notes = notes.filter_map(|item| match item {
+        Item::Note { text, .. } => Some(text.as_str()),
+        Item::Message { .. } => None,
+    });
+    assert_eq!(notes.next(), Some("`slow` was cancelled"));
+    assert_eq!(app.input.text(), "");
+}
+
+#[tokio::test]
+async fn test_losing_the_server_leaves_the_tuis_own_triggers() {
+    let (server_host, _) = connect("", true).await;
+    let (link, end) = server::pair();
+    let serving = tokio::spawn(server_host.clone().serve(Identity::local(), end));
+    let (client, notices) = Client::connect(link, "test").await.unwrap();
+    let lifetime = Lifetime::Connection;
+    let attached = client.request(CreateInstance { lifetime }).await.unwrap();
+    let server = Connected {
+        client,
+        notices,
+        attached,
+    };
+    let (_own_host, own) = connect(&tidy("the TUI"), false).await;
+    let (mut app, mut heard) = App::open(Options {
+        server,
+        own: Ok(Some(own)),
+        patch: "chat".to_owned(),
+    })
+    .await
+    .unwrap();
+
+    serving.abort();
+    while heard.server.is_some() {
+        let (home, notice) = heard.next().await;
+        app.on_heard(home, notice).await.unwrap();
+    }
+    assert_eq!(app.errors(), ["the harness disconnected"]);
+    app.enter("/tidy this").await;
+    app.settle(&mut heard).await;
+    assert_eq!(app.input.text(), "the TUI tidied this");
+}
+
+#[tokio::test]
+async fn test_one_harnesss_tree_forgets_only_its_own_calls() {
+    let (_server_host, server) = connect("", true).await;
+    let (_own_host, own) = connect(&tidy("the TUI"), false).await;
+    let (mut app, _heard) = App::open(Options {
+        server,
+        own: Ok(Some(own)),
+        patch: "chat".to_owned(),
+    })
+    .await
+    .unwrap();
+    // A call can be heard from before the tree has it.
+    app.live.insert(RecordId::generate(), Live::new(Home::Own));
+
+    for (home, left) in [(Home::Server, 1), (Home::Own, 0)] {
+        let instance = app.harness(home).unwrap().instance.clone();
+        let records = Vec::new();
+        let tree = Notice::Tree { instance, records };
+        app.on_heard(home, Some(tree)).await.unwrap();
+        assert_eq!(app.live.len(), left, "{home:?}");
+    }
+}
