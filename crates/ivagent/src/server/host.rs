@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SubsecRound, Utc};
 use indexmap::IndexMap;
 use ivcore::{
     Authority, CallOptions, CallOutcome, HARNESS, HarnessHandle, InstanceId, Principal, RecordId,
@@ -807,7 +807,8 @@ impl Host {
             }
         };
         let limit = limit.map(chrono::TimeDelta::from_std).transpose();
-        let created_at = Utc::now();
+        // As exact as Postgres keeps it, so every server says the same.
+        let created_at = Utc::now().trunc_subsecs(6);
         let expires_at = limit.map_err(failed)?.map(|limit| created_at + limit);
         let hosted = self.host(None, owner, Vec::new()).map_err(failed)?;
         let kept = KeptInstance {
