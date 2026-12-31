@@ -8,9 +8,9 @@ use indexmap::IndexSet;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::harness::CallOptions;
+use crate::harness::{Authority, CallOptions};
 use crate::name::{ImageHash, InstanceId, NodeId, PatchName, Principal, RecordId, SessionId};
-use crate::patch::{Edge, Patch};
+use crate::patch::{Edge, NodeKind, Patch};
 
 /// What a record is a frame for.
 #[derive(Clone, Debug)]
@@ -303,6 +303,125 @@ impl From<&ActivationRecord> for StoredRecord {
     }
 }
 
+/// Why a call another harness was running can't go on.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ResumeError {
+    #[error("none of its records were kept")]
+    Missing,
+    #[error("it was running patch `{0}`, as another image has it")]
+    Image(PatchName),
+    #[error("its records don't fit patch `{0}`")]
+    Mismatched(PatchName),
+    #[error("the harness has stopped")]
+    Stopped,
+}
+
+/// Rebuilds the records of a call to `patch` from `stored`, its Root Frame
+/// and everything under that, oldest first. The call is `authority`'s.
+///
+/// Changes are stored a transition at a time, so the records are those the
+/// tree held between two of them.
+pub(crate) fn rebuild(
+    patch: &Arc<Patch>,
+    stored: Vec<StoredRecord>,
+    authority: Authority,
+) -> Result<Vec<ActivationRecord>, ResumeError> {
+    let root = stored
+        .iter()
+        .find(|record| record.parent.is_none())
+        .ok_or(ResumeError::Missing)?;
+    let mismatched = || ResumeError::Mismatched(patch.name().clone());
+    if root.patch != *patch.name() {
+        return Err(mismatched());
+    }
+    if root.image != patch.image() {
+        return Err(ResumeError::Image(patch.name().clone()));
+    }
+    let by_id: HashMap<RecordId, &StoredRecord> =
+        stored.iter().map(|record| (record.id, record)).collect();
+    let parents: HashSet<RecordId> = stored.iter().filter_map(|record| record.parent).collect();
+
+    /// Returns the patch `record` is a frame of.
+    fn patch_of(
+        record: &StoredRecord,
+        patch: &Arc<Patch>,
+        by_id: &HashMap<RecordId, &StoredRecord>,
+    ) -> Option<Arc<Patch>> {
+        let Some(parent) = record.parent else {
+            return Some(patch.clone());
+        };
+        let parent = by_id.get(&parent)?;
+        let outer = patch_of(parent, patch, by_id)?;
+        match &parent.node {
+            None => Some(outer),
+            Some(node) => match &outer.node(node)?.kind {
+                NodeKind::Patch { patch, .. } => Some(patch.clone()),
+                _ => None,
+            },
+        }
+    }
+
+    let mut records = Vec::with_capacity(stored.len());
+    for record in &stored {
+        let within = patch_of(record, patch, &by_id).ok_or_else(mismatched)?;
+        // A record leaves with what replaces it, and a suspended one waits on
+        // something.
+        let torn = record.causes.iter().any(|cause| by_id.contains_key(cause))
+            || (record.state == RecordState::Suspended && !parents.contains(&record.id));
+        if torn || *within.name() != record.patch {
+            return Err(mismatched());
+        }
+        let (frame, via) = match (&record.node, &record.hook) {
+            (Some(node), _) => {
+                within.node(node).ok_or_else(mismatched)?;
+                let via = match &record.via {
+                    None => None,
+                    Some(source) => Some(
+                        within
+                            .edges_into(node)
+                            .find(|edge| edge.source() == *source)
+                            .cloned()
+                            .ok_or_else(mismatched)?,
+                    ),
+                };
+                let frame = Frame::Action {
+                    patch: within,
+                    node: node.clone(),
+                };
+                (frame, via)
+            }
+            (None, Some(hook)) => {
+                let options = CallOptions {
+                    session: record.session,
+                    caller: record.caller.clone(),
+                    authority: authority.clone(),
+                };
+                let frame = Frame::Root {
+                    patch: within,
+                    hook: hook.clone(),
+                    options,
+                };
+                (frame, None)
+            }
+            (None, None) => return Err(mismatched()),
+        };
+        records.push(ActivationRecord {
+            id: record.id,
+            // Set as it's inserted.
+            seq: 0,
+            frame,
+            input: record.input.clone(),
+            parent: record.parent,
+            causes: record.causes.clone(),
+            via,
+            state: record.state,
+        });
+    }
+    // Ids are ordered by time.
+    records.sort_by_key(|record| record.id);
+    Ok(records)
+}
+
 /// Why a record left the tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -348,10 +467,16 @@ pub enum TreeChange {
         /// Why the record failed, when `reason` is [`Removal::Failed`].
         error: Option<String>,
     },
+    /// Another harness went on with the call of a Root Frame it was left.
+    Resume {
+        id: RecordId,
+    },
 }
 
 /// Durable storage for the Activation Tree.
 #[async_trait::async_trait]
 pub trait TreeStore: Send + Sync {
+    /// Stores `changes`, all or none. They're one or more whole transitions,
+    /// so what's stored is always a tree the harness held.
     async fn apply(&self, changes: &[TreeChange]) -> anyhow::Result<()>;
 }

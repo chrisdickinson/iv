@@ -6,14 +6,17 @@
 //! that any other doesn't exist.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use anyhow::Context;
+use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
 use ivcore::{
-    Authority, CallOptions, CallOutcome, HarnessHandle, InstanceId, Principal, RecordId, SessionId,
+    Authority, CallOptions, CallOutcome, HARNESS, HarnessHandle, InstanceId, Principal, RecordId,
+    SessionId, StoredRecord,
 };
 use ivllm::{ConversationId, Delta};
 use serde::Serialize;
@@ -22,10 +25,11 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinSet;
 
 use crate::address::Side;
-use crate::export::{ExportInstance, ExportWorld};
+use crate::export::{ExportCall, ExportInstance, ExportWorld};
 use crate::image::{Capability, Runtime};
 use crate::inbox::Inbox;
 use crate::mcp::RpcError;
+use crate::mint::Keeper;
 use crate::store::{AgentEvent, ConversationStore};
 use crate::trigger::Trigger;
 
@@ -35,6 +39,7 @@ use super::protocol::{
     CreateSession, Hello, InstanceInfo, InstanceRef, Lifetime, ListInstances, ListSessions, Method,
     Notice, Profile, ReadConversation, ReadSession, SayToCall, StartCall, VERSION, Welcome,
 };
+use super::work::{KeptInstance, Left, WorkStore};
 
 /// How many calls that ended an instance remembers, for clients that attach
 /// later.
@@ -68,6 +73,9 @@ pub struct Options {
     pub triggers: Vec<Trigger>,
     /// The most time a detached instance gets.
     pub limit: Duration,
+    /// Where detached instances are kept for the harness after this one. With
+    /// none, they close with it.
+    pub work: Option<Arc<dyn WorkStore>>,
 }
 
 /// A harness, served to clients.
@@ -79,6 +87,13 @@ pub struct Host {
 /// An export instance a client made.
 struct Hosted {
     export: Arc<ExportInstance>,
+    /// What clients call it: its id, in the harness that made it.
+    name: InstanceRef,
+    /// Where it's kept, if it outlasts the harness.
+    work: Option<Arc<dyn WorkStore>>,
+    /// Whether the harness is stopping and leaves it to the next one. What
+    /// happens to it from then on isn't kept.
+    suspended: AtomicBool,
     created_at: DateTime<Utc>,
     expires_at: Option<DateTime<Utc>>,
     /// Why it closed, once it has.
@@ -128,9 +143,17 @@ impl Hosted {
         self.export.id()
     }
 
+    /// The instance of `side`'s patches, if it has any.
+    fn callee(&self, side: Side) -> Option<Arc<ExportInstance>> {
+        match side {
+            Side::Image => Some(self.export.clone()),
+            Side::Runner => self.export.runner(),
+        }
+    }
+
     fn info(&self) -> InstanceInfo {
         InstanceInfo {
-            instance: self.id().into(),
+            instance: self.name.clone(),
             created_at: self.created_at,
             expires_at: self.expires_at,
             running: *self.running.borrow(),
@@ -161,8 +184,47 @@ impl Hosted {
         }
     }
 
+    /// Returns where it's kept, unless it's been left to the next harness.
+    fn work(&self) -> Option<&Arc<dyn WorkStore>> {
+        self.work
+            .as_ref()
+            .filter(|_| !self.suspended.load(Ordering::SeqCst))
+    }
+
+    /// Adds `call`, which is running, and what waits for its end.
+    fn follow(self: &Arc<Self>, info: CallInfo, call: ExportCall) {
+        let root = info.root;
+        lock(&self.state).calls.insert(root, info);
+        // The instance's, not the connection's, which it may outlive.
+        let hosted = self.clone();
+        tokio::spawn(async move { hosted.end(root, call.outcome().await).await });
+    }
+
     /// Records how call `root` ended, and tells every client attached.
-    fn end(&self, root: RecordId, outcome: CallOutcome) {
+    async fn end(&self, root: RecordId, outcome: CallOutcome) {
+        // It may still have ended by itself just before.
+        let stopped = match &outcome {
+            CallOutcome::Cancelled => true,
+            CallOutcome::Failed { action, .. } => action == HARNESS,
+            _ => false,
+        };
+        if self.suspended.load(Ordering::SeqCst) && stopped {
+            // The next harness goes on with it.
+            self.running.send_modify(|running| *running -= 1);
+            return;
+        }
+        // Before clients hear of it, so they aren't told of another end by the
+        // next harness.
+        if let Some(work) = &self.work
+            && let Err(error) = work.end_call(root, &outcome).await
+        {
+            tracing::warn!(%root, "couldn't keep how a call ended: {error:#}");
+        }
+        self.tell(root, outcome);
+        self.running.send_modify(|running| *running -= 1);
+    }
+
+    fn tell(&self, root: RecordId, outcome: CallOutcome) {
         let mut state = lock(&self.state);
         if let Some(call) = state.calls.get_mut(&root) {
             call.outcome = Some(outcome.clone());
@@ -177,8 +239,6 @@ impl Hosted {
         state
             .attached
             .retain(|client| client.send((root, outcome.clone())).is_ok());
-        drop(state);
-        self.running.send_modify(|running| *running -= 1);
     }
 
     /// Closes the instance, once everything made in it is disposed and clients
@@ -187,7 +247,9 @@ impl Hosted {
         self.export.close().await;
         // One that starts from here on is refused.
         let _ = self.running.subscribe().wait_for(|n| *n == 0).await;
-        self.closed.send_replace(Some(reason));
+        if !self.suspended.load(Ordering::SeqCst) {
+            self.closed.send_replace(Some(reason));
+        }
     }
 }
 
@@ -220,6 +282,10 @@ impl Host {
             options,
             instances: Mutex::default(),
         });
+        if host.options.work.is_some() {
+            let keeper = MadeFor(Arc::downgrade(&host));
+            host.options.runtime.kept_by(Arc::new(keeper));
+        }
         // Notes conversations whether or not a client is attached.
         let noting = Arc::downgrade(&host);
         tokio::spawn(async move {
@@ -274,7 +340,6 @@ impl Host {
         }
     }
 
-    /// Closes instance `id`, unless something else is already.
     /// Returns `session`'s id as an MCP client of `owner`'s is given it.
     pub(super) async fn sign(
         &self,
@@ -311,19 +376,152 @@ impl Host {
         Ok(session.id)
     }
 
+    /// Closes instance `id`, unless something else is already.
     async fn close(&self, id: InstanceId, reason: Closed) {
         let hosted = lock(&self.instances).shift_remove(&id);
         if let Some(hosted) = hosted {
-            tracing::info!(instance = %id, %reason, "closing an instance");
+            if !hosted.suspended.load(Ordering::SeqCst) {
+                tracing::info!(instance = %hosted.name, %reason, "closing an instance");
+            }
+            // First, so the next harness doesn't go on with what's ending.
+            if let Some(work) = hosted.work()
+                && let Err(error) = work.forget_instance(&hosted.name).await
+            {
+                tracing::warn!(instance = %hosted.name, "couldn't forget an instance: {error:#}");
+            }
             hosted.close(reason).await;
         }
     }
 
-    /// Closes every instance, waits until everything made in them is
+    /// Goes on with what the last harness left in the store: each detached
+    /// instance until its time limit, and the calls running in it. Clients use
+    /// the same names for them. A call that can't go on ends, saying why.
+    ///
+    /// Call it before serving clients.
+    pub async fn resume(self: &Arc<Self>) -> anyhow::Result<Resumed> {
+        let mut resumed = Resumed::default();
+        let Some(work) = &self.options.work else {
+            return Ok(resumed);
+        };
+        for left in work.left().await? {
+            let expired = left.instance.expires_at <= Utc::now();
+            if expired {
+                self.drop_left(&**work, left).await?;
+                continue;
+            }
+            let Left {
+                instance,
+                calls,
+                made,
+            } = left;
+            let hosted = self.host(
+                Some(&instance),
+                instance.owner.clone(),
+                Some(instance.expires_at),
+            )?;
+            resumed.instances += 1;
+            for (mut info, records) in calls {
+                if info.outcome.is_some() {
+                    lock(&hosted.state).calls.insert(info.root, info);
+                    continue;
+                }
+                match Self::go_on(&hosted, &info, records, &made) {
+                    Ok(call) => {
+                        tracing::info!(root = %info.root, profile = info.profile, "resumed a call");
+                        resumed.calls += 1;
+                        hosted.running.send_modify(|running| *running += 1);
+                        hosted.follow(info, call);
+                    }
+                    Err(error) => {
+                        tracing::warn!(root = %info.root, "couldn't resume a call: {error:#}");
+                        resumed.failed += 1;
+                        let outcome = CallOutcome::Failed {
+                            action: "restart".to_owned(),
+                            error: format!(
+                                "the harness restarted, and the call can't go on: {error:#}"
+                            ),
+                        };
+                        work.abandon_call(info.root, &outcome).await?;
+                        info.outcome = Some(outcome);
+                        lock(&hosted.state).calls.insert(info.root, info);
+                    }
+                }
+            }
+            // Only now, so stopping before this fails those calls again.
+            work.forget_all_made(&instance.instance).await?;
+        }
+        Ok(resumed)
+    }
+
+    fn go_on(
+        hosted: &Hosted,
+        info: &CallInfo,
+        records: Vec<StoredRecord>,
+        made: &[String],
+    ) -> anyhow::Result<ExportCall> {
+        // It would find an empty one in its place.
+        anyhow::ensure!(
+            made.is_empty(),
+            "it may have been using {}, which ended with the last one",
+            made.iter()
+                .map(|name| format!("instance `{name}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let callee = hosted
+            .callee(info.side)
+            .ok_or_else(|| anyhow::anyhow!("the runner no longer declares patches"))?;
+        let actor = records.iter().find_map(|record| record.actor.clone());
+        Ok(callee.resume(&info.profile, records, actor.unwrap_or_default())?)
+    }
+
+    /// Closes what the last harness left in the store, rather than going on
+    /// with it, returning how many instances there were.
+    pub async fn discard(&self) -> anyhow::Result<usize> {
+        let Some(work) = &self.options.work else {
+            return Ok(0);
+        };
+        let left = work.left().await?;
+        let count = left.len();
+        for left in left {
+            self.drop_left(&**work, left).await?;
+        }
+        Ok(count)
+    }
+
+    async fn drop_left(&self, work: &dyn WorkStore, left: Left) -> anyhow::Result<()> {
+        for (call, _) in &left.calls {
+            if call.outcome.is_none() {
+                work.abandon_call(call.root, &CallOutcome::Cancelled)
+                    .await?;
+            }
+        }
+        work.forget_instance(&left.instance.instance).await
+    }
+
+    /// Stops what runs in the detached instances that are kept, leaving it as
+    /// it is for the next harness.
+    fn suspend(&self) {
+        for hosted in lock(&self.instances).values() {
+            if hosted.work.is_none() || hosted.suspended.swap(true, Ordering::SeqCst) {
+                continue;
+            }
+            tracing::info!(instance = %hosted.name, "leaving an instance to the next harness");
+            for call in lock(&hosted.state).calls.values() {
+                if call.outcome.is_none() {
+                    self.options.harness.suspend(call.root);
+                }
+            }
+        }
+    }
+
+    /// Closes every instance but the detached ones that are kept, which the next
+    /// harness goes on with, waits until everything made in them all is
     /// disposed, and saves what's left to save. Cleaning up may call patches
     /// (a lifecycle's `dispose`), so it waits no longer than `patience`,
     /// returning whether that was enough.
     pub async fn shutdown(&self, patience: Duration) -> bool {
+        self.suspend();
         let closing = async {
             let ids: Vec<InstanceId> = lock(&self.instances).keys().copied().collect();
             let closing = ids.into_iter().map(|id| self.close(id, Closed::Shutdown));
@@ -336,36 +534,67 @@ impl Host {
         clean
     }
 
-    fn create(
+    async fn create(
         self: &Arc<Self>,
         owner: Principal,
         lifetime: Lifetime,
     ) -> anyhow::Result<Arc<Hosted>> {
-        let Options {
-            runtime,
-            harness,
-            limit,
-            ..
-        } = &self.options;
+        let limit = &self.options.limit;
         let limit = match lifetime {
             Lifetime::Connection => None,
             Lifetime::Detached { seconds } => {
                 Some(seconds.map_or(*limit, |asked| Duration::from_secs(asked).min(*limit)))
             }
         };
-        let created_at = Utc::now();
+        let expires_at = limit
+            .map(|limit| anyhow::Ok(Utc::now() + chrono::TimeDelta::from_std(limit)?))
+            .transpose()?;
+        let hosted = self.host(None, owner, expires_at)?;
+        if let (Some(work), Some(expires_at)) = (hosted.work(), expires_at) {
+            let kept = KeptInstance {
+                instance: hosted.name.clone(),
+                owner: hosted.export.owner().clone(),
+                created_at: hosted.created_at,
+                expires_at,
+            };
+            if let Err(error) = work.keep_instance(&kept).await {
+                self.close(hosted.id(), Closed::Asked).await;
+                return Err(error.context("keeping the instance"));
+            }
+        }
+        tracing::info!(instance = %hosted.name, owner = %hosted.export.owner(), ?lifetime, "made an instance");
+        Ok(hosted)
+    }
+
+    /// Holds a new instance until `expires_at`, if it's detached: in place of
+    /// `kept`, if the last harness left that.
+    fn host(
+        self: &Arc<Self>,
+        kept: Option<&KeptInstance>,
+        owner: Principal,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> anyhow::Result<Arc<Hosted>> {
+        let Options {
+            runtime,
+            harness,
+            work,
+            ..
+        } = &self.options;
+        let export = runtime.instantiate_minting(harness, owner)?;
         let hosted = Arc::new(Hosted {
-            export: runtime.instantiate_minting(harness, owner)?,
-            created_at,
-            expires_at: limit
-                .map(|limit| anyhow::Ok(created_at + chrono::TimeDelta::from_std(limit)?))
-                .transpose()?,
+            name: kept.map_or_else(|| export.id().into(), |kept| kept.instance.clone()),
+            work: work.clone().filter(|_| expires_at.is_some()),
+            suspended: AtomicBool::new(false),
+            export,
+            created_at: kept.map_or_else(Utc::now, |kept| kept.created_at),
+            expires_at,
             closed: watch::Sender::new(None),
             running: watch::Sender::new(0),
             state: Mutex::default(),
         });
         let id = hosted.id();
-        if let Some(limit) = limit {
+        if let Some(expires_at) = expires_at {
+            let limit = (expires_at - Utc::now()).to_std().unwrap_or_default();
             let mut closed = hosted.closed.subscribe();
             let host = Arc::downgrade(self);
             tokio::spawn(async move {
@@ -381,8 +610,46 @@ impl Host {
             });
         }
         lock(&self.instances).insert(id, hosted.clone());
-        tracing::info!(instance = %id, owner = %hosted.export.owner(), ?lifetime, "made an instance");
         Ok(hosted)
+    }
+}
+
+/// What a harness went on with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Resumed {
+    pub instances: usize,
+    pub calls: usize,
+    /// Calls that couldn't go on.
+    pub failed: usize,
+}
+
+/// Keeps which instances were made for the ones a host keeps.
+struct MadeFor(Weak<Host>);
+
+impl MadeFor {
+    /// Returns the instance `within`, and where it's kept, if it is.
+    fn kept(&self, within: InstanceId) -> Option<(Arc<Hosted>, Arc<dyn WorkStore>)> {
+        let hosted = lock(&self.0.upgrade()?.instances).get(&within).cloned()?;
+        let work = hosted.work()?.clone();
+        Some((hosted, work))
+    }
+}
+
+#[async_trait]
+impl Keeper for MadeFor {
+    async fn made(&self, within: InstanceId, id: InstanceId, name: &str) -> anyhow::Result<()> {
+        match self.kept(within) {
+            Some((hosted, work)) => work.keep_made(&hosted.name, id, name).await,
+            None => Ok(()),
+        }
+    }
+
+    async fn disposed(&self, within: InstanceId, id: InstanceId) {
+        if let Some((_, work)) = self.kept(within)
+            && let Err(error) = work.forget_made(id).await
+        {
+            tracing::warn!(%id, "couldn't forget a disposed instance: {error:#}");
+        }
     }
 }
 
@@ -462,7 +729,7 @@ impl Connection {
         match method {
             CreateInstance::NAME => {
                 let CreateInstance { lifetime } = read(params)?;
-                let hosted = host.create(owner, lifetime).map_err(failed)?;
+                let hosted = host.create(owner, lifetime).await.map_err(failed)?;
                 if lifetime == Lifetime::Connection {
                     self.made.push(hosted.id());
                 }
@@ -484,7 +751,7 @@ impl Connection {
                 if let Some(session) = params.session {
                     self.check(session).await?;
                 }
-                reply::<StartCall>(self.call(&hosted, params)?)
+                reply::<StartCall>(self.call(&hosted, params).await?)
             }
             CancelCall::NAME => {
                 let CancelCall { instance, root } = read(params)?;
@@ -567,9 +834,10 @@ impl Connection {
 
     /// Returns the owner's instance `instance`.
     fn hosted(&self, instance: &InstanceRef) -> Result<Arc<Hosted>, RpcError> {
-        instance
-            .id()
-            .and_then(|id| lock(&self.host.instances).get(&id).cloned())
+        lock(&self.host.instances)
+            .values()
+            .find(|hosted| hosted.name == *instance)
+            .cloned()
             .filter(|hosted| *hosted.export.owner() == self.identity.owner)
             .ok_or_else(|| invalid(format!("no instance `{instance}`")))
     }
@@ -605,7 +873,7 @@ impl Connection {
         Attached { info, calls }
     }
 
-    fn call(&self, hosted: &Arc<Hosted>, params: StartCall) -> Result<RecordId, RpcError> {
+    async fn call(&self, hosted: &Arc<Hosted>, params: StartCall) -> Result<RecordId, RpcError> {
         let StartCall {
             side,
             profile,
@@ -615,10 +883,10 @@ impl Connection {
             caller,
             ..
         } = params;
-        let callee = match side {
-            Side::Image => Some(hosted.export.clone()),
-            Side::Runner => hosted.export.runner(),
-        };
+        if hosted.suspended.load(Ordering::SeqCst) {
+            return Err(invalid("the harness is shutting down"));
+        }
+        let callee = hosted.callee(side);
         let callee = callee.ok_or_else(|| invalid("the runner declares no patches"))?;
         let options = CallOptions {
             session,
@@ -638,19 +906,21 @@ impl Connection {
                 invalid(error.to_string())
             })?;
         let root = call.root();
-        lock(&hosted.state).calls.insert(
+        let info = CallInfo {
             root,
-            CallInfo {
-                root,
-                side,
-                profile,
-                session,
-                outcome: None,
-            },
-        );
-        // The instance's, not the connection's, which it may outlive.
-        let hosted = hosted.clone();
-        tokio::spawn(async move { hosted.end(root, call.outcome().await) });
+            side,
+            profile,
+            session,
+            outcome: None,
+        };
+        // Before it's followed, so its end comes after it's kept. The call is
+        // running, so it goes on even if it can't be.
+        if let Some(work) = hosted.work()
+            && let Err(error) = work.keep_call(&hosted.name, &info).await
+        {
+            tracing::warn!(%root, "a call wouldn't outlast the harness: {error:#}");
+        }
+        hosted.follow(info, call);
         Ok(root)
     }
 }
@@ -697,7 +967,7 @@ impl Notices {
             mut closed,
         } = self;
         let id = hosted.id();
-        let instance = InstanceRef::from(id);
+        let instance = hosted.name.clone();
         let mut last = None;
         tree.mark_changed();
         loop {
@@ -730,7 +1000,7 @@ impl Notices {
                         None
                     } else {
                         last = Some(now.clone());
-                        Some(Notice::tree(id, now))
+                        Some(Notice::tree(instance.clone(), now))
                     }
                 }
                 Some(reason) = closing(&mut closed) => {

@@ -81,6 +81,12 @@ never tells iv a command to run or an address to connect to. Over stdio, iv
 also asks for `notifications/progress`, whose `message`s a background job
 shows as its output.
 
+<a id="what-lasts-through-a-restart"></a>The handle also says whether an instance
+holds anything. If it's null, as it is for `ivsrv tools` without `--copy`,
+nothing was made, and a call that uses the instance can go on after
+[the server restarts](server.md#when-the-server-restarts). With any other
+handle, what was made ends with the server, and the call fails.
+
 `iv-microvm` is such a server, for AWS Lambda MicroVMs; see
 [`examples/microvm`](../examples/README.md#microvm).
 

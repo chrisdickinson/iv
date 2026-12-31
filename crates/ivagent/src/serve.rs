@@ -221,10 +221,12 @@ impl ToolImpl for Manage {
             .context("`instance` must be a string")?;
         match (self.tool.as_str(), &self.copies) {
             (REQUEST, copies) => {
-                if let Some(copies) = copies {
-                    copies.make(instance).await?;
-                }
-                Ok(json!({"handle": null}))
+                let Some(copies) = copies else {
+                    // The directory everything shares, so nothing was made.
+                    return Ok(json!({"handle": null}));
+                };
+                copies.make(instance).await?;
+                Ok(json!({"handle": {"copy": instance}}))
             }
             (DISPOSE, Some(copies)) => {
                 copies.remove(instance).await?;

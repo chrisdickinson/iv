@@ -11,7 +11,7 @@ use indexmap::IndexMap;
 use ivagent::tools::patch::Agents;
 use ivagent::world::ToolImpl;
 use ivagent::{CallError, ERROR, LinkContext, LinkedWorld, SUCCESS, ScriptArgs, middleware};
-use ivcore::{ActionContext, Behavior, Emission, Intrinsic, Schema, Signature};
+use ivcore::{ActionContext, Behavior, Emission, INTERRUPTED, Intrinsic, Schema, Signature};
 use serde_json::{Value, json};
 use wasmtime::{
     AsContextMut, Caller, InstancePre, Linker, Memory, Module, Store, StoreLimits,
@@ -97,6 +97,11 @@ impl Intrinsic for Script {
             Ok(result) => Emission::new(SUCCESS, result),
             Err(message) => Self::error(message),
         }])
+    }
+
+    /// Fails the script: running it again could repeat the calls it made.
+    async fn resume(&self, _ctx: ActionContext, _input: Value) -> anyhow::Result<Vec<Emission>> {
+        Ok(vec![Self::error(INTERRUPTED)])
     }
 }
 

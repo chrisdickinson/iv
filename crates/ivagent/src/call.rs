@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use indexmap::IndexMap;
-use ivcore::{ActionContext, Behavior, Emission, Intrinsic, Schema, Signature};
+use ivcore::{ActionContext, Behavior, Emission, INTERRUPTED, Intrinsic, Schema, Signature};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -117,6 +117,11 @@ impl Intrinsic for Call {
             }
         };
         Ok(vec![emission])
+    }
+
+    /// Fails the call: calling the tool again could do twice what it did.
+    async fn resume(&self, _ctx: ActionContext, _input: Value) -> anyhow::Result<Vec<Emission>> {
+        Ok(vec![Emission::new(ERROR, json!({"error": INTERRUPTED}))])
     }
 }
 

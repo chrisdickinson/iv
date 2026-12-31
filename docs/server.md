@@ -35,8 +35,41 @@ ivcli instances --server <url>                     # lists what's left
 ivcli instances --server <url> --close <instance>  # ends it now
 ```
 
-Several clients can be attached to an instance at once. Stopping the server
-closes every instance. Sessions are in the database, so they outlive it.
+Several clients can be attached to an instance at once.
+
+## When the server restarts
+
+Detached instances are kept in the database, so the next server at the same
+address goes on with them, whether the last one was stopped or crashed. Each has
+the id, the owner and the time limit it had, and its calls have theirs: attach
+to it as before. The limit goes on counting while no server runs. Instances that
+last as long as their client close with the server, and so does everything under
+`--memory`.
+
+What was running goes on from what's stored:
+
+- An agent goes on from the last whole message of its conversation. A reply that
+  was half written is asked for again. Turns already taken still count towards
+  `max_turns`.
+- A tool call that hadn't returned isn't made again, since it may have done some
+  or all of its work. The model gets an error saying so, and decides. That
+  includes the subagents it was waiting for, which end with the server.
+- Background jobs end with the server, and the model is told which.
+- A `call` or `script` node that was running takes its `error` output.
+
+Some calls can't go on. They fail, saying why, and the instance remains, so you
+can start another in the same session:
+
+- The harness's image has changed since the call started.
+- The call used an instance that ended with the server: one its factory returned
+  a [handle](runner-kdl.md#what-lasts-through-a-restart) for, such as a VM or a
+  copy of a directory, or one whose world has lifecycle hooks.
+
+What you'd sent an agent that it hadn't read yet is lost.
+
+`ivsrv serve --fresh` closes the instances the last server left instead, for
+when resuming one is what makes the server crash. If another server at the same
+address is using the database, this one warns that it won't keep its own.
 
 ## Whose it is
 

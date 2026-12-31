@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use indexmap::{IndexMap, IndexSet};
 use ivcore::{
     ActionContext, Authority, Call, CallOptions, CallOutcome, HarnessHandle, InstanceId, NodeId,
-    Patch, Principal, RecordId,
+    Patch, Principal, RecordId, StoredRecord,
 };
 use serde_json::Value;
 
@@ -218,6 +218,8 @@ pub enum ExportError {
     Disposed(InstanceId),
     #[error(transparent)]
     Call(#[from] ivcore::CallError),
+    #[error(transparent)]
+    Resume(#[from] ivcore::ResumeError),
     #[error("binding the profile's instances: {0:#}")]
     Slots(anyhow::Error),
     #[error("the image takes input `{0}`, but it wasn't passed")]
@@ -322,6 +324,35 @@ impl ExportInstance {
     ) -> Result<ExportCall, ExportError> {
         options.authority.owner = self.within.owner.clone();
         options.authority.instance = self.within.instance;
+        let (patch, frame) = self.enter(profile)?;
+        let hold = |root| self.world.agents.hold(root, frame);
+        let (call, frame) = self.harness.call_with(patch, hook, input, options, hold)?;
+        Ok(self.started(call, frame))
+    }
+
+    /// Goes on with a call to profile `profile`'s patch that an instance of the
+    /// world was running when its harness stopped, from `stored`: its Root
+    /// Frame and everything under that. `actor` made the call.
+    pub(crate) fn resume(
+        self: &Arc<Self>,
+        profile: &str,
+        stored: Vec<StoredRecord>,
+        actor: Principal,
+    ) -> Result<ExportCall, ExportError> {
+        let (patch, frame) = self.enter(profile)?;
+        let authority = Authority {
+            owner: self.within.owner.clone(),
+            actor,
+            instance: self.within.instance,
+        };
+        let hold = |root| self.world.agents.hold(root, frame);
+        let (call, frame) = self.harness.resume_with(patch, stored, authority, hold)?;
+        Ok(self.started(call, frame))
+    }
+
+    /// Returns profile `profile`'s patch and the frame a call to it runs under,
+    /// unless the instance is disposed.
+    fn enter(self: &Arc<Self>, profile: &str) -> Result<(&Arc<Patch>, Frame), ExportError> {
         let patch = self
             .world
             .profiles
@@ -337,25 +368,25 @@ impl ExportInstance {
         if self.disposed() || self.importer.as_ref().is_some_and(orphaned) {
             return Err(ExportError::Disposed(self.id));
         }
-        let slots = self
-            .world
-            .agents
+        let agents = &self.world.agents;
+        let slots = agents
             .slots(Some(self), profile)
             .map_err(ExportError::Slots)?;
-        let agents = &self.world.agents;
         let frame = Frame::default().entering(agents, Some(self.clone()), slots);
-        let hold = |root| agents.hold(root, frame);
-        let (call, frame) = self.harness.call_with(patch, hook, input, options, hold)?;
+        Ok((patch, frame))
+    }
+
+    fn started(&self, call: Call, frame: HeldFrame) -> ExportCall {
         // Disposed since it was checked, it may have cancelled the call
         // before there was one.
         if self.disposed() {
             self.harness.cancel(call.root);
         }
-        Ok(ExportCall {
+        ExportCall {
             root: call.root,
             call,
             _frame: frame,
-        })
+        }
     }
 
     /// Calls `hook` of profile `profile`'s patch from the tool call `ctx`, a

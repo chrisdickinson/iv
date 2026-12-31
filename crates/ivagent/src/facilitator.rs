@@ -8,7 +8,8 @@ use anyhow::Context;
 use async_trait::async_trait;
 use ivcore::schema::Kind;
 use ivcore::{
-    ActionContext, Authority, Behavior, Emission, Intrinsic, RecordId, Schema, SessionId, Signature,
+    ActionContext, Authority, Behavior, Emission, INTERRUPTED, Intrinsic, RecordId, Schema,
+    SessionId, Signature,
 };
 use ivllm::{
     ConversationId, ConversationStatus, Delta, FinishReason, Image, Message, Part, Provider,
@@ -180,6 +181,26 @@ impl Intrinsic for Facilitator {
     }
 
     async fn run(&self, ctx: ActionContext, input: Value) -> anyhow::Result<Vec<Emission>> {
+        self.hold(ctx, input, false).await
+    }
+
+    /// Picks the conversation up from its last whole message. A tool call that
+    /// has no result isn't made again: the model hears it was interrupted, and
+    /// decides.
+    async fn resume(&self, ctx: ActionContext, input: Value) -> anyhow::Result<Vec<Emission>> {
+        self.hold(ctx, input, true).await
+    }
+}
+
+impl Facilitator {
+    /// Holds a conversation about `input`, or the rest of the one `ctx`'s
+    /// record was holding if it's `resumed`.
+    async fn hold(
+        &self,
+        ctx: ActionContext,
+        input: Value,
+        resumed: bool,
+    ) -> anyhow::Result<Vec<Emission>> {
         let prompt = input
             .get("prompt")
             .and_then(Value::as_str)
@@ -194,19 +215,38 @@ impl Intrinsic for Facilitator {
                 scope,
                 problems,
             })?;
-        let mut transcript = self.open(&ctx).await?;
+        let held = if resumed {
+            self.reopen(&ctx).await?
+        } else {
+            None
+        };
+        // One stopped before it had a conversation starts from the beginning.
+        let mut transcript = match held {
+            Some(transcript) => transcript,
+            None => self.open(&ctx).await?,
+        };
         // Until the conversation settles, a failure or cancellation leaves it
         // inactive, so its session can pick it back up.
         let guard = SettleOnDrop {
             services: &self.services,
             conversation: Some(transcript.id),
         };
-        transcript
-            .push(Message::User {
-                content: prompt.to_owned(),
-                images,
-            })
-            .await?;
+        let asked = |message: &Message| matches!(message, Message::User { content, .. } if content == prompt);
+        let progress = match transcript.messages.iter().rposition(asked) {
+            Some(at) if resumed => self.catch_up(&mut transcript, at).await?,
+            _ => {
+                transcript
+                    .push(Message::User {
+                        content: prompt.to_owned(),
+                        images,
+                    })
+                    .await?;
+                // Only now, so a record that holds a conversation has asked it
+                // something. (One it starts, it holds from the start.)
+                self.services.store.hold(transcript.id, ctx.record).await?;
+                Progress::default()
+            }
+        };
         // Jobs live as long as this run: dropping them aborts what's left.
         let jobs = Arc::new(Jobs::default());
         // A UI posts what the user says meanwhile to the inbox.
@@ -218,7 +258,10 @@ impl Intrinsic for Facilitator {
             agent: self.agent.clone(),
             inbox: jobs.inbox().clone(),
         });
-        self.converse(&ctx, &jobs, &mut transcript).await?;
+        if !progress.quiesced {
+            self.converse(&ctx, &jobs, &mut transcript, progress.turns)
+                .await?;
+        }
 
         if self.exits.is_empty() {
             guard.disarm();
@@ -240,9 +283,7 @@ impl Intrinsic for Facilitator {
         transcript.set_status(ConversationStatus::Concluded).await?;
         Ok(vec![Emission::new(exit, arguments)])
     }
-}
 
-impl Facilitator {
     /// Returns the images the input carries, failing before the
     /// conversation starts if the provider doesn't take them.
     fn images(&self, input: &Value) -> anyhow::Result<Vec<Image>> {
@@ -284,21 +325,7 @@ impl Facilitator {
                 authority: ctx.authority.clone(),
                 messages: store.messages(id).await?,
             };
-            transcript
-                .set_status(ConversationStatus::InProgress)
-                .await?;
-            // The context reflects the agent as it is now, like the tools
-            // offered with each request, not as it was when the conversation
-            // began. The stored message is left as history.
-            if let Some(Message::System { content }) = transcript.messages.first_mut() {
-                content.clone_from(&self.system);
-            }
-            // A conversation interrupted mid-turn may hold tool calls without
-            // results, which providers reject.
-            for call in unanswered(&transcript.messages) {
-                let result = ToolResult::error("interrupted before completing".to_owned());
-                transcript.push(result.into_message(call)).await?;
-            }
+            transcript.take_up("interrupted before completing").await?;
             return Ok(transcript);
         }
 
@@ -325,19 +352,81 @@ impl Facilitator {
         Ok(transcript)
     }
 
+    /// Returns the conversation `ctx`'s record was holding, if it got that
+    /// far.
+    async fn reopen(&self, ctx: &ActionContext) -> anyhow::Result<Option<Transcript<'_>>> {
+        let store = &self.services.store;
+        let Some(id) = store.held_by(ctx.record).await? else {
+            return Ok(None);
+        };
+        let mut transcript = Transcript {
+            facilitator: self,
+            id,
+            session: ctx.session,
+            root: ctx.root,
+            authority: ctx.authority.clone(),
+            messages: store.messages(id).await?,
+        };
+        transcript.take_up(INTERRUPTED).await?;
+        Ok(Some(transcript))
+    }
+
+    /// Returns how far a resumed conversation got since its prompt, the message
+    /// at `asked`, after telling the model of the jobs it lost.
+    async fn catch_up(
+        &self,
+        transcript: &mut Transcript<'_>,
+        asked: usize,
+    ) -> anyhow::Result<Progress> {
+        let since = &transcript.messages[asked + 1..];
+        let turns = since
+            .iter()
+            .filter(|message| matches!(message, Message::Assistant { .. }))
+            .count();
+        // It was already told to conclude, or its last word was its reply.
+        let concluding = !self.exits.is_empty() && {
+            let conclude = Message::user(self.conclusion_prompt());
+            since.contains(&conclude)
+        };
+        let replied = matches!(
+            since.last(),
+            Some(Message::Assistant { content, tool_calls, .. })
+                if tool_calls.is_empty() && !(content.trim().is_empty() && self.exits.is_empty())
+        );
+        let lost = jobs::open(since);
+        if !lost.is_empty() {
+            let lost = lost.join(", ");
+            transcript
+                .push(Message::user(format!(
+                    "The harness restarted, which ended these background jobs, finished or not: \
+                     {lost}. Check what they did before repeating them."
+                )))
+                .await?;
+            return Ok(Progress {
+                turns,
+                quiesced: concluding,
+            });
+        }
+        Ok(Progress {
+            turns,
+            quiesced: concluding || replied,
+        })
+    }
+
     /// Exchanges messages with the provider until it stops calling tools. If
     /// it has a turn limit and is still calling tools past it, tells it to
     /// wrap up: an
     /// agent with exits proceeds to conclude; one without gets a final turn
-    /// without tools.
+    /// without tools. `spent` turns of the limit are gone already.
     async fn converse(
         &self,
         ctx: &ActionContext,
         jobs: &Arc<Jobs>,
         transcript: &mut Transcript<'_>,
+        spent: usize,
     ) -> anyhow::Result<()> {
         let within = |turn: &usize| self.max_turns.is_none_or(|max| *turn < max);
-        for _ in (0..).take_while(within) {
+        for _ in (spent..).take_while(within) {
             // What arrived while the model worked goes in at the turn
             // boundary.
             for message in jobs.inbox().drain() {
@@ -524,9 +613,11 @@ impl Facilitator {
     /// [`Self::conclusion`], until one is valid. That reply concludes the
     /// conversation.
     async fn conclude(&self, transcript: &mut Transcript<'_>) -> anyhow::Result<(String, Value)> {
-        transcript
-            .push(Message::user(self.conclusion_prompt()))
-            .await?;
+        let conclude = Message::user(self.conclusion_prompt());
+        // A resumed conversation may have been asked already.
+        if transcript.messages.last() != Some(&conclude) {
+            transcript.push(conclude).await?;
+        }
         for _ in 0..EXIT_ATTEMPTS {
             // The world's tools stay declared, so the request extends the
             // last one and the provider's cache holds.
@@ -612,6 +703,15 @@ impl Facilitator {
         })?;
         Ok((name.clone(), arguments.clone()))
     }
+}
+
+/// How far a conversation got before a harness that stopped left it.
+#[derive(Default)]
+struct Progress {
+    /// How many turns it took.
+    turns: usize,
+    /// Whether all that's left is to conclude or return its reply.
+    quiesced: bool,
 }
 
 /// The most characters of a model's own arguments echoed back to it.
@@ -793,6 +893,25 @@ struct Transcript<'f> {
 }
 
 impl Transcript<'_> {
+    /// Readies a stored conversation to go on, giving each tool call that has
+    /// no result the error `interrupted`.
+    async fn take_up(&mut self, interrupted: &str) -> anyhow::Result<()> {
+        self.set_status(ConversationStatus::InProgress).await?;
+        // The context reflects the agent as it is now, like the tools offered
+        // with each request, not as it was when the conversation began. The
+        // stored message is left as history.
+        if let Some(Message::System { content }) = self.messages.first_mut() {
+            content.clone_from(&self.facilitator.system);
+        }
+        // A conversation interrupted mid-turn may hold tool calls without
+        // results, which providers reject.
+        for call in unanswered(&self.messages) {
+            let result = ToolResult::error(interrupted.to_owned());
+            self.push(result.into_message(call)).await?;
+        }
+        Ok(())
+    }
+
     async fn push(&mut self, message: Message) -> anyhow::Result<()> {
         let services = &self.facilitator.services;
         services.store.append(self.id, &message).await?;

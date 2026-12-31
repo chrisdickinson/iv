@@ -195,6 +195,19 @@ impl Factories {
     }
 }
 
+/// Told of each instance that has something of its own, which a harness that
+/// takes over from this one couldn't reach: something its factory made for it
+/// (the handle isn't null), or that its lifecycles did.
+#[async_trait]
+pub(crate) trait Keeper: Send + Sync {
+    /// Instance `id`, named `name`, was made for a call into export instance
+    /// `within`, and is about to be used.
+    async fn made(&self, within: InstanceId, id: InstanceId, name: &str) -> anyhow::Result<()>;
+
+    /// Instance `id` is disposed.
+    async fn disposed(&self, within: InstanceId, id: InstanceId);
+}
+
 /// What makes an instance unless middleware chooses otherwise: a factory by
 /// name, and what that calls the instance.
 pub(crate) struct Placement {
@@ -1104,6 +1117,9 @@ impl Core {
                     minted.lifecycle_ready(index, role, ctx).await?;
                 }
             }
+            if let Some((keeper, within)) = minted.kept() {
+                keeper.made(within, self.id, &self.spec.name).await?;
+            }
             anyhow::Ok(())
         }
         .await;
@@ -1466,6 +1482,27 @@ impl Minted {
         })
     }
 
+    /// Returns who to tell of the instance, and the export instance it was made
+    /// for, if it has something of its own.
+    fn kept(&self) -> Option<(Arc<dyn Keeper>, InstanceId)> {
+        let made = |made: &Made| !made.substrate.handle.is_null();
+        let lifecycles = self.spec.attachments.iter().any(|a| a.role.is_some());
+        if !lifecycles && !self.factory.as_ref().is_some_and(made) {
+            return None;
+        }
+        let within = self.origin.ctx.authority.instance?;
+        let keeper = self
+            .minting
+            .agents()
+            .ok()?
+            .shared()
+            .calls
+            .keeper
+            .get()?
+            .clone();
+        Some((keeper, within))
+    }
+
     /// Runs `ready` of profile `profile` of the attachment at `index`.
     async fn lifecycle_ready(
         &self,
@@ -1545,6 +1582,9 @@ impl Minted {
         }
         if let (Some(made), Some(placement)) = (&self.factory, &self.spec.placement) {
             made.dispose(self.id, placement, &under.ctx).await;
+        }
+        if let Some((keeper, within)) = self.kept() {
+            keeper.disposed(within, self.id).await;
         }
         drop(live);
     }

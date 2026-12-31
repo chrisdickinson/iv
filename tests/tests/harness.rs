@@ -4,11 +4,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use async_trait::async_trait;
+use iv_tests::Kept;
 use ivcore::{
-    Behavior, BuildError, CallError, CallOptions, CallOutcome, Emission, OUT, Patch, Schema,
-    Signature, intrinsic,
+    ActionContext, Authority, Behavior, BuildError, CallError, CallOptions, CallOutcome, Emission,
+    HARNESS, INTERRUPTED, Intrinsic, OUT, Patch, RecordState, ResumeError, Schema, Signature,
+    intrinsic,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
 // MARK: Calls
 
@@ -454,4 +457,180 @@ fn test_rejects_edge_from_unknown_output() {
         .build()
         .unwrap_err();
     assert!(matches!(error, BuildError::UnknownOutput { .. }), "{error}");
+}
+
+// MARK: Resuming
+
+/// Returns its input, `runs` counting how often it ran from the start, but
+/// never the first time; resumed, it does.
+struct Slow {
+    runs: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Intrinsic for Slow {
+    fn signature(&self) -> Signature {
+        Signature::direct(Schema::any(), Schema::any())
+    }
+
+    async fn run(&self, _ctx: ActionContext, _input: Value) -> anyhow::Result<Vec<Emission>> {
+        self.runs.fetch_add(1, Ordering::SeqCst);
+        std::future::pending().await
+    }
+
+    async fn resume(&self, _ctx: ActionContext, input: Value) -> anyhow::Result<Vec<Emission>> {
+        Ok(vec![Emission::new(OUT, input)])
+    }
+}
+
+#[tokio::test]
+async fn test_a_suspended_call_goes_on_from_where_it_was() {
+    let runs = Arc::<AtomicUsize>::default();
+    let quick = Arc::<AtomicUsize>::default();
+    let split = intrinsic(
+        Signature {
+            input: Schema::any(),
+            outputs: [
+                ("quick".into(), Schema::any()),
+                ("slow".into(), Schema::any()),
+            ]
+            .into_iter()
+            .collect(),
+            behavior: Behavior::Fanout,
+        },
+        |_ctx, _input| async move {
+            Ok(vec![
+                Emission::new("quick", json!(1)),
+                Emission::new("slow", json!(2)),
+            ])
+        },
+    );
+    let once = {
+        let quick = quick.clone();
+        intrinsic(
+            Signature::direct(Schema::any(), Schema::any()),
+            move |_ctx, input| {
+                quick.fetch_add(1, Ordering::SeqCst);
+                async move { Ok(vec![Emission::new(OUT, input)]) }
+            },
+        )
+    };
+    // The slow half runs a patch deeper.
+    let inner = Patch::builder("inner")
+        .hook("start", Schema::any())
+        .intrinsic("slow", Arc::new(Slow { runs: runs.clone() }))
+        .terminal("done", Schema::any())
+        .edge("start", OUT, "slow")
+        .edge("slow", OUT, "done")
+        .build()
+        .unwrap();
+    let patch = Patch::builder("join")
+        .hook("start", Schema::any())
+        .intrinsic("split", split)
+        .intrinsic("quick", once)
+        .subpatch("inner", inner, "start")
+        .wait("wait")
+        .terminal("done", Schema::any())
+        .edge("start", OUT, "split")
+        .edge("split", "quick", "quick")
+        .edge("split", "slow", "inner")
+        .edge("quick", OUT, "wait")
+        .edge("inner", "done", "wait")
+        .edge("wait", OUT, "done")
+        .build()
+        .unwrap();
+
+    let kept = Arc::<Kept>::default();
+    let harness = ivcore::spawn(Some(kept.clone()));
+    let call = harness
+        .call(&patch, "start", json!(null), CallOptions::default())
+        .unwrap();
+    let root = call.root;
+    let mut tree = harness.tree();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        tree.wait_for(|tree| {
+            tree.records
+                .iter()
+                .any(|record| record.state == RecordState::Parked)
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    harness.suspend(root);
+    harness.flush().await;
+    let stopped = call.outcome().await;
+    assert!(
+        matches!(&stopped, CallOutcome::Failed { action, .. } if action == HARNESS),
+        "{stopped:?}"
+    );
+    assert!(harness.tree().borrow().records.is_empty());
+
+    let harness = ivcore::spawn(Some(kept.clone()));
+    let (call, ()) = harness
+        .resume_with(&patch, kept.tree(root), Authority::default(), |_| ())
+        .unwrap();
+    assert_eq!(call.root, root);
+    let outcome = tokio::time::timeout(Duration::from_secs(5), call.outcome())
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome,
+        CallOutcome::Returned {
+            terminal: "done".into(),
+            data: json!({"results": [
+                {"edge": "quick.out", "data": 1},
+                {"edge": "inner.done", "data": 2},
+            ]}),
+        }
+    );
+    assert_eq!(quick.load(Ordering::SeqCst), 1);
+    assert!(runs.load(Ordering::SeqCst) <= 1);
+    harness.flush().await;
+    assert_eq!(kept.tree(root), []);
+}
+
+#[tokio::test]
+async fn test_an_action_that_doesnt_say_how_to_resume_fails() {
+    let wait = intrinsic(
+        Signature::direct(Schema::any(), Schema::any()),
+        |_ctx, _input| std::future::pending(),
+    );
+    let build = |name: &str| {
+        Patch::builder(name)
+            .hook("start", Schema::any())
+            .intrinsic("wait", wait.clone())
+            .terminal("done", Schema::any())
+            .edge("start", OUT, "wait")
+            .edge("wait", OUT, "done")
+            .build()
+            .unwrap()
+    };
+    let patch = build("waiting");
+    let kept = Arc::<Kept>::default();
+    let harness = ivcore::spawn(Some(kept.clone()));
+    let call = harness
+        .call(&patch, "start", json!(null), CallOptions::default())
+        .unwrap();
+    harness.suspend(call.root);
+    harness.flush().await;
+
+    let resume = |patch, stored| harness.resume_with(patch, stored, Authority::default(), |_| ());
+    let stored = kept.tree(call.root);
+    let refused = |patch, stored| resume(patch, stored).map(|_| ()).unwrap_err();
+    assert_eq!(refused(&patch, Vec::new()), ResumeError::Missing);
+    let other = build("other");
+    let mismatched = ResumeError::Mismatched("other".into());
+    assert_eq!(refused(&other, stored.clone()), mismatched);
+    // Cut off from what it was waiting on.
+    let mismatched = ResumeError::Mismatched("waiting".into());
+    assert_eq!(refused(&patch, stored[..1].to_vec()), mismatched);
+
+    let (call, ()) = resume(&patch, stored).unwrap();
+    let expected = CallOutcome::Failed {
+        action: "waiting/wait".to_owned(),
+        error: INTERRUPTED.to_owned(),
+    };
+    assert_eq!(call.outcome().await, expected);
 }

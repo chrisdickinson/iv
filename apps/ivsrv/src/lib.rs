@@ -1,6 +1,7 @@
 //! Loading the harness an image and a runner describe, for the processes that
 //! run one: `ivsrv serve`, and `ivcli`.
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,7 +9,7 @@ use std::time::Duration;
 use anyhow::Context;
 use clap::Args;
 use indexmap::IndexMap;
-use ivagent::server::{self, Host};
+use ivagent::server::{self, Host, WorkStore};
 use ivagent::{
     AgentEvent, ConversationStore, FactoryBinding, Image, MemoryStore, Registry, Runtime, Services,
 };
@@ -70,17 +71,17 @@ impl Source {
     /// Connects to where `runner` keeps conversations and links `image` with
     /// it.
     pub async fn load(&self, image: &Image, runner: RunnerConfig) -> anyhow::Result<Harness> {
-        let (store, tree) = self.stores(&runner).await?;
-        Harness::link(image, runner, store, tree)
+        if self.memory {
+            return Harness::link(image, runner, Arc::new(MemoryStore::default()), None);
+        }
+        let database = self.database(&runner).await?;
+        let (store, tree) = (Arc::new(database.clone()), Arc::new(database.clone()));
+        let mut harness = Harness::link(image, runner, store, Some(tree))?;
+        harness.database = Some(database);
+        Ok(harness)
     }
 
-    async fn stores(
-        &self,
-        runner: &RunnerConfig,
-    ) -> anyhow::Result<(Arc<dyn ConversationStore>, Option<Arc<dyn TreeStore>>)> {
-        if self.memory {
-            return Ok((Arc::new(MemoryStore::default()), None));
-        }
+    async fn database(&self, runner: &RunnerConfig) -> anyhow::Result<PgStore> {
         let url = self
             .database_url
             .as_ref()
@@ -101,8 +102,7 @@ impl Source {
             ),
             None => tracing::info!("another harness is using the database"),
         }
-        let store = Arc::new(store);
-        Ok((store.clone(), Some(store)))
+        Ok(store)
     }
 }
 
@@ -114,6 +114,8 @@ pub struct Harness {
     pub events: broadcast::Sender<AgentEvent>,
     runner: RunnerConfig,
     factories: IndexMap<String, FactoryBinding>,
+    /// Where it keeps everything, if that outlasts the process.
+    database: Option<PgStore>,
 }
 
 impl Harness {
@@ -146,6 +148,7 @@ impl Harness {
             events,
             runner,
             factories,
+            database: None,
         })
     }
 
@@ -177,6 +180,32 @@ impl Harness {
     /// Checks its factories and triggers, and serves it to clients, giving a
     /// detached instance no more time than `limit`.
     pub async fn host(self, limit: Duration) -> anyhow::Result<Arc<Host>> {
+        self.keeping(limit, None).await
+    }
+
+    /// Hosts it as [`Harness::host`] does, at `address`, where the next harness
+    /// can resume its detached instances if there's a database to keep them in.
+    /// Returns it before it's resumed what the last one left.
+    pub async fn host_at(self, address: SocketAddr, limit: Duration) -> anyhow::Result<Arc<Host>> {
+        let work = match &self.database {
+            Some(database) => database.work(&address.to_string()).await?,
+            None => None,
+        };
+        if work.is_none() && self.database.is_some() {
+            tracing::warn!(
+                "another server at {address} is using the database, so detached instances will \
+                 close with this one"
+            );
+        }
+        self.keeping(limit, work.map(|work| Arc::new(work) as Arc<dyn WorkStore>))
+            .await
+    }
+
+    async fn keeping(
+        self,
+        limit: Duration,
+        work: Option<Arc<dyn WorkStore>>,
+    ) -> anyhow::Result<Arc<Host>> {
         self.check().await?;
         let triggers = self.runner.triggers(&self.runtime)?;
         Ok(Host::new(server::Options {
@@ -186,6 +215,7 @@ impl Harness {
             events: self.events,
             triggers,
             limit,
+            work,
         }))
     }
 }

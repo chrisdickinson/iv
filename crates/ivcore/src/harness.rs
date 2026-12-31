@@ -19,8 +19,8 @@ use crate::name::{InstanceId, NodeId, OUT, OutputName, Principal, RecordId, Sess
 use crate::patch::{Edge, NodeKind, Patch};
 use crate::schema::SchemaError;
 use crate::tree::{
-    ActivationRecord, ActivationTree, Frame, RecordState, Removal, StoredRecord, TreeChange,
-    TreeSnapshot, TreeStore,
+    ActivationRecord, ActivationTree, Frame, RecordState, Removal, ResumeError, StoredRecord,
+    TreeChange, TreeSnapshot, TreeStore, rebuild,
 };
 
 /// Who a call is for and by, which everything it starts inherits: patches its
@@ -71,6 +71,10 @@ pub enum CallError {
     Stopped,
 }
 
+/// The action a [`CallOutcome::Failed`] names when the harness stopped running
+/// the call.
+pub const HARNESS: &str = "harness";
+
 /// A call in flight.
 #[derive(Debug)]
 pub struct Call {
@@ -82,7 +86,7 @@ pub struct Call {
 impl Call {
     pub async fn outcome(self) -> CallOutcome {
         self.outcome.await.unwrap_or_else(|_| CallOutcome::Failed {
-            action: "harness".to_owned(),
+            action: HARNESS.to_owned(),
             error: "the harness stopped before the call completed".to_owned(),
         })
     }
@@ -104,16 +108,24 @@ enum Command {
     Cancel {
         record: RecordId,
     },
+    Resume {
+        root: RecordId,
+        records: Vec<ActivationRecord>,
+        reply: oneshot::Sender<CallOutcome>,
+    },
+    Suspend {
+        root: RecordId,
+    },
     Flush {
         reply: oneshot::Sender<()>,
     },
 }
 
 /// What the actor sends the persistence task, in order.
-// Same reasoning as `TreeChange`: short-lived messages, mostly changes.
-#[allow(clippy::large_enum_variant)]
 enum Journal {
-    Change(TreeChange),
+    /// Every change of one command, stored together: a tree cut off between
+    /// them would hold both a record and what replaced it.
+    Changes(Vec<TreeChange>),
     /// Acknowledged once every earlier change has been applied.
     Flush(oneshot::Sender<()>),
 }
@@ -131,6 +143,8 @@ impl std::fmt::Debug for Command {
             Command::Call { root, hook, .. } => write!(f, "Call({root}, {hook})"),
             Command::Completed { record, .. } => write!(f, "Completed({record})"),
             Command::Cancel { record } => write!(f, "Cancel({record})"),
+            Command::Resume { root, .. } => write!(f, "Resume({root})"),
+            Command::Suspend { root } => write!(f, "Suspend({root})"),
             Command::Flush { .. } => f.write_str("Flush"),
         }
     }
@@ -153,6 +167,7 @@ pub fn spawn(store: Option<Arc<dyn TreeStore>>) -> HarnessHandle {
         queue: VecDeque::new(),
         commands: commands.downgrade(),
         journal,
+        changes: Vec::new(),
         snapshot,
         dirty: false,
     };
@@ -219,6 +234,43 @@ impl HarnessHandle {
         let _ = self.commands.send(Command::Cancel { record });
     }
 
+    /// Goes on with a call to `patch` that another harness was running when it
+    /// stopped, from `stored`: its Root Frame and everything under that. Its
+    /// ids stay the same. An action that was executing decides what to do
+    /// about it: see [`Intrinsic::resume`]. `prepare` is as
+    /// [`HarnessHandle::call_with`] has it.
+    pub fn resume_with<T>(
+        &self,
+        patch: &Arc<Patch>,
+        stored: Vec<StoredRecord>,
+        authority: Authority,
+        prepare: impl FnOnce(RecordId) -> T,
+    ) -> Result<(Call, T), ResumeError> {
+        let records = rebuild(patch, stored, authority)?;
+        let root = records
+            .iter()
+            .find(|record| record.parent.is_none())
+            .ok_or(ResumeError::Missing)?
+            .id;
+        let prepared = prepare(root);
+        let (reply, outcome) = oneshot::channel();
+        self.commands
+            .send(Command::Resume {
+                root,
+                records,
+                reply,
+            })
+            .map_err(|_| ResumeError::Stopped)?;
+        Ok((Call { root, outcome }, prepared))
+    }
+
+    /// Stops running the call `root`, leaving its records in the store for
+    /// another harness to resume. Here, it ends as if the harness had stopped.
+    pub fn suspend(&self, root: RecordId) {
+        // A stopped harness has nothing left to suspend.
+        let _ = self.commands.send(Command::Suspend { root });
+    }
+
     /// Waits until every tree transition so far has been persisted. Callers
     /// about to exit use this so the store does not miss the final changes.
     pub async fn flush(&self) {
@@ -241,7 +293,7 @@ async fn persist(store: Arc<dyn TreeStore>, mut journal: mpsc::UnboundedReceiver
     while journal.recv_many(&mut entries, 256).await > 0 {
         for entry in entries.drain(..) {
             match entry {
-                Journal::Change(change) => changes.push(change),
+                Journal::Changes(more) => changes.extend(more),
                 Journal::Flush(reply) => {
                     apply(&*store, &mut changes).await;
                     let _ = reply.send(());
@@ -275,6 +327,8 @@ struct Actor {
     /// Weak, so that the actor stops once every handle and task is gone.
     commands: mpsc::WeakUnboundedSender<Command>,
     journal: Option<mpsc::UnboundedSender<Journal>>,
+    /// What the command being handled changed so far.
+    changes: Vec<TreeChange>,
     snapshot: watch::Sender<TreeSnapshot>,
     dirty: bool,
 }
@@ -315,6 +369,15 @@ impl Actor {
             }
             Command::Completed { record, result } => self.complete(record, result),
             Command::Cancel { record } => self.cancel(record),
+            Command::Resume {
+                root,
+                records,
+                reply,
+            } => {
+                self.callers.insert(root, reply);
+                self.resume(root, records);
+            }
+            Command::Suspend { root } => self.suspend(root),
             Command::Flush { reply } => match &self.journal {
                 Some(journal) => {
                     let _ = journal.send(Journal::Flush(reply));
@@ -327,6 +390,54 @@ impl Actor {
         while let Some(id) = self.queue.pop_front() {
             self.dispatch(id);
         }
+        if let Some(journal) = &self.journal
+            && !self.changes.is_empty()
+        {
+            // The persistence task only stops with the runtime.
+            let _ = journal.send(Journal::Changes(std::mem::take(&mut self.changes)));
+        }
+    }
+
+    /// Takes up the records of call `root`, which are stored already.
+    fn resume(&mut self, root: RecordId, records: Vec<ActivationRecord>) {
+        self.journal(|| TreeChange::Resume { id: root });
+        let mut executing = Vec::new();
+        for mut record in records {
+            record.seq = self.tree.next_seq();
+            if record.state == RecordState::Running {
+                executing.push(record.id);
+            }
+            self.tree.insert(record);
+        }
+        self.dirty = true;
+        for id in executing {
+            let action = self.tree.get(id).and_then(|record| {
+                let Frame::Action { patch, node } = &record.frame else {
+                    return None;
+                };
+                match &patch.node(node)?.kind {
+                    NodeKind::Intrinsic { action, .. } => {
+                        Some((action.clone(), record.input.clone()))
+                    }
+                    _ => None,
+                }
+            });
+            match action {
+                Some((action, input)) => self.spawn(id, action, input, true),
+                None => self.queue.push_back(id),
+            }
+        }
+    }
+
+    /// Forgets call `root` without storing that it's gone.
+    fn suspend(&mut self, root: RecordId) {
+        for record in self.tree.remove_subtree(root) {
+            if let Some(task) = self.tasks.remove(&record.id) {
+                task.abort();
+            }
+            self.dirty = true;
+        }
+        self.callers.remove(&root);
     }
 
     // MARK: Records
@@ -409,10 +520,9 @@ impl Actor {
         }
     }
 
-    fn journal(&self, change: impl FnOnce() -> TreeChange) {
-        if let Some(journal) = &self.journal {
-            // The persistence task only stops with the runtime.
-            let _ = journal.send(Journal::Change(change()));
+    fn journal(&mut self, change: impl FnOnce() -> TreeChange) {
+        if self.journal.is_some() {
+            self.changes.push(change());
         }
     }
 
@@ -453,11 +563,12 @@ impl Actor {
                 self.set_state(id, RecordState::Suspended);
                 self.create(inner, hook, input, id, Vec::new(), None);
             }
-            NodeKind::Intrinsic { action, .. } => self.spawn(id, action.clone(), input),
+            NodeKind::Intrinsic { action, .. } => self.spawn(id, action.clone(), input, false),
         }
     }
 
-    fn spawn(&mut self, id: RecordId, action: Arc<dyn Intrinsic>, input: Value) {
+    /// Executes `action` as `id`'s task, or goes on with it if it's `resumed`.
+    fn spawn(&mut self, id: RecordId, action: Arc<dyn Intrinsic>, input: Value, resumed: bool) {
         let Some(commands) = self.commands.upgrade() else {
             return;
         };
@@ -477,7 +588,12 @@ impl Actor {
             },
         };
         let task = tokio::spawn(async move {
-            let result = AssertUnwindSafe(action.run(ctx, input))
+            let running = if resumed {
+                action.resume(ctx, input)
+            } else {
+                action.run(ctx, input)
+            };
+            let result = AssertUnwindSafe(running)
                 .catch_unwind()
                 .await
                 .unwrap_or_else(|panic| {
