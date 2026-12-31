@@ -378,8 +378,9 @@ patch chat {
 async fn answer(model: &TcpListener) -> TcpStream {
     let (mut socket, _) = model.accept().await.unwrap();
     let mut request = Vec::new();
-    while !request.ends_with(b"}") {
-        socket.read_buf(&mut request).await.unwrap();
+    // The last of the body: every request asks to stream, after all else.
+    while !request.ends_with(br#""stream_options":{"include_usage":true}}"#) {
+        assert_ne!(socket.read_buf(&mut request).await.unwrap(), 0);
     }
     let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
     socket.write_all(head.as_bytes()).await.unwrap();

@@ -422,6 +422,10 @@ Each kind takes its own keys:
 
 API keys come from the environment (`api_key_env`), never from this file.
 
+`bedrock` streams replies where it can, which takes the
+`bedrock:InvokeModelWithResponseStream` permission. Without it, or with a model
+that can't stream what's asked, replies come whole.
+
 ```kdl
 provider main {
     kind "openai"

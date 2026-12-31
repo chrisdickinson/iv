@@ -92,5 +92,5 @@ each message of a conversation, calls ending, and the tree changing. While a
 model writes a message, `iv/delta` carries what it has written of its reasoning
 and its reply, at most every 50ms. That's only for showing meanwhile. The whole
 message always follows in an `iv/message`, unless writing it fails, so a client
-can ignore deltas or miss some. Only `openai` providers stream so far. With the
-others, a message shows when it's whole.
+can ignore deltas or miss some. `openai`, `anthropic` and `bedrock` providers
+stream. With `mistral` and `apple`, a message shows when it's whole.
