@@ -45,6 +45,9 @@ futures = "0.3.34"
 getrandom = "0.4.3"
 # Signs instance ids. Already in the tree through sqlx.
 hmac = "0.13.0"
+# Closes instances at their deadlines, and gives up on servers that go silent,
+# from whichever server is left. It runs on sqlx's pool, and polls.
+graphile_worker = { version = "0.15.0", default-features = false, features = ["driver-sqlx", "runtime-tokio"] }
 # Walks a workspace the way ripgrep does, honoring `.gitignore`, for the fs
 # profile's `search` tool.
 ignore = "0.4.35"

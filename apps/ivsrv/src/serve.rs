@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use clap::Args;
 use ivagent::mcp;
-use ivagent::server::{self, Resumed};
+use ivagent::server::{self, Lost, Resumed};
 use ivsrv::{CLOSING, LIMIT, Source};
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -21,19 +21,27 @@ pub struct Options {
     #[arg(long, value_name = "HOURS", default_value_t = LIMIT.as_secs() / 3600,
           value_parser = clap::value_parser!(u64).range(1..=24 * 365))]
     limit: u64,
-    /// Closes the detached instances the last server here left, instead of
-    /// resuming them.
+    /// The servers to share instances with: those on the same database that name
+    /// the same pool. Any of them answers a client about any of the pool's
+    /// instances, and they go on with those of one that's gone. By default, the
+    /// address this one listens at, for the next server there.
+    #[arg(long, env = "IV_POOL", value_name = "NAME")]
+    pool: Option<String>,
+    /// Closes the instances that no server is running, instead of resuming
+    /// them.
     #[arg(long)]
     fresh: bool,
 }
 
-/// Serves the harness until it's interrupted, then closes its instances, but for
-/// the detached ones, which it leaves for the next server at its address.
+/// Serves the harness until it's interrupted, then leaves its instances to the
+/// other servers of its pool, or the next one at its address. Without a database
+/// it closes them.
 pub async fn run(options: Options) -> anyhow::Result<()> {
     let Options {
         source,
         listen,
         limit,
+        pool,
         fresh,
     } = options;
     // First, so an address that can't be used is known at once.
@@ -42,12 +50,12 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
     let harness = source.load(&image, source.runner()?).await?;
     let limit = Duration::from_secs(limit * 3600);
     let address = listener.local_addr()?;
-    let host = harness.host_at(address, limit).await?;
+    let host = harness.host_at(address, pool, limit).await?;
     let mut interrupted = signal(SignalKind::interrupt())?;
     let mut terminated = signal(SignalKind::terminate())?;
     if fresh {
         let closed = host.discard().await?;
-        eprintln!("closed {closed} detached instances the last server left");
+        eprintln!("closed {closed} instances the last server left");
     } else {
         let Resumed {
             instances,
@@ -55,7 +63,7 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
             failed,
         } = host.resume().await?;
         if instances > 0 {
-            eprintln!("resumed {instances} detached instances, with {calls} running calls");
+            eprintln!("resumed {instances} instances, with {calls} running calls");
         }
         if failed > 0 {
             eprintln!("{failed} calls couldn't go on; attach to their instances to see why");
@@ -67,7 +75,8 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
         mcp::server::PATH
     );
     let served = tokio::select! {
-        served = server::serve(listener, host.clone()) => served,
+        served = server::serve(listener, host.clone()) => served.map_err(Into::into),
+        () = host.lost() => Err(Lost.into()),
         _ = interrupted.recv() => Ok(()),
         _ = terminated.recv() => Ok(()),
     };
@@ -75,5 +84,5 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
     if !host.shutdown(CLOSING).await {
         eprintln!("some instances weren't cleaned up within {CLOSING:?}");
     }
-    Ok(served?)
+    served
 }

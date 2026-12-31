@@ -55,9 +55,8 @@ methods! {
     ReadConversation => "iv/conversations/read" -> Vec<Message>;
 }
 
-/// Names an export instance to the harness holding it, and to the one that
-/// takes over a detached instance after a restart. It's only text: each harness
-/// has an id of its own for the instance.
+/// Names an export instance, whichever server runs it. It's only text: each
+/// harness that does has an id of its own for the instance.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct InstanceRef(String);

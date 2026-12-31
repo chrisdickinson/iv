@@ -1,29 +1,33 @@
-//! Postgres storage for conversations, the Activation Tree, and detached
-//! instances.
+//! Postgres storage for conversations, the Activation Tree, and instances.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::Context;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use ivagent::inbox::SaidId;
 use ivagent::{ConversationStore, Entry, NewConversation, Session};
 use ivcore::{Principal, RecordId, SessionId, SessionKey, TreeChange, TreeStore};
 use ivllm::{ConversationId, ConversationStatus, Message};
 use serde_json::json;
 use sqlx::postgres::PgPoolOptions;
-use sqlx::{PgConnection, PgPool};
+use sqlx::{AssertSqlSafe, PgConnection, PgPool};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
+use work::{KEPT, end_call};
+
 mod work;
 
-pub use work::PgWork;
+pub use work::{PgWork, Place};
 
 #[derive(Clone, Debug)]
 pub struct PgStore {
     pool: PgPool,
     /// The connection that holds this process as using the database.
     presence: Arc<Mutex<Option<PgConnection>>>,
+    /// Which server this process is, if it's one. See [`PgStore::begin`].
+    server: Arc<OnceLock<Uuid>>,
 }
 
 /// The advisory lock every process using the database shares, and one takes
@@ -47,6 +51,7 @@ impl PgStore {
         Ok(Self {
             pool,
             presence: Arc::default(),
+            server: Arc::default(),
         })
     }
 
@@ -90,24 +95,27 @@ impl PgStore {
     }
 
     /// Removes records left by a previous process, logging each as abandoned,
-    /// and returns how many there were. Those of a detached instance's calls
-    /// stay until its time limit, for its server to resume.
+    /// and returns how many there were. Those of the calls clients made stay,
+    /// for a server to go on with, and so do those that servers of earlier
+    /// builds left for theirs.
     async fn abandon_stale_records(&self) -> anyhow::Result<u64> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("delete from detached_instances where expires_at <= now()")
             .execute(&mut *tx)
             .await?;
-        let removed = sqlx::query(
-            "with recursive kept as ( \
+        let removed = sqlx::query(AssertSqlSafe(format!(
+            "{KEPT}, earlier as ( \
                select root as id from detached_calls where outcome is null \
                union all \
-               select r.id from activation_records r join kept on r.parent_id = kept.id \
+               select r.id from activation_records r join earlier on r.parent_id = earlier.id \
              ), gone as ( \
                delete from activation_records r \
-               where not exists (select from kept where kept.id = r.id) returning r.id \
+               where not exists (select from kept where kept.id = r.id) \
+                 and not exists (select from earlier where earlier.id = r.id) \
+               returning r.id \
              ) \
-             insert into activation_events (record_id, kind) select id, 'abandoned' from gone",
-        )
+             insert into activation_events (record_id, kind) select id, 'abandoned' from gone"
+        )))
         .execute(&mut *tx)
         .await?
         .rows_affected();
@@ -239,6 +247,7 @@ impl ConversationStore for PgStore {
         new: NewConversation<'_>,
     ) -> anyhow::Result<ConversationId> {
         let id = ConversationId::generate();
+        let mut tx = self.begin().await?;
         sqlx::query(
             "insert into conversations (id, session_id, agent, record_id, provider, model, status) \
              values ($1, $2, $3, $4, $5, $6, $7)",
@@ -250,8 +259,9 @@ impl ConversationStore for PgStore {
         .bind(new.provider)
         .bind(new.model)
         .bind(ConversationStatus::InProgress)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(id)
     }
 
@@ -283,11 +293,13 @@ impl ConversationStore for PgStore {
     }
 
     async fn hold(&self, conversation: ConversationId, record: RecordId) -> anyhow::Result<()> {
+        let mut tx = self.begin().await?;
         sqlx::query("update conversations set record_id = $2 where id = $1")
             .bind(conversation.as_uuid())
             .bind(record.as_uuid())
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -301,20 +313,22 @@ impl ConversationStore for PgStore {
     }
 
     async fn append(&self, conversation: ConversationId, message: &Message) -> anyhow::Result<()> {
-        let mut tx = self.pool.begin().await?;
-        sqlx::query(
-            "insert into messages (conversation_id, seq, role, body) \
-             select $1, coalesce(max(seq) + 1, 0), $2, $3 \
-             from messages where conversation_id = $1",
-        )
-        .bind(conversation.as_uuid())
-        .bind(message.role())
-        .bind(sqlx::types::Json(message))
-        .execute(&mut *tx)
-        .await
-        .with_context(|| format!("appending to conversation `{conversation}`"))?;
-        sqlx::query("update conversations set updated_at = now() where id = $1")
-            .bind(conversation.as_uuid())
+        let mut tx = self.begin().await?;
+        append(&mut tx, conversation, message).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn hear(
+        &self,
+        conversation: ConversationId,
+        message: &Message,
+        said: SaidId,
+    ) -> anyhow::Result<()> {
+        let mut tx = self.begin().await?;
+        append(&mut tx, conversation, message).await?;
+        sqlx::query("delete from instance_messages where id = $1")
+            .bind(said)
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
@@ -326,13 +340,39 @@ impl ConversationStore for PgStore {
         conversation: ConversationId,
         status: ConversationStatus,
     ) -> anyhow::Result<()> {
+        let mut tx = self.begin().await?;
         sqlx::query("update conversations set status = $2, updated_at = now() where id = $1")
             .bind(conversation.as_uuid())
             .bind(status)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(())
     }
+}
+
+/// Adds a message to the end of a conversation.
+async fn append(
+    connection: &mut PgConnection,
+    conversation: ConversationId,
+    message: &Message,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "insert into messages (conversation_id, seq, role, body) \
+         select $1, coalesce(max(seq) + 1, 0), $2, $3 \
+         from messages where conversation_id = $1",
+    )
+    .bind(conversation.as_uuid())
+    .bind(message.role())
+    .bind(sqlx::types::Json(message))
+    .execute(&mut *connection)
+    .await
+    .with_context(|| format!("appending to conversation `{conversation}`"))?;
+    sqlx::query("update conversations set updated_at = now() where id = $1")
+        .bind(conversation.as_uuid())
+        .execute(connection)
+        .await?;
+    Ok(())
 }
 
 // MARK: Activation Tree
@@ -340,7 +380,7 @@ impl ConversationStore for PgStore {
 #[async_trait]
 impl TreeStore for PgStore {
     async fn apply(&self, changes: &[TreeChange]) -> anyhow::Result<()> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin().await?;
         for change in changes {
             let (record, kind, detail) = match change {
                 TreeChange::Resume { id } => (*id, "resumed", None),
@@ -348,8 +388,8 @@ impl TreeStore for PgStore {
                     sqlx::query(
                         "insert into activation_records \
                          (id, parent_id, patch, node, hook, session_id, caller, input, causes, \
-                          via, state, image, owner, actor) \
-                         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+                          via, state, image, owner, actor, server) \
+                         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
                     )
                     .bind(record.id.as_uuid())
                     .bind(record.parent.map(|parent| parent.as_uuid()))
@@ -371,8 +411,16 @@ impl TreeStore for PgStore {
                     .bind(record.image.map(|image| image.to_string()))
                     .bind(record.owner.as_ref().map(Principal::as_str))
                     .bind(record.actor.as_ref().map(Principal::as_str))
+                    .bind(self.server.get())
                     .execute(&mut *tx)
                     .await?;
+                    if record.parent.is_none() {
+                        // From here on it's gone on with, not started again.
+                        sqlx::query("update instance_calls set started = true where root = $1")
+                            .bind(record.id.as_uuid())
+                            .execute(&mut *tx)
+                            .await?;
+                    }
                     let detail = json!({
                         "parent": record.parent,
                         "patch": record.patch,
@@ -394,7 +442,15 @@ impl TreeStore for PgStore {
                         .await?;
                     (*id, state.as_str(), None)
                 }
-                TreeChange::Remove { id, reason, error } => {
+                TreeChange::Remove {
+                    id,
+                    reason,
+                    error,
+                    outcome,
+                } => {
+                    if let Some(outcome) = outcome {
+                        end_call(&mut tx, id.as_uuid(), outcome).await?;
+                    }
                     sqlx::query("delete from activation_records where id = $1")
                         .bind(id.as_uuid())
                         .execute(&mut *tx)

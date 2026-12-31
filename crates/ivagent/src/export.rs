@@ -94,6 +94,21 @@ impl ExportWorld {
         self.continuing.contains(profile)
     }
 
+    /// Checks that `hook` of profile `profile`'s patch can be called with
+    /// `input`.
+    pub(crate) fn check(
+        &self,
+        profile: &str,
+        hook: &NodeId,
+        input: &Value,
+    ) -> Result<(), ExportError> {
+        let patch = self
+            .profiles
+            .get(profile)
+            .ok_or_else(|| ExportError::UnknownProfile(profile.to_owned()))?;
+        Ok(patch.check(hook, input)?)
+    }
+
     pub(crate) fn agents(&self) -> &Arc<Agents> {
         &self.agents
     }
@@ -320,13 +335,29 @@ impl ExportInstance {
         profile: &str,
         hook: impl Into<NodeId>,
         input: Value,
+        options: CallOptions,
+    ) -> Result<ExportCall, ExportError> {
+        self.call_as(RecordId::generate(), profile, hook, input, options)
+    }
+
+    /// Calls as [`ExportInstance::call`] does, making `root` the Root Frame's
+    /// id, which has to be new.
+    pub(crate) fn call_as(
+        self: &Arc<Self>,
+        root: RecordId,
+        profile: &str,
+        hook: impl Into<NodeId>,
+        input: Value,
         mut options: CallOptions,
     ) -> Result<ExportCall, ExportError> {
         options.authority.owner = self.within.owner.clone();
         options.authority.instance = self.within.instance;
         let (patch, frame) = self.enter(profile)?;
         let hold = |root| self.world.agents.hold(root, frame);
-        let (call, frame) = self.harness.call_with(patch, hook, input, options, hold)?;
+        let calling = self
+            .harness
+            .call_as(root, patch, hook, input, options, hold);
+        let (call, frame) = calling?;
         Ok(self.started(call, frame))
     }
 

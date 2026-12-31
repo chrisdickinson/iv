@@ -23,10 +23,13 @@ tokio.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+chrono.workspace = true
 iv-microvm.workspace = true
 ivscript.workspace = true
+ivstore.workspace = true
 ivtui.workspace = true
 reqwest.workspace = true
+sqlx.workspace = true
 
 [lints]
 workspace = true

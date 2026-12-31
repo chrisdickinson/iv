@@ -38,7 +38,7 @@ use exports::Exports;
 
 pub use client::{Client, Notices};
 pub use host::{Host, Identity, Options, Resumed};
-pub use work::{KeptInstance, Left, WorkStore};
+pub use work::{Lost, MemoryWork, WorkStore};
 
 /// Where a harness serves its clients.
 pub const PATH: &str = "/iv";

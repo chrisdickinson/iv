@@ -11,12 +11,15 @@ publish.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
+graphile_worker.workspace = true
 ivagent.workspace = true
 ivcore = { workspace = true, features = ["sqlx"] }
 ivllm = { workspace = true, features = ["sqlx"] }
+serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
 tokio.workspace = true
+tracing.workspace = true
 uuid.workspace = true
 
 [lints]

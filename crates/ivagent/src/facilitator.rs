@@ -21,6 +21,7 @@ use tokio::time::MissedTickBehavior;
 use crate::Services;
 use crate::agent::AgentError;
 use crate::attach::{AttachFailure, Scope};
+use crate::inbox::Heard;
 use crate::jobs::{self, Jobs, Ran};
 use crate::store::{AgentEvent, NewConversation};
 use crate::world::{World, WorldBinding, WorldSpec};
@@ -429,8 +430,8 @@ impl Facilitator {
         for _ in (spent..).take_while(within) {
             // What arrived while the model worked goes in at the turn
             // boundary.
-            for message in jobs.inbox().drain() {
-                transcript.push(Message::user(message)).await?;
+            for heard in jobs.inbox().drain() {
+                transcript.hear(heard).await?;
             }
             let response = self
                 .complete(transcript, &self.spec.tools, ToolChoice::Auto, None)
@@ -490,8 +491,8 @@ impl Facilitator {
         for job in jobs.running() {
             job.cancel();
         }
-        for message in jobs.inbox().drain() {
-            transcript.push(Message::user(message)).await?;
+        for heard in jobs.inbox().drain() {
+            transcript.hear(heard).await?;
         }
         let max = self
             .max_turns
@@ -913,10 +914,28 @@ impl Transcript<'_> {
     }
 
     async fn push(&mut self, message: Message) -> anyhow::Result<()> {
-        let services = &self.facilitator.services;
-        services.store.append(self.id, &message).await?;
+        let store = &self.facilitator.services.store;
+        store.append(self.id, &message).await?;
+        self.stored(message);
+        Ok(())
+    }
+
+    /// Adds something from the conversation's inbox.
+    async fn hear(&mut self, Heard { text, said }: Heard) -> anyhow::Result<()> {
+        let message = Message::user(text);
+        let Some(said) = said else {
+            return self.push(message).await;
+        };
+        let store = &self.facilitator.services.store;
+        store.hear(self.id, &message, said).await?;
+        self.stored(message);
+        Ok(())
+    }
+
+    /// Adds `message`, which is in the store, and publishes it.
+    fn stored(&mut self, message: Message) {
         // Nobody listening is fine; events are for live display only.
-        let _ = services.events.send(AgentEvent::Message {
+        let _ = self.facilitator.services.events.send(AgentEvent::Message {
             conversation: self.id,
             session: self.session,
             root: self.root,
@@ -925,7 +944,6 @@ impl Transcript<'_> {
             message: message.clone(),
         });
         self.messages.push(message);
-        Ok(())
     }
 
     /// Publishes more of the message being written, which goes `at` bytes into

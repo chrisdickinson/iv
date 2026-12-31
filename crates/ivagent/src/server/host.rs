@@ -1,14 +1,18 @@
-//! The harness's end: holds the export instances clients make, and answers
-//! their requests.
+//! The harness's end: answers clients' requests, and runs the export instances
+//! they make.
+//!
+//! What a client asks for goes to the [`WorkStore`], and a [`Host`] does what's
+//! there for the instances it claims. So a client needn't be connected to the
+//! server that runs its instance, and doesn't notice when another takes over.
 //!
 //! A connection's [`Identity`] is the server's word for who the client is.
 //! A client can use the instances and sessions its owner has, and is told
 //! that any other doesn't exist.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use async_trait::async_trait;
@@ -19,15 +23,16 @@ use ivcore::{
     SessionId, StoredRecord,
 };
 use ivllm::{ConversationId, Delta};
-use serde::Serialize;
 use serde_json::{Value, json};
-use tokio::sync::{broadcast, mpsc, watch};
-use tokio::task::JoinSet;
+use tokio::sync::{Notify, broadcast, mpsc, watch};
+use tokio::task::{AbortHandle, JoinSet};
+use tokio::time::MissedTickBehavior;
+use uuid::Uuid;
 
 use crate::address::Side;
 use crate::export::{ExportCall, ExportInstance, ExportWorld};
 use crate::image::{Capability, Runtime};
-use crate::inbox::Inbox;
+use crate::inbox::{Inbox, SaidId};
 use crate::mcp::RpcError;
 use crate::mint::Keeper;
 use crate::store::{AgentEvent, ConversationStore};
@@ -40,11 +45,9 @@ use super::protocol::{
     Notice, Profile, ReadConversation, ReadSession, ResumeInstance, SayToCall, StartCall, VERSION,
     Welcome,
 };
-use super::work::{KeptInstance, Left, WorkStore};
-
-/// How many calls that ended an instance remembers, for clients that attach
-/// later.
-const ENDED: usize = 32;
+use super::work::{
+    AskedCall, Due, FOLLOWING, KeptInstance, LeftCall, Lost, WorkStore, notification,
+};
 
 /// Who a connection acts for, and who is connected.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,58 +77,87 @@ pub struct Options {
     pub triggers: Vec<Trigger>,
     /// The most time a detached instance gets.
     pub limit: Duration,
-    /// Where detached instances are kept for the harness after this one. With
-    /// none, they close with it.
-    pub work: Option<Arc<dyn WorkStore>>,
-    /// How long an instance that lasts as long as a connection is kept after
-    /// the connection drops, for its client to come back to.
-    pub grace: Duration,
+    /// Where instances are kept, which it may share with other servers.
+    pub work: Arc<dyn WorkStore>,
 }
 
-/// Tells a host's connections apart.
-type ConnectionId = u64;
+/// How often a host looks for what there is to do. What its own clients ask for
+/// it does at once.
+const TICK: Duration = Duration::from_millis(250);
+
+/// How often it says it's running, and claims instances that no server runs.
+pub const BEAT: Duration = Duration::from_secs(2);
+
+/// How often what another server publishes is read, and how much of it goes
+/// together.
+const FOLLOW: Duration = Duration::from_millis(100);
+
+/// How long to wait for the last of what another server published of an
+/// instance that's closed.
+const LAST: Duration = Duration::from_secs(2);
 
 /// A harness, served to clients.
 pub struct Host {
     options: Options,
-    instances: Mutex<IndexMap<InstanceId, Arc<Hosted>>>,
-    /// The next connection's id.
-    next: AtomicU64,
+    held: Mutex<Held>,
+    /// Told that there's something to do.
+    poke: Arc<Notify>,
+    /// Held while doing it.
+    pass: tokio::sync::Mutex<()>,
+    /// Whether it's stopping, and starts nothing more.
+    stopping: AtomicBool,
+    /// Whether other servers have taken its place.
+    lost: watch::Sender<bool>,
 }
 
-/// An export instance a client made.
+/// The instances a host runs.
+#[derive(Default)]
+struct Held {
+    instances: IndexMap<InstanceId, Arc<Hosted>>,
+    /// Those that are closing, which the store still has.
+    closing: HashSet<InstanceRef>,
+}
+
+impl Held {
+    fn named(&self, name: &InstanceRef) -> Option<&Arc<Hosted>> {
+        self.instances.values().find(|hosted| hosted.name == *name)
+    }
+}
+
+/// An export instance a client made, which this harness runs.
 struct Hosted {
     export: Arc<ExportInstance>,
     /// What clients call it: its id, in the harness that made it.
     name: InstanceRef,
-    /// Where it's kept, if it outlasts the harness.
-    work: Option<Arc<dyn WorkStore>>,
     /// Whether the harness is stopping and leaves it to the next one. What
     /// happens to it from then on isn't kept.
     suspended: AtomicBool,
-    created_at: DateTime<Utc>,
-    expires_at: Option<DateTime<Utc>>,
     /// Why it closed, once it has.
     closed: watch::Sender<Option<Closed>>,
     /// How many calls are running.
     running: watch::Sender<usize>,
+    /// The names of what calls made in it that ended with another harness. A
+    /// call that harness left may have been using them.
+    gone: Vec<String>,
     state: Mutex<State>,
 }
 
 #[derive(Default)]
 struct State {
-    /// The connection it lasts as long as, unless it's detached. It changes
-    /// only while the host's instances are locked.
-    holder: Option<ConnectionId>,
-    /// The calls clients made, oldest first.
-    calls: IndexMap<RecordId, CallInfo>,
+    /// Every call it was asked for that this harness has seen to.
+    seen: HashSet<RecordId>,
     /// Told how each call ends.
     attached: Vec<mpsc::UnboundedSender<(RecordId, CallOutcome)>>,
     /// The first conversation of each running Root Frame, which is its
     /// agent's own, hears what the user says.
     inboxes: HashMap<RecordId, Weak<Inbox>>,
-    /// Every conversation that ran in the instance.
+    /// What's gone to those.
+    said: HashSet<SaidId>,
+    /// Every conversation that ran in the instance here.
     conversations: HashSet<ConversationId>,
+    /// Publishes it for other servers' clients, since when one last started to
+    /// follow it.
+    publishing: Option<(DateTime<Utc>, AbortHandle)>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -163,57 +195,38 @@ impl Hosted {
         }
     }
 
-    fn info(&self) -> InstanceInfo {
-        InstanceInfo {
-            instance: self.name.clone(),
-            created_at: self.created_at,
-            expires_at: self.expires_at,
-            running: *self.running.borrow(),
-        }
-    }
-
     /// Records what clients may later ask about in `event`, one of the
-    /// instance's own.
-    fn note(&self, event: &AgentEvent) {
+    /// instance's own. Returns its conversation if that's new.
+    fn note(&self, event: &AgentEvent) -> Option<ConversationId> {
         let mut state = lock(&self.state);
-        match event {
+        let conversation = match event {
             AgentEvent::Inbox {
                 conversation,
                 root,
                 inbox,
                 ..
             } => {
-                state.conversations.insert(*conversation);
                 state.inboxes.retain(|_, inbox| inbox.strong_count() > 0);
                 let inbox = Arc::downgrade(inbox);
                 state.inboxes.entry(*root).or_insert(inbox);
+                conversation
             }
             AgentEvent::Message { conversation, .. }
             | AgentEvent::Delta { conversation, .. }
-            | AgentEvent::Status { conversation, .. } => {
-                state.conversations.insert(*conversation);
-            }
-        }
+            | AgentEvent::Status { conversation, .. } => conversation,
+        };
+        state
+            .conversations
+            .insert(*conversation)
+            .then_some(*conversation)
     }
 
-    /// Returns where it's kept, unless it's been left to the next harness.
-    fn work(&self) -> Option<&Arc<dyn WorkStore>> {
-        self.work
-            .as_ref()
-            .filter(|_| !self.suspended.load(Ordering::SeqCst))
-    }
-
-    /// Adds `call`, which is running, and what waits for its end.
-    fn follow(self: &Arc<Self>, info: CallInfo, call: ExportCall) {
-        let root = info.root;
-        lock(&self.state).calls.insert(root, info);
-        // The instance's, not the connection's, which it may outlive.
-        let hosted = self.clone();
-        tokio::spawn(async move { hosted.end(root, call.outcome().await).await });
+    fn inbox(&self, root: RecordId) -> Option<Arc<Inbox>> {
+        lock(&self.state).inboxes.get(&root)?.upgrade()
     }
 
     /// Records how call `root` ended, and tells every client attached.
-    async fn end(&self, root: RecordId, outcome: CallOutcome) {
+    async fn end(&self, work: &dyn WorkStore, root: RecordId, outcome: CallOutcome) {
         // It may still have ended by itself just before.
         let stopped = match &outcome {
             CallOutcome::Cancelled => true,
@@ -227,34 +240,27 @@ impl Hosted {
         }
         // Before clients hear of it, so they aren't told of another end by the
         // next harness.
-        if let Some(work) = &self.work
-            && let Err(error) = work.end_call(root, &outcome).await
-        {
-            tracing::warn!(%root, "couldn't keep how a call ended: {error:#}");
+        let kept = work.end_call(root, &outcome).await;
+        match kept {
+            Err(error) if error.is::<Lost>() => {}
+            kept => {
+                if let Err(error) = kept {
+                    tracing::warn!(%root, "couldn't keep how a call ended: {error:#}");
+                }
+                self.tell(root, &outcome);
+            }
         }
-        self.tell(root, outcome);
         self.running.send_modify(|running| *running -= 1);
     }
 
-    fn tell(&self, root: RecordId, outcome: CallOutcome) {
-        let mut state = lock(&self.state);
-        if let Some(call) = state.calls.get_mut(&root) {
-            call.outcome = Some(outcome.clone());
-        }
-        let ended = state.calls.values().filter(|c| c.outcome.is_some()).count();
-        let mut excess = ended.saturating_sub(ENDED);
-        state.calls.retain(|_, call| {
-            let forget = excess > 0 && call.outcome.is_some();
-            excess -= usize::from(forget);
-            !forget
-        });
-        state
+    fn tell(&self, root: RecordId, outcome: &CallOutcome) {
+        lock(&self.state)
             .attached
             .retain(|client| client.send((root, outcome.clone())).is_ok());
     }
 
-    /// Closes the instance, once everything made in it is disposed and clients
-    /// have been told how each call ended.
+    /// Ends everything in the instance, once everything made in it is disposed
+    /// and clients have been told how each call ended.
     async fn close(&self, reason: Closed) {
         if !self.suspended.load(Ordering::SeqCst) {
             tracing::info!(instance = %self.name, %reason, "closing an instance");
@@ -262,9 +268,6 @@ impl Hosted {
         self.export.close().await;
         // One that starts from here on is refused.
         let _ = self.running.subscribe().wait_for(|n| *n == 0).await;
-        if !self.suspended.load(Ordering::SeqCst) {
-            self.closed.send_replace(Some(reason));
-        }
     }
 }
 
@@ -295,13 +298,14 @@ impl Host {
         let mut events = options.events.subscribe();
         let host = Arc::new(Self {
             options,
-            instances: Mutex::default(),
-            next: AtomicU64::default(),
+            held: Mutex::default(),
+            poke: Arc::default(),
+            pass: tokio::sync::Mutex::default(),
+            stopping: AtomicBool::new(false),
+            lost: watch::Sender::new(false),
         });
-        if host.options.work.is_some() {
-            let keeper = MadeFor(Arc::downgrade(&host));
-            host.options.runtime.kept_by(Arc::new(keeper));
-        }
+        let keeper = MadeFor(Arc::downgrade(&host));
+        host.options.runtime.kept_by(Arc::new(keeper));
         // Notes conversations whether or not a client is attached.
         let noting = Arc::downgrade(&host);
         tokio::spawn(async move {
@@ -312,9 +316,9 @@ impl Host {
                         let hosted = event
                             .authority()
                             .instance
-                            .and_then(|id| lock(&host.instances).get(&id).cloned());
+                            .and_then(|id| lock(&host.held).instances.get(&id).cloned());
                         if let Some(hosted) = hosted {
-                            hosted.note(&event);
+                            host.note(&hosted, &event).await;
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(missed)) => {
@@ -324,55 +328,205 @@ impl Host {
                 }
             }
         });
+        tokio::spawn(Self::run(Arc::downgrade(&host), host.poke.clone()));
         host
+    }
+
+    /// Does what there is to do, for as long as there's a host.
+    async fn run(host: Weak<Self>, poke: Arc<Notify>) {
+        let start = tokio::time::Instant::now();
+        let mut beats = tokio::time::interval_at(start + BEAT, BEAT);
+        beats.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut ticks = tokio::time::interval(TICK);
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut failing = false;
+        loop {
+            let beat = tokio::select! {
+                _ = beats.tick() => true,
+                _ = ticks.tick() => false,
+                () = poke.notified() => false,
+            };
+            let Some(host) = host.upgrade() else { return };
+            let done = if beat {
+                host.beat().await
+            } else {
+                host.work().await
+            };
+            match done {
+                Ok(()) => failing = false,
+                Err(error) if error.is::<Lost>() => {
+                    if !host.stopping.load(Ordering::SeqCst) {
+                        tracing::error!("{error}");
+                        host.suspend();
+                    }
+                    host.lost.send_replace(true);
+                    return;
+                }
+                // Said once, however long it goes on.
+                Err(error) if !failing => {
+                    tracing::warn!("couldn't reach the instances' store: {error:#}");
+                    failing = true;
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    /// Waits until other servers have taken this one's place, after which it's
+    /// of no more use.
+    pub async fn lost(&self) {
+        // It's never dropped before the host is.
+        let _ = self.lost.subscribe().wait_for(|lost| *lost).await;
+    }
+
+    async fn beat(self: &Arc<Self>) -> anyhow::Result<()> {
+        self.options.work.beat().await?;
+        self.resume().await.map(drop)
+    }
+
+    /// Does what clients have asked of the instances this harness runs.
+    async fn work(self: &Arc<Self>) -> anyhow::Result<()> {
+        let _pass = self.pass.lock().await;
+        if self.stopping.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let Due {
+            closing,
+            calls,
+            said,
+            followed,
+        } = self.options.work.due().await?;
+        for (name, reason) in closing {
+            if let Some(hosted) = self.named(&name) {
+                let host = self.clone();
+                tokio::spawn(async move { host.close(hosted.id(), reason).await });
+            }
+        }
+        for (name, root, cancelled) in calls {
+            let Some(hosted) = self.named(&name) else {
+                continue;
+            };
+            if !lock(&hosted.state).seen.contains(&root) {
+                self.take_up(&hosted, root).await?;
+            } else if cancelled {
+                self.options.harness.cancel(root);
+            }
+        }
+        for said in said {
+            let Some(hosted) = self.named(&said.instance) else {
+                continue;
+            };
+            // Until its agent is listening, it waits in the store.
+            if let Some(inbox) = hosted.inbox(said.root)
+                && lock(&hosted.state).said.insert(said.id)
+            {
+                inbox.say(said.text, Some(said.id));
+            }
+        }
+        self.publish(followed);
+        Ok(())
+    }
+
+    /// Publishes the instances in `followed`, and no others.
+    fn publish(self: &Arc<Self>, followed: Vec<(InstanceRef, DateTime<Utc>)>) {
+        let followed: HashMap<_, _> = followed.into_iter().collect();
+        let hosted: Vec<_> = lock(&self.held).instances.values().cloned().collect();
+        for hosted in hosted {
+            let since = followed.get(&hosted.name).copied();
+            let mut state = lock(&hosted.state);
+            if state.publishing.as_ref().map(|(since, _)| *since) == since {
+                continue;
+            }
+            if let Some((_, publishing)) = state.publishing.take() {
+                publishing.abort();
+            }
+            drop(state);
+            let Some(since) = since else { continue };
+            // As a client that starts again, so it's told what's running.
+            let (sender, mut receiver) = mpsc::channel(256);
+            let notices = Notices::of(self, hosted.clone());
+            tokio::spawn(notices.run(self.clone(), sender));
+            let (work, name) = (self.options.work.clone(), hosted.name.clone());
+            let publishing = tokio::spawn(async move {
+                // Whoever follows it may have missed something before this.
+                let missed = Notice::Missed {
+                    instance: name.clone(),
+                };
+                let mut batch = vec![notification(&missed)];
+                loop {
+                    if let Err(error) = work.publish(&name, batch).await {
+                        tracing::warn!(instance = %name, "couldn't publish: {error:#}");
+                    }
+                    let Some(notice) = receiver.recv().await else {
+                        break;
+                    };
+                    batch = vec![notice];
+                    tokio::time::sleep(FOLLOW).await;
+                    while let Ok(notice) = receiver.try_recv() {
+                        batch.push(notice);
+                    }
+                }
+            });
+            lock(&hosted.state).publishing = Some((since, publishing.abort_handle()));
+        }
+    }
+
+    /// Notes `event`, one of `hosted`'s own.
+    async fn note(&self, hosted: &Hosted, event: &AgentEvent) {
+        if let Some(conversation) = hosted.note(event) {
+            let work = &self.options.work;
+            if let Err(error) = work.keep_conversation(&hosted.name, conversation).await {
+                tracing::warn!(%conversation, "couldn't keep whose a conversation is: {error:#}");
+            }
+        }
+    }
+
+    fn named(&self, name: &InstanceRef) -> Option<Arc<Hosted>> {
+        lock(&self.held).named(name).cloned()
     }
 
     /// Answers a client's requests until it hangs up, then closes the
     /// instances that last as long as it. If the connection drops instead,
-    /// they're kept for [`Options::grace`], in case the client comes back.
+    /// they're kept a while, in case the client comes back.
     pub async fn serve(self: Arc<Self>, identity: Identity, link: Link) {
         let Link {
             sender,
             mut receiver,
             dropped,
         } = link;
-        let holder = self.next.fetch_add(1, Ordering::Relaxed);
+        let id = Uuid::now_v7();
         let mut connection = Connection {
-            id: holder,
+            id,
             host: self.clone(),
             identity,
             sender,
             greeted: false,
-            holds: Vec::new(),
+            holds: false,
             tasks: JoinSet::new(),
         };
         while let Some(message) = receiver.recv().await {
             while connection.tasks.try_join_next().is_some() {}
             connection.receive(message).await;
         }
-        let holds = std::mem::take(&mut connection.holds);
+        let holds = connection.holds;
         // Ends its notices, and whatever was answering it.
         drop(connection);
-        if holds.is_empty() {
+        if !holds {
             return;
         }
-        if dropped.load(Ordering::Acquire) {
-            tracing::info!(grace = ?self.options.grace, "a client's connection dropped");
-            tokio::time::sleep(self.options.grace).await;
+        let dropped = dropped.load(Ordering::Acquire);
+        if dropped {
+            tracing::info!("a client's connection dropped");
         }
-        for id in holds {
-            let hosted = {
-                let mut instances = lock(&self.instances);
-                // Unless the client took it back on another connection.
-                let held = instances
-                    .get(&id)
-                    .is_some_and(|hosted| lock(&hosted.state).holder == Some(holder));
-                held.then(|| instances.shift_remove(&id)).flatten()
-            };
-            if let Some(hosted) = hosted {
-                hosted.close(Closed::Disconnected).await;
+        // Once this server is gone, the others see that the client is too.
+        while !self.stopping.load(Ordering::SeqCst) {
+            match self.options.work.release(id, dropped).await {
+                Ok(()) => break,
+                Err(error) => tracing::warn!("couldn't let go of instances: {error:#}"),
             }
+            tokio::time::sleep(BEAT).await;
         }
+        self.poke.notify_one();
     }
 
     /// Returns `session`'s id as an MCP client of `owner`'s is given it.
@@ -402,160 +556,225 @@ impl Host {
             .filter(|session| session.owner == *owner && session.agent == profile)
             .with_context(|| format!("`{profile}` has no session `{signed}`"))?;
         // Its conversation is taken, so another call would start a new one.
-        let running = lock(&self.instances).values().any(|hosted| {
-            let state = lock(&hosted.state);
-            let mut calls = state.calls.values();
-            calls.any(|call| call.session == Some(session.id) && call.outcome.is_none())
-        });
+        let running = self.options.work.answering(session.id).await?;
         anyhow::ensure!(!running, "session `{signed}` is still answering a call");
         Ok(session.id)
     }
 
     /// Closes instance `id`, unless something else is already.
     async fn close(&self, id: InstanceId, reason: Closed) {
-        let hosted = lock(&self.instances).shift_remove(&id);
-        if let Some(hosted) = hosted {
-            // First, so the next harness doesn't go on with what's ending.
-            if let Some(work) = hosted.work()
-                && let Err(error) = work.forget_instance(&hosted.name).await
-            {
+        let hosted = {
+            let mut held = lock(&self.held);
+            let hosted = held.instances.shift_remove(&id);
+            if let Some(hosted) = &hosted {
+                held.closing.insert(hosted.name.clone());
+            }
+            hosted
+        };
+        let Some(hosted) = hosted else { return };
+        hosted.close(reason).await;
+        if !hosted.suspended.load(Ordering::SeqCst) {
+            // So nothing is stored of it once it's forgotten.
+            self.options.harness.flush().await;
+            if let Err(error) = self.options.work.forget(&hosted.name).await {
                 tracing::warn!(instance = %hosted.name, "couldn't forget an instance: {error:#}");
             }
-            hosted.close(reason).await;
+            hosted.closed.send_replace(Some(reason));
         }
+        lock(&self.held).closing.remove(&hosted.name);
     }
 
-    /// Goes on with what the last harness left in the store: each detached
-    /// instance until its time limit, and the calls running in it. Clients use
-    /// the same names for them. A call that can't go on ends, saying why.
+    /// Claims the instances that no server runs and that fall to this one, and
+    /// goes on with the calls that were running in them. Clients use the same
+    /// names for them. A call that can't go on ends, saying why.
     ///
-    /// Call it before serving clients.
+    /// It's done now and then anyway. Calling it first says what the last
+    /// server left.
     pub async fn resume(self: &Arc<Self>) -> anyhow::Result<Resumed> {
+        let _pass = self.pass.lock().await;
         let mut resumed = Resumed::default();
-        let Some(work) = &self.options.work else {
+        if self.stopping.load(Ordering::SeqCst) {
             return Ok(resumed);
-        };
-        for left in work.left().await? {
-            let expired = left.instance.expires_at <= Utc::now();
-            if expired {
-                self.drop_left(&**work, left).await?;
-                continue;
-            }
-            let Left {
-                instance,
-                calls,
-                made,
-            } = left;
-            let hosted = self.host(
-                Some(&instance),
-                instance.owner.clone(),
-                Some(instance.expires_at),
-            )?;
-            resumed.instances += 1;
-            for (mut info, records) in calls {
-                if info.outcome.is_some() {
-                    lock(&hosted.state).calls.insert(info.root, info);
+        }
+        let work = &self.options.work;
+        for kept in work.claim().await? {
+            let name = &kept.instance;
+            {
+                let held = lock(&self.held);
+                if held.closing.contains(name) || held.named(name).is_some() {
                     continue;
                 }
-                match Self::go_on(&hosted, &info, records, &made) {
-                    Ok(call) => {
-                        tracing::info!(root = %info.root, profile = info.profile, "resumed a call");
-                        resumed.calls += 1;
-                        hosted.running.send_modify(|running| *running += 1);
-                        hosted.follow(info, call);
-                    }
-                    Err(error) => {
-                        tracing::warn!(root = %info.root, "couldn't resume a call: {error:#}");
-                        resumed.failed += 1;
-                        let outcome = CallOutcome::Failed {
-                            action: "restart".to_owned(),
-                            error: format!(
-                                "the harness restarted, and the call can't go on: {error:#}"
-                            ),
-                        };
-                        work.abandon_call(info.root, &outcome).await?;
-                        info.outcome = Some(outcome);
-                        lock(&hosted.state).calls.insert(info.root, info);
-                    }
+            }
+            if kept.closing.is_some() {
+                // Another server was closing it.
+                work.forget(name).await?;
+                continue;
+            }
+            let gone = work.made(name).await?;
+            let made = !gone.is_empty();
+            let hosted = self.host(Some(name), kept.owner.clone(), gone)?;
+            tracing::info!(instance = %name, "took over an instance");
+            resumed.instances += 1;
+            for call in work.calls(name).await? {
+                if call.outcome.is_some() {
+                    continue;
+                }
+                match self.take_up(&hosted, call.root).await? {
+                    TakenUp::Resumed => resumed.calls += 1,
+                    TakenUp::Failed => resumed.failed += 1,
+                    TakenUp::Other => {}
                 }
             }
             // Only now, so stopping before this fails those calls again.
-            work.forget_all_made(&instance.instance).await?;
+            if made {
+                work.forget_all_made(name).await?;
+            }
         }
         Ok(resumed)
+    }
+
+    /// Starts call `root` in `hosted`, or goes on with it if another harness
+    /// did.
+    async fn take_up(&self, hosted: &Arc<Hosted>, root: RecordId) -> anyhow::Result<TakenUp> {
+        let work = &self.options.work;
+        let Some(left) = work.call(root).await? else {
+            return Ok(TakenUp::Other);
+        };
+        lock(&hosted.state).seen.insert(root);
+        let LeftCall {
+            asked,
+            cancelled,
+            records,
+        } = left;
+        if asked.info.outcome.is_some() {
+            return Ok(TakenUp::Other);
+        }
+        let started = records.is_some();
+        // Counted first, so closing the instance waits for it if it starts.
+        hosted.running.send_modify(|running| *running += 1);
+        let call = match records {
+            _ if cancelled => None,
+            Some(records) => Some(Self::go_on(hosted, &asked.info, records)),
+            None => Some(Self::start(hosted, asked)),
+        };
+        let outcome = match call {
+            Some(Ok(call)) => {
+                // The instance's, not a connection's, which it may outlive.
+                let (hosted, work) = (hosted.clone(), work.clone());
+                tokio::spawn(async move {
+                    let outcome = call.outcome().await;
+                    hosted.end(&*work, root, outcome).await;
+                });
+                return Ok(match started {
+                    true => TakenUp::Resumed,
+                    false => TakenUp::Other,
+                });
+            }
+            Some(Err(error)) => {
+                tracing::warn!(%root, "couldn't take up a call: {error:#}");
+                let (action, why) = match started {
+                    true => (
+                        "restart",
+                        "its server is gone, and the call can't go on on another",
+                    ),
+                    false => ("start", "the call couldn't start"),
+                };
+                CallOutcome::Failed {
+                    action: action.to_owned(),
+                    error: format!("{why}: {error:#}"),
+                }
+            }
+            None => CallOutcome::Cancelled,
+        };
+        let abandoned = work.abandon_call(root, &outcome).await;
+        hosted.running.send_modify(|running| *running -= 1);
+        abandoned?;
+        hosted.tell(root, &outcome);
+        Ok(match outcome {
+            CallOutcome::Cancelled => TakenUp::Other,
+            _ => TakenUp::Failed,
+        })
+    }
+
+    fn start(hosted: &Hosted, asked: AskedCall) -> anyhow::Result<ExportCall> {
+        let AskedCall {
+            info,
+            hook,
+            input,
+            caller,
+            actor,
+        } = asked;
+        let callee = hosted.callee(info.side).context(NO_PATCHES)?;
+        let options = CallOptions {
+            session: info.session,
+            caller,
+            authority: Authority {
+                owner: hosted.export.owner().clone(),
+                actor,
+                instance: Some(hosted.id()),
+            },
+        };
+        Ok(callee.call_as(info.root, &info.profile, hook, input, options)?)
     }
 
     fn go_on(
         hosted: &Hosted,
         info: &CallInfo,
         records: Vec<StoredRecord>,
-        made: &[String],
     ) -> anyhow::Result<ExportCall> {
         // It would find an empty one in its place.
         anyhow::ensure!(
-            made.is_empty(),
-            "it may have been using {}, which ended with the last one",
-            made.iter()
+            hosted.gone.is_empty(),
+            "it may have been using {}, which ended with that server",
+            hosted
+                .gone
+                .iter()
                 .map(|name| format!("instance `{name}`"))
                 .collect::<Vec<_>>()
                 .join(", ")
         );
-        let callee = hosted
-            .callee(info.side)
-            .ok_or_else(|| anyhow::anyhow!("the runner no longer declares patches"))?;
+        let callee = hosted.callee(info.side).context(NO_PATCHES)?;
         let actor = records.iter().find_map(|record| record.actor.clone());
         Ok(callee.resume(&info.profile, records, actor.unwrap_or_default())?)
     }
 
-    /// Closes what the last harness left in the store, rather than going on
-    /// with it, returning how many instances there were.
+    /// Closes what the last server here left, rather than going on with it,
+    /// returning how many instances there were.
     pub async fn discard(&self) -> anyhow::Result<usize> {
-        let Some(work) = &self.options.work else {
-            return Ok(0);
-        };
-        let left = work.left().await?;
-        let count = left.len();
-        for left in left {
-            self.drop_left(&**work, left).await?;
-        }
-        Ok(count)
+        self.options.work.discard().await
     }
 
-    async fn drop_left(&self, work: &dyn WorkStore, left: Left) -> anyhow::Result<()> {
-        for (call, _) in &left.calls {
-            if call.outcome.is_none() {
-                work.abandon_call(call.root, &CallOutcome::Cancelled)
-                    .await?;
-            }
-        }
-        work.forget_instance(&left.instance.instance).await
-    }
-
-    /// Stops what runs in the detached instances that are kept, leaving it as
-    /// it is for the next harness.
+    /// Stops what runs in the instances, leaving it as it is for the next
+    /// harness.
     fn suspend(&self) {
-        for hosted in lock(&self.instances).values() {
-            if hosted.work.is_none() || hosted.suspended.swap(true, Ordering::SeqCst) {
+        self.stopping.store(true, Ordering::SeqCst);
+        for hosted in lock(&self.held).instances.values() {
+            if hosted.suspended.swap(true, Ordering::SeqCst) {
                 continue;
             }
-            tracing::info!(instance = %hosted.name, "leaving an instance to the next harness");
-            for call in lock(&hosted.state).calls.values() {
-                if call.outcome.is_none() {
-                    self.options.harness.suspend(call.root);
-                }
+            tracing::info!(instance = %hosted.name, "leaving an instance to another server");
+            for root in &lock(&hosted.state).seen {
+                self.options.harness.suspend(*root);
             }
         }
     }
 
-    /// Closes every instance but the detached ones that are kept, which the next
-    /// harness goes on with, waits until everything made in them all is
-    /// disposed, and saves what's left to save. Cleaning up may call patches
-    /// (a lifecycle's `dispose`), so it waits no longer than `patience`,
-    /// returning whether that was enough.
+    /// Stops running every instance, leaving them to the other servers, or to
+    /// the next one. If the store doesn't outlast this one, it closes them.
+    ///
+    /// Waits until everything made in them is disposed, and saves what's left
+    /// to save. Cleaning up may call patches (a lifecycle's `dispose`), so it
+    /// waits no longer than `patience`, returning whether that was enough.
     pub async fn shutdown(&self, patience: Duration) -> bool {
-        self.suspend();
+        self.stopping.store(true, Ordering::SeqCst);
+        // What it's doing now is the last.
+        drop(self.pass.lock().await);
+        let work = &self.options.work;
+        if work.outlasts() {
+            self.suspend();
+        }
         let closing = async {
-            let ids: Vec<InstanceId> = lock(&self.instances).keys().copied().collect();
+            let ids: Vec<InstanceId> = lock(&self.held).instances.keys().copied().collect();
             let closing = ids.into_iter().map(|id| self.close(id, Closed::Shutdown));
             futures::future::join_all(closing).await;
             // Including those already closing.
@@ -563,87 +782,89 @@ impl Host {
         };
         let clean = tokio::time::timeout(patience, closing).await.is_ok();
         self.options.harness.flush().await;
+        // Last, as nothing can be stored after it.
+        if let Err(error) = work.leave().await {
+            tracing::warn!("couldn't leave instances to another server: {error:#}");
+        }
         clean
     }
 
+    /// Makes an instance for a client on the connection `holder`.
     async fn create(
         self: &Arc<Self>,
         owner: Principal,
         lifetime: Lifetime,
-    ) -> anyhow::Result<Arc<Hosted>> {
-        let limit = &self.options.limit;
+        holder: Uuid,
+    ) -> Result<KeptInstance, RpcError> {
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err(invalid(STOPPING));
+        }
+        let limit = self.options.limit;
         let limit = match lifetime {
             Lifetime::Connection => None,
             Lifetime::Detached { seconds } => {
-                Some(seconds.map_or(*limit, |asked| Duration::from_secs(asked).min(*limit)))
+                Some(seconds.map_or(limit, |asked| Duration::from_secs(asked).min(limit)))
             }
         };
-        let expires_at = limit
-            .map(|limit| anyhow::Ok(Utc::now() + chrono::TimeDelta::from_std(limit)?))
-            .transpose()?;
-        let hosted = self.host(None, owner, expires_at)?;
-        if let (Some(work), Some(expires_at)) = (hosted.work(), expires_at) {
-            let kept = KeptInstance {
-                instance: hosted.name.clone(),
-                owner: hosted.export.owner().clone(),
-                created_at: hosted.created_at,
-                expires_at,
-            };
-            if let Err(error) = work.keep_instance(&kept).await {
-                self.close(hosted.id(), Closed::Asked).await;
-                return Err(error.context("keeping the instance"));
-            }
+        let limit = limit.map(chrono::TimeDelta::from_std).transpose();
+        let created_at = Utc::now();
+        let expires_at = limit.map_err(failed)?.map(|limit| created_at + limit);
+        let hosted = self.host(None, owner, Vec::new()).map_err(failed)?;
+        let kept = KeptInstance {
+            instance: hosted.name.clone(),
+            owner: hosted.export.owner().clone(),
+            created_at,
+            expires_at,
+            running: 0,
+            closing: None,
+        };
+        if let Err(error) = self.options.work.keep(&kept, holder).await {
+            self.close(hosted.id(), Closed::Asked).await;
+            return Err(failed(error.context("keeping the instance")));
         }
         tracing::info!(instance = %hosted.name, owner = %hosted.export.owner(), ?lifetime, "made an instance");
-        Ok(hosted)
+        Ok(kept)
     }
 
-    /// Holds a new instance until `expires_at`, if it's detached: in place of
-    /// `kept`, if the last harness left that.
+    /// Runs a new instance for `owner`: in place of `kept`, if that's one
+    /// another harness ran, whose calls had made what's `gone`.
     fn host(
-        self: &Arc<Self>,
-        kept: Option<&KeptInstance>,
+        &self,
+        kept: Option<&InstanceRef>,
         owner: Principal,
-        expires_at: Option<DateTime<Utc>>,
+        gone: Vec<String>,
     ) -> anyhow::Result<Arc<Hosted>> {
         let Options {
-            runtime,
-            harness,
-            work,
-            ..
+            runtime, harness, ..
         } = &self.options;
         let export = runtime.instantiate_minting(harness, owner)?;
         let hosted = Arc::new(Hosted {
-            name: kept.map_or_else(|| export.id().into(), |kept| kept.instance.clone()),
-            work: work.clone().filter(|_| expires_at.is_some()),
+            name: kept.map_or_else(|| export.id().into(), InstanceRef::clone),
             suspended: AtomicBool::new(false),
             export,
-            created_at: kept.map_or_else(Utc::now, |kept| kept.created_at),
-            expires_at,
             closed: watch::Sender::new(None),
             running: watch::Sender::new(0),
+            gone,
             state: Mutex::default(),
         });
-        let id = hosted.id();
-        if let Some(expires_at) = expires_at {
-            let limit = (expires_at - Utc::now()).to_std().unwrap_or_default();
-            let mut closed = hosted.closed.subscribe();
-            let host = Arc::downgrade(self);
-            tokio::spawn(async move {
-                tokio::select! {
-                    () = tokio::time::sleep(limit) => {
-                        if let Some(host) = host.upgrade() {
-                            host.close(id, Closed::Expired).await;
-                        }
-                    }
-                    // Closed first.
-                    _ = closed.changed() => {}
-                }
-            });
-        }
-        lock(&self.instances).insert(id, hosted.clone());
+        let mut held = lock(&self.held);
+        held.instances.insert(hosted.id(), hosted.clone());
         Ok(hosted)
     }
+}
+
+const NO_PATCHES: &str = "the runner declares no patches";
+
+const STOPPING: &str = "the harness is shutting down";
+
+/// What became of a call a host took up.
+enum TakenUp {
+    /// It goes on from where another harness left it.
+    Resumed,
+    /// It couldn't.
+    Failed,
+    /// It's new, or was over.
+    Other,
 }
 
 /// What a harness went on with.
@@ -655,15 +876,16 @@ pub struct Resumed {
     pub failed: usize,
 }
 
-/// Keeps which instances were made for the ones a host keeps.
+/// Keeps which instances were made for the ones a host runs.
 struct MadeFor(Weak<Host>);
 
 impl MadeFor {
-    /// Returns the instance `within`, and where it's kept, if it is.
-    fn kept(&self, within: InstanceId) -> Option<(Arc<Hosted>, Arc<dyn WorkStore>)> {
-        let hosted = lock(&self.0.upgrade()?.instances).get(&within).cloned()?;
-        let work = hosted.work()?.clone();
-        Some((hosted, work))
+    /// Returns the instance `within`, unless it's been left to the next harness.
+    fn kept(&self, within: InstanceId) -> Option<(Arc<Host>, Arc<Hosted>)> {
+        let host = self.0.upgrade()?;
+        let hosted = lock(&host.held).instances.get(&within).cloned()?;
+        let suspended = hosted.suspended.load(Ordering::SeqCst);
+        (!suspended).then_some((host, hosted))
     }
 }
 
@@ -671,14 +893,14 @@ impl MadeFor {
 impl Keeper for MadeFor {
     async fn made(&self, within: InstanceId, id: InstanceId, name: &str) -> anyhow::Result<()> {
         match self.kept(within) {
-            Some((hosted, work)) => work.keep_made(&hosted.name, id, name).await,
+            Some((host, hosted)) => host.options.work.keep_made(&hosted.name, id, name).await,
             None => Ok(()),
         }
     }
 
     async fn disposed(&self, within: InstanceId, id: InstanceId) {
-        if let Some((_, work)) = self.kept(within)
-            && let Err(error) = work.forget_made(id).await
+        if let Some((host, _)) = self.kept(within)
+            && let Err(error) = host.options.work.forget_made(id).await
         {
             tracing::warn!(%id, "couldn't forget a disposed instance: {error:#}");
         }
@@ -687,14 +909,13 @@ impl Keeper for MadeFor {
 
 /// A client's connection.
 struct Connection {
-    id: ConnectionId,
+    id: Uuid,
     host: Arc<Host>,
     identity: Identity,
     sender: mpsc::Sender<Value>,
     greeted: bool,
-    /// The instances that close when it does, unless another connection has
-    /// taken them since.
-    holds: Vec<InstanceId>,
+    /// Whether an instance may last as long as it.
+    holds: bool,
     /// Sends notices, and answers what takes a while. Dropping it ends them.
     tasks: JoinSet<()>,
 }
@@ -715,16 +936,12 @@ impl Connection {
             .map(Value::take)
             .unwrap_or_else(|| json!({}));
         if method == CloseInstance::NAME && self.greeted {
-            let closing = read::<CloseInstance>(params)
-                .and_then(|params| self.hosted(&params.instance))
-                .map(|hosted| hosted.id());
-            match closing {
-                Ok(instance) => {
-                    let (host, sender) = (self.host.clone(), self.sender.clone());
-                    // Not one of the connection's: closing goes on without it.
-                    tokio::spawn(async move {
-                        host.close(instance, Closed::Asked).await;
-                        let _ = sender.send(response(id, Ok(Value::Null))).await;
+            match self.close(params).await {
+                Ok(closing) => {
+                    let sender = self.sender.clone();
+                    self.tasks.spawn(async move {
+                        let result = closing.await.map(|()| Value::Null);
+                        let _ = sender.send(response(id, result)).await;
                     });
                 }
                 Err(error) => {
@@ -738,16 +955,47 @@ impl Connection {
         let mut notices = None;
         let result = self.answer(&method, params, &mut notices).await;
         let _ = self.sender.send(response(id, result)).await;
-        if let Some(notices) = notices {
-            self.tasks.spawn(notices.run(self.sender.clone()));
+        let (host, sender) = (self.host.clone(), self.sender.clone());
+        match notices {
+            Some(Attachment::Here(notices)) => {
+                self.tasks.spawn(notices.run(host, sender));
+            }
+            Some(Attachment::Elsewhere(following)) => {
+                self.tasks.spawn(following.run(host, sender));
+            }
+            None => {}
         }
+    }
+
+    /// Asks for an instance to be closed, returning what waits until it is.
+    async fn close(
+        &self,
+        params: Value,
+    ) -> Result<impl Future<Output = Result<(), RpcError>> + use<>, RpcError> {
+        let CloseInstance { instance } = read(params)?;
+        self.find(&instance).await?;
+        let work = self.host.options.work.clone();
+        work.close(&instance, Closed::Asked).await.map_err(failed)?;
+        self.host.poke.notify_one();
+        Ok(async move {
+            // There's nothing to read after the end.
+            while !work
+                .published(&instance, i64::MAX)
+                .await
+                .map_err(failed)?
+                .gone
+            {
+                tokio::time::sleep(FOLLOW / 5).await;
+            }
+            Ok(())
+        })
     }
 
     async fn answer(
         &mut self,
         method: &str,
         params: Value,
-        notices: &mut Option<Notices>,
+        notices: &mut Option<Attachment>,
     ) -> Result<Value, RpcError> {
         if method == Hello::NAME {
             return reply::<Hello>(self.hello(read(params)?)?);
@@ -759,48 +1007,48 @@ impl Connection {
             });
         }
         let host = self.host.clone();
-        let store = &host.options.store;
+        let Options { store, work, .. } = &host.options;
         let owner = self.identity.owner.clone();
         match method {
             CreateInstance::NAME => {
                 let CreateInstance { lifetime } = read(params)?;
-                let hosted = host.create(owner, lifetime).await.map_err(failed)?;
-                if lifetime == Lifetime::Connection {
-                    lock(&hosted.state).holder = Some(self.id);
-                    self.holds.push(hosted.id());
-                }
-                reply::<CreateInstance>(self.attach(hosted, notices))
+                self.holds |= lifetime == Lifetime::Connection;
+                let kept = host.create(owner, lifetime, self.id).await?;
+                reply::<CreateInstance>(self.attach(kept, notices).await?)
             }
             AttachInstance::NAME => {
                 let AttachInstance { instance } = read(params)?;
-                let hosted = self.hosted(&instance)?;
-                reply::<AttachInstance>(self.attach(hosted, notices))
+                let kept = self.find(&instance).await?;
+                reply::<AttachInstance>(self.attach(kept, notices).await?)
             }
             ResumeInstance::NAME => {
                 let ResumeInstance { instance } = read(params)?;
-                let hosted = self.take(&instance)?;
-                reply::<ResumeInstance>(self.attach(hosted, notices))
+                let kept = self.find(&instance).await?;
+                self.holds = true;
+                if !work.hold(&instance, self.id).await.map_err(failed)? {
+                    return Err(no_instance(&instance));
+                }
+                reply::<ResumeInstance>(self.attach(kept, notices).await?)
             }
             ListInstances::NAME => {
-                let instances = lock(&host.instances);
-                let own = instances.values().filter(|h| *h.export.owner() == owner);
-                reply::<ListInstances>(own.map(|hosted| hosted.info()).collect())
+                let own = work.instances(&owner).await.map_err(failed)?;
+                reply::<ListInstances>(own.into_iter().map(InstanceInfo::from).collect())
             }
             StartCall::NAME => {
                 let params: StartCall = read(params)?;
-                let hosted = self.hosted(&params.instance)?;
+                self.find(&params.instance).await?;
                 if let Some(session) = params.session {
                     self.check(session).await?;
                 }
-                reply::<StartCall>(self.call(&hosted, params).await?)
+                reply::<StartCall>(self.call(params).await?)
             }
             CancelCall::NAME => {
                 let CancelCall { instance, root } = read(params)?;
-                let hosted = self.hosted(&instance)?;
-                if !lock(&hosted.state).calls.contains_key(&root) {
+                self.find(&instance).await?;
+                if !work.cancel(&instance, root).await.map_err(failed)? {
                     return Err(invalid(format!("no call `{root}`")));
                 }
-                host.options.harness.cancel(root);
+                host.poke.notify_one();
                 reply::<CancelCall>(())
             }
             SayToCall::NAME => {
@@ -809,13 +1057,13 @@ impl Connection {
                     root,
                     text,
                 } = read(params)?;
-                let hosted = self.hosted(&instance)?;
-                let inbox = lock(&hosted.state).inboxes.get(&root).cloned();
-                let inbox = inbox.and_then(|inbox| inbox.upgrade());
-                if let Some(inbox) = &inbox {
-                    inbox.say(text);
-                }
-                reply::<SayToCall>(inbox.is_some())
+                self.find(&instance).await?;
+                // Another server would know whether its agent is listening.
+                let hosted = host.named(&instance);
+                let listening = hosted.is_none_or(|hosted| hosted.inbox(root).is_some());
+                let said = listening && work.say(&instance, root, &text).await.map_err(failed)?;
+                host.poke.notify_one();
+                reply::<SayToCall>(said)
             }
             CreateSession::NAME => {
                 let CreateSession { profile, title } = read(params)?;
@@ -835,8 +1083,13 @@ impl Connection {
                     instance,
                     conversation,
                 } = read(params)?;
-                let hosted = self.hosted(&instance)?;
-                if !lock(&hosted.state).conversations.contains(&conversation) {
+                self.find(&instance).await?;
+                let here = host.named(&instance).is_some_and(|hosted| {
+                    let state = lock(&hosted.state);
+                    state.conversations.contains(&conversation)
+                });
+                let ran = work.has_conversation(&instance, conversation);
+                if !here && !ran.await.map_err(failed)? {
                     return Err(invalid(format!("no conversation `{conversation}`")));
                 }
                 reply::<ReadConversation>(store.messages(conversation).await.map_err(failed)?)
@@ -873,35 +1126,12 @@ impl Connection {
         })
     }
 
-    /// Returns the owner's instance `instance`.
-    fn hosted(&self, instance: &InstanceRef) -> Result<Arc<Hosted>, RpcError> {
-        self.find(&lock(&self.host.instances), instance)
-    }
-
-    /// Returns the owner's instance `instance`, which lasts as long as this
-    /// connection from now on if it lasted as long as another.
-    fn take(&mut self, instance: &InstanceRef) -> Result<Arc<Hosted>, RpcError> {
-        // Locked throughout, so it isn't closed for want of the other.
-        let instances = lock(&self.host.instances);
-        let hosted = self.find(&instances, instance)?;
-        if let Some(holder) = &mut lock(&hosted.state).holder {
-            *holder = self.id;
-            self.holds.push(hosted.id());
-        }
-        Ok(hosted)
-    }
-
-    fn find(
-        &self,
-        instances: &IndexMap<InstanceId, Arc<Hosted>>,
-        instance: &InstanceRef,
-    ) -> Result<Arc<Hosted>, RpcError> {
-        instances
-            .values()
-            .find(|hosted| hosted.name == *instance)
-            .cloned()
-            .filter(|hosted| *hosted.export.owner() == self.identity.owner)
-            .ok_or_else(|| invalid(format!("no instance `{instance}`")))
+    /// Returns the owner's instance `instance`, whichever server runs it.
+    async fn find(&self, instance: &InstanceRef) -> Result<KeptInstance, RpcError> {
+        let kept = self.host.options.work.instance(instance).await;
+        kept.map_err(failed)?
+            .filter(|kept| kept.owner == self.identity.owner)
+            .ok_or_else(|| no_instance(instance))
     }
 
     /// Fails unless `session` is the owner's.
@@ -913,77 +1143,93 @@ impl Connection {
         }
     }
 
-    /// Attaches the client to `hosted`, setting `notices` to what sends it
+    /// Attaches the client to an instance, setting `notices` to what sends it
     /// everything that happens from now on.
-    fn attach(&self, hosted: Arc<Hosted>, notices: &mut Option<Notices>) -> Attached {
+    async fn attach(
+        &self,
+        kept: KeptInstance,
+        notices: &mut Option<Attachment>,
+    ) -> Result<Attached, RpcError> {
+        let host = &self.host;
+        let work = &host.options.work;
+        let name = kept.instance.clone();
         // Subscribed first, so nothing falls between them and the answer.
-        let events = self.host.options.events.subscribe();
-        let (sender, ended) = mpsc::unbounded_channel();
-        let calls = {
-            let mut state = lock(&hosted.state);
-            state.attached.push(sender);
-            state.calls.values().cloned().collect()
+        let mut attachment = match host.named(&name) {
+            Some(hosted) => Attachment::Here(Notices::of(host, hosted)),
+            None => Attachment::Elsewhere(Following {
+                after: work.follow(&name, true).await.map_err(failed)?,
+                instance: name.clone(),
+                told: HashSet::new(),
+            }),
         };
-        let info = hosted.info();
-        *notices = Some(Notices {
-            closed: hosted.closed.subscribe(),
-            tree: self.host.options.harness.tree(),
-            hosted,
-            events,
-            ended,
-        });
-        Attached { info, calls }
+        let calls = work.calls(&name).await.map_err(failed)?;
+        let ended = calls.iter().filter(|call| call.outcome.is_some());
+        let told = match &mut attachment {
+            Attachment::Here(notices) => &mut notices.told,
+            Attachment::Elsewhere(following) => &mut following.told,
+        };
+        told.extend(ended.map(|call| call.root));
+        *notices = Some(attachment);
+        let running = calls.iter().filter(|call| call.outcome.is_none()).count();
+        let info = InstanceInfo {
+            running,
+            ..kept.into()
+        };
+        Ok(Attached { info, calls })
     }
 
-    async fn call(&self, hosted: &Arc<Hosted>, params: StartCall) -> Result<RecordId, RpcError> {
+    /// Asks for a call, once it's known that it can start.
+    async fn call(&self, params: StartCall) -> Result<RecordId, RpcError> {
         let StartCall {
+            instance,
             side,
             profile,
             hook,
             input,
             session,
             caller,
-            ..
         } = params;
-        if hosted.suspended.load(Ordering::SeqCst) {
-            return Err(invalid("the harness is shutting down"));
+        if self.host.stopping.load(Ordering::SeqCst) {
+            return Err(invalid(STOPPING));
         }
-        let callee = hosted.callee(side);
-        let callee = callee.ok_or_else(|| invalid("the runner declares no patches"))?;
-        let options = CallOptions {
-            session,
-            caller,
-            authority: Authority {
-                owner: self.identity.owner.clone(),
-                actor: self.identity.actor.clone(),
-                instance: Some(hosted.id()),
+        let Options { runtime, work, .. } = &self.host.options;
+        let world = runtime.world(side).ok_or_else(|| invalid(NO_PATCHES))?;
+        let checked = world.check(&profile, &hook, &input);
+        checked.map_err(|error| invalid(error.to_string()))?;
+        let root = RecordId::generate();
+        let asked = AskedCall {
+            info: CallInfo {
+                root,
+                side,
+                profile,
+                session,
+                outcome: None,
             },
+            hook,
+            input,
+            caller,
+            actor: self.identity.actor.clone(),
         };
-        // Counted first, so closing the instance waits for it if it starts.
-        hosted.running.send_modify(|running| *running += 1);
-        let call = callee
-            .call(&profile, hook, input, options)
-            .map_err(|error| {
-                hosted.running.send_modify(|running| *running -= 1);
-                invalid(error.to_string())
-            })?;
-        let root = call.root();
-        let info = CallInfo {
-            root,
-            side,
-            profile,
-            session,
-            outcome: None,
-        };
-        // Before it's followed, so its end comes after it's kept. The call is
-        // running, so it goes on even if it can't be.
-        if let Some(work) = hosted.work()
-            && let Err(error) = work.keep_call(&hosted.name, &info).await
-        {
-            tracing::warn!(%root, "a call wouldn't outlast the harness: {error:#}");
+        if !work.ask(&instance, &asked).await.map_err(failed)? {
+            return Err(no_instance(&instance));
         }
-        hosted.follow(info, call);
+        self.host.poke.notify_one();
         Ok(root)
+    }
+}
+
+fn no_instance(instance: &InstanceRef) -> RpcError {
+    invalid(format!("no instance `{instance}`"))
+}
+
+impl From<KeptInstance> for InstanceInfo {
+    fn from(kept: KeptInstance) -> Self {
+        Self {
+            instance: kept.instance,
+            created_at: kept.created_at,
+            expires_at: kept.expires_at,
+            running: kept.running,
+        }
     }
 }
 
@@ -1008,25 +1254,49 @@ fn response(id: Value, result: Result<Value, RpcError>) -> Value {
 
 // MARK: Notices
 
-/// Tells one client what happens in one instance.
+/// What a client hears of an instance it's attached to.
+enum Attachment {
+    Here(Notices),
+    Elsewhere(Following),
+}
+
+/// Tells one client what happens in an instance this harness runs.
 struct Notices {
     hosted: Arc<Hosted>,
     events: broadcast::Receiver<AgentEvent>,
     ended: mpsc::UnboundedReceiver<(RecordId, CallOutcome)>,
     tree: watch::Receiver<ivcore::TreeSnapshot>,
     closed: watch::Receiver<Option<Closed>>,
+    /// The calls the client knows have ended.
+    told: HashSet<RecordId>,
 }
 
 impl Notices {
+    /// Starts listening to `hosted`.
+    fn of(host: &Host, hosted: Arc<Hosted>) -> Self {
+        let events = host.options.events.subscribe();
+        let (sender, ended) = mpsc::unbounded_channel();
+        lock(&hosted.state).attached.push(sender);
+        Self {
+            closed: hosted.closed.subscribe(),
+            tree: host.options.harness.tree(),
+            hosted,
+            events,
+            ended,
+            told: HashSet::new(),
+        }
+    }
+
     /// Sends notices until the instance closes or the client hangs up. A slow
     /// client holds up only itself: it misses messages, and trees in between.
-    async fn run(self, sender: mpsc::Sender<Value>) {
+    async fn run(self, host: Arc<Host>, sender: mpsc::Sender<Value>) {
         let Self {
             hosted,
             mut events,
             mut ended,
             mut tree,
             mut closed,
+            mut told,
         } = self;
         let id = hosted.id();
         let instance = hosted.name.clone();
@@ -1037,11 +1307,12 @@ impl Notices {
             // everything before the instance's.
             let notice = tokio::select! {
                 biased;
+                () = sender.closed() => break,
                 event = events.recv() => match event {
                     Ok(event) if event.authority().instance == Some(id) => {
                         // It may ask about the event before the host's own
                         // task has noted it.
-                        hosted.note(&event);
+                        host.note(&hosted, &event).await;
                         message(&instance, event)
                     }
                     Ok(_) => None,
@@ -1050,11 +1321,13 @@ impl Notices {
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 },
-                Some((root, outcome)) = ended.recv() => Some(Notice::Ended {
-                    instance: instance.clone(),
-                    root,
-                    outcome,
-                }),
+                Some((root, outcome)) = ended.recv() => {
+                    told.insert(root).then(|| Notice::Ended {
+                        instance: instance.clone(),
+                        root,
+                        outcome,
+                    })
+                }
                 Ok(()) = tree.changed() => {
                     let now = tree.borrow_and_update().of(id);
                     // Something elsewhere changed.
@@ -1080,15 +1353,108 @@ impl Notices {
     }
 }
 
+/// Tells one client what happens in an instance another server runs, or none
+/// does yet, from what that publishes.
+struct Following {
+    instance: InstanceRef,
+    /// Where what's next starts.
+    after: i64,
+    /// The calls the client knows have ended.
+    told: HashSet<RecordId>,
+}
+
+impl Following {
+    /// Sends notices until the instance closes or the client hangs up. If it
+    /// comes to be run here, they come straight from it.
+    async fn run(mut self, host: Arc<Host>, sender: mpsc::Sender<Value>) {
+        let work = &host.options.work;
+        let mut asked = Instant::now();
+        let mut gone: Option<Instant> = None;
+        while !sender.is_closed() {
+            if let Some(hosted) = host.named(&self.instance) {
+                let mut notices = Notices::of(&host, hosted);
+                if self.catch_up(&**work, &sender).await.is_err() {
+                    // It's tried again.
+                    tokio::time::sleep(FOLLOW).await;
+                    continue;
+                }
+                notices.told = self.told;
+                return notices.run(host.clone(), sender).await;
+            }
+            if asked.elapsed() > FOLLOWING / 3 {
+                asked = Instant::now();
+                if let Err(error) = work.follow(&self.instance, false).await {
+                    tracing::debug!("couldn't follow an instance: {error:#}");
+                }
+            }
+            // One that can't be read is there the next time.
+            let published = work.published(&self.instance, self.after).await;
+            let published = published.unwrap_or_default();
+            for (at, notice) in published.notices {
+                let of = notice["params"]["root"].as_str();
+                let root = of.and_then(|root| root.parse::<RecordId>().ok());
+                let method = notice["method"].as_str().unwrap_or_default().to_owned();
+                match method.as_str() {
+                    "iv/missed" if self.catch_up(&**work, &sender).await.is_err() => break,
+                    // Which that has said.
+                    "iv/missed" => {}
+                    "iv/ended" if root.is_some_and(|root| !self.told.insert(root)) => {}
+                    _ => {
+                        if sender.send(notice).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                self.after = at;
+                if method == "iv/closed" {
+                    return;
+                }
+            }
+            if published.gone && gone.get_or_insert_with(Instant::now).elapsed() > LAST {
+                // Nobody was left to say why.
+                let notice = Notice::Closed {
+                    instance: self.instance,
+                    reason: Closed::Asked,
+                };
+                let _ = sender.send(notification(&notice)).await;
+                return;
+            }
+            tokio::time::sleep(FOLLOW).await;
+        }
+    }
+
+    /// Tells the client that it may have missed messages, and of the calls that
+    /// ended meanwhile.
+    async fn catch_up(
+        &mut self,
+        work: &dyn WorkStore,
+        sender: &mpsc::Sender<Value>,
+    ) -> anyhow::Result<()> {
+        let calls = work.calls(&self.instance).await?;
+        let instance = || self.instance.clone();
+        let missed = Notice::Missed {
+            instance: instance(),
+        };
+        sender.send(notification(&missed)).await?;
+        for CallInfo { root, outcome, .. } in calls {
+            if let Some(outcome) = outcome
+                && self.told.insert(root)
+            {
+                let notice = Notice::Ended {
+                    instance: self.instance.clone(),
+                    root,
+                    outcome,
+                };
+                sender.send(notification(&notice)).await?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Waits until an instance closes, and returns why.
 async fn closing(closed: &mut watch::Receiver<Option<Closed>>) -> Option<Closed> {
     *closed.wait_for(Option::is_some).await.ok()?
-}
-
-fn notification(notice: &impl Serialize) -> Value {
-    let mut message = serde_json::to_value(notice).expect("notices are JSON");
-    message["jsonrpc"] = json!("2.0");
-    message
 }
 
 /// What a client is told of `event`. An inbox is only the harness's.

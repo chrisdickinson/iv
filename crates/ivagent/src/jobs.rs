@@ -746,7 +746,10 @@ mod tests {
             .unwrap();
         let messages = jobs.inbox().drain();
         assert_eq!(messages.len(), 1);
-        assert!(messages[0].contains(r#""result":"slept""#), "{messages:?}");
+        assert!(
+            messages[0].text.contains(r#""result":"slept""#),
+            "{messages:?}"
+        );
         // A transcript that ends before the notice leaves it open.
         let result = |name: &str, content: Value| Message::Tool {
             call_id: "1".to_owned(),
@@ -756,7 +759,7 @@ mod tests {
         };
         let mut heard = vec![result("sleep", waited_on), Message::user("carry on")];
         assert_eq!(open(&heard), ["`j1` (`sleep`)"]);
-        heard.push(Message::user(&messages[0]));
+        heard.push(Message::user(&messages[0].text));
         assert_eq!(open(&heard), Vec::<String>::new());
         // Posted once.
         assert!(jobs.inbox().is_empty());

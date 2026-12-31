@@ -7,6 +7,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures::FutureExt;
 use serde::{Deserialize, Serialize};
@@ -71,6 +72,22 @@ pub enum CallError {
     Stopped,
 }
 
+impl Patch {
+    /// Checks that a call can enter the patch through `hook` with `input`.
+    pub fn check(&self, hook: &NodeId, input: &Value) -> Result<(), CallError> {
+        let schema = self.hook(hook).ok_or_else(|| CallError::UnknownHook {
+            patch: self.name().to_string(),
+            hook: hook.clone(),
+        })?;
+        schema
+            .validate(input)
+            .map_err(|error| CallError::InvalidInput {
+                hook: hook.clone(),
+                error,
+            })
+    }
+}
+
 /// The action a [`CallOutcome::Failed`] names when the harness stopped running
 /// the call.
 pub const HARNESS: &str = "harness";
@@ -124,11 +141,27 @@ enum Command {
 /// What the actor sends the persistence task, in order.
 enum Journal {
     /// Every change of one command, stored together: a tree cut off between
-    /// them would hold both a record and what replaced it.
-    Changes(Vec<TreeChange>),
+    /// them would hold both a record and what replaced it. The sender hears
+    /// whether they were, if anything waits for it.
+    Changes(Vec<TreeChange>, Option<watch::Sender<Saved>>),
     /// Acknowledged once every earlier change has been applied.
     Flush(oneshot::Sender<()>),
 }
+
+/// Whether changes are in the store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Saved {
+    NotYet,
+    Yes,
+    Failed,
+}
+
+/// How long to wait before storing changes again, each time that fails.
+const RETRIES: [Duration; 3] = [
+    Duration::from_millis(50),
+    Duration::from_millis(250),
+    Duration::from_secs(1),
+];
 
 /// A cloneable handle for calling into the harness.
 #[derive(Clone, Debug)]
@@ -151,7 +184,9 @@ impl std::fmt::Debug for Command {
 }
 
 /// Starts a harness on the current Tokio runtime. When `store` is given,
-/// every tree transition is persisted to it in order.
+/// every tree transition is persisted to it in order, and an action runs only
+/// once its record is: whatever it does, a harness that takes over from this
+/// one knows that it may have.
 pub fn spawn(store: Option<Arc<dyn TreeStore>>) -> HarnessHandle {
     let (commands, receiver) = mpsc::unbounded_channel();
     let (snapshot, tree) = watch::channel(TreeSnapshot::default());
@@ -168,6 +203,7 @@ pub fn spawn(store: Option<Arc<dyn TreeStore>>) -> HarnessHandle {
         commands: commands.downgrade(),
         journal,
         changes: Vec::new(),
+        saving: None,
         snapshot,
         dirty: false,
     };
@@ -200,18 +236,22 @@ impl HarnessHandle {
         options: CallOptions,
         prepare: impl FnOnce(RecordId) -> T,
     ) -> Result<(Call, T), CallError> {
+        self.call_as(RecordId::generate(), patch, hook, input, options, prepare)
+    }
+
+    /// Calls as [`HarnessHandle::call_with`] does, making `root` the Root
+    /// Frame's id, which has to be new.
+    pub fn call_as<T>(
+        &self,
+        root: RecordId,
+        patch: &Arc<Patch>,
+        hook: impl Into<NodeId>,
+        input: Value,
+        options: CallOptions,
+        prepare: impl FnOnce(RecordId) -> T,
+    ) -> Result<(Call, T), CallError> {
         let hook = hook.into();
-        let schema = patch.hook(&hook).ok_or_else(|| CallError::UnknownHook {
-            patch: patch.name().to_string(),
-            hook: hook.clone(),
-        })?;
-        schema
-            .validate(&input)
-            .map_err(|error| CallError::InvalidInput {
-                hook: hook.clone(),
-                error,
-            })?;
-        let root = RecordId::generate();
+        patch.check(&hook, &input)?;
         let prepared = prepare(root);
         let (reply, outcome) = oneshot::channel();
         self.commands
@@ -290,31 +330,55 @@ impl HarnessHandle {
 async fn persist(store: Arc<dyn TreeStore>, mut journal: mpsc::UnboundedReceiver<Journal>) {
     let mut entries = Vec::new();
     let mut changes = Vec::new();
+    let mut waiting = Vec::new();
     while journal.recv_many(&mut entries, 256).await > 0 {
         for entry in entries.drain(..) {
             match entry {
-                Journal::Changes(more) => changes.extend(more),
+                Journal::Changes(more, waiter) => {
+                    changes.extend(more);
+                    waiting.extend(waiter);
+                }
                 Journal::Flush(reply) => {
-                    apply(&*store, &mut changes).await;
+                    save(&*store, &mut changes, &mut waiting).await;
                     let _ = reply.send(());
                 }
             }
         }
-        apply(&*store, &mut changes).await;
+        save(&*store, &mut changes, &mut waiting).await;
     }
 }
 
-async fn apply(store: &dyn TreeStore, changes: &mut Vec<TreeChange>) {
-    if changes.is_empty() {
-        return;
-    }
-    if let Err(error) = store.apply(changes).await {
-        tracing::warn!(
+/// Stores `changes`, telling `waiting` whether it did.
+async fn save(
+    store: &dyn TreeStore,
+    changes: &mut Vec<TreeChange>,
+    waiting: &mut Vec<watch::Sender<Saved>>,
+) {
+    let mut saved = Saved::Yes;
+    if !changes.is_empty()
+        && let Err(error) = apply(store, changes).await
+    {
+        tracing::error!(
             error = format!("{error:#}"),
             "failed to persist tree changes"
         );
+        saved = Saved::Failed;
     }
     changes.clear();
+    for waiter in waiting.drain(..) {
+        waiter.send_replace(saved);
+    }
+}
+
+async fn apply(store: &dyn TreeStore, changes: &[TreeChange]) -> anyhow::Result<()> {
+    for delay in RETRIES {
+        match store.apply(changes).await {
+            Ok(()) => return Ok(()),
+            Err(error) => tracing::warn!("couldn't persist tree changes yet: {error:#}"),
+        }
+        tokio::time::sleep(delay).await;
+    }
+    store.apply(changes).await
 }
 
 struct Actor {
@@ -329,6 +393,8 @@ struct Actor {
     journal: Option<mpsc::UnboundedSender<Journal>>,
     /// What the command being handled changed so far.
     changes: Vec<TreeChange>,
+    /// Hears when those are stored, if an action waits for it.
+    saving: Option<watch::Sender<Saved>>,
     snapshot: watch::Sender<TreeSnapshot>,
     dirty: bool,
 }
@@ -394,7 +460,8 @@ impl Actor {
             && !self.changes.is_empty()
         {
             // The persistence task only stops with the runtime.
-            let _ = journal.send(Journal::Changes(std::mem::take(&mut self.changes)));
+            let changes = std::mem::take(&mut self.changes);
+            let _ = journal.send(Journal::Changes(changes, self.saving.take()));
         }
     }
 
@@ -496,25 +563,33 @@ impl Actor {
 
     /// Removes `id` and its descendants, aborting any of their tasks.
     fn remove(&mut self, id: RecordId, reason: Removal) {
-        self.remove_with(id, reason, None);
+        self.remove_with(id, reason, None, None);
     }
 
-    /// Removes `id` like [`Self::remove`], journaling `error` with the
-    /// removal of `id` itself.
-    fn remove_with(&mut self, id: RecordId, reason: Removal, error: Option<&str>) {
+    /// Removes `id` like [`Self::remove`], journaling `error`, and the
+    /// `outcome` of the call if it's a Root Frame, with the removal of `id`
+    /// itself.
+    fn remove_with(
+        &mut self,
+        id: RecordId,
+        reason: Removal,
+        error: Option<&str>,
+        mut outcome: Option<&CallOutcome>,
+    ) {
         for record in self.tree.remove_subtree(id) {
             if let Some(task) = self.tasks.remove(&record.id) {
                 task.abort();
             }
-            let (reason, error) = if record.id == id {
-                (reason, error.map(str::to_owned))
+            let (reason, error, outcome) = if record.id == id {
+                (reason, error.map(str::to_owned), outcome.take().cloned())
             } else {
-                (Removal::Cancelled, None)
+                (Removal::Cancelled, None, None)
             };
             self.journal(|| TreeChange::Remove {
                 id: record.id,
                 reason,
                 error,
+                outcome,
             });
             self.dirty = true;
         }
@@ -587,11 +662,22 @@ impl Actor {
                 tree: self.snapshot.subscribe(),
             },
         };
+        let saved = self.journal.is_some().then(|| {
+            let saving = self
+                .saving
+                .get_or_insert_with(|| watch::Sender::new(Saved::NotYet));
+            saving.subscribe()
+        });
         let task = tokio::spawn(async move {
-            let running = if resumed {
-                action.resume(ctx, input)
-            } else {
-                action.run(ctx, input)
+            let running = async {
+                if let Some(saved) = saved {
+                    until_saved(saved).await?;
+                }
+                if resumed {
+                    action.resume(ctx, input).await
+                } else {
+                    action.run(ctx, input).await
+                }
             };
             let result = AssertUnwindSafe(running)
                 .catch_unwind()
@@ -643,7 +729,7 @@ impl Actor {
                 let root = self.tree.root_of(id);
                 let error = format!("{error:#}");
                 tracing::warn!(%action, %error, "action failed");
-                self.remove_with(id, Removal::Failed, Some(&error));
+                self.remove_with(id, Removal::Failed, Some(&error), None);
                 self.finish(root, Removal::Failed, CallOutcome::Failed { action, error });
             }
         }
@@ -792,11 +878,21 @@ impl Actor {
             CallOutcome::Failed { action, error } => Some(format!("`{action}`: {error}")),
             _ => None,
         };
-        self.remove_with(root, reason, error.as_deref());
+        self.remove_with(root, reason, error.as_deref(), Some(&outcome));
         if let Some(caller) = self.callers.remove(&root) {
             // The caller may have stopped waiting; the call is complete
             // either way.
             let _ = caller.send(outcome);
         }
     }
+}
+
+/// Waits until an action's record is stored, failing if it can't be.
+async fn until_saved(mut saved: watch::Receiver<Saved>) -> anyhow::Result<()> {
+    let settled = saved.wait_for(|saved| *saved != Saved::NotYet).await;
+    anyhow::ensure!(
+        settled.is_ok_and(|saved| *saved == Saved::Yes),
+        "it wasn't run, since its state couldn't be stored first"
+    );
+    Ok(())
 }

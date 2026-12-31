@@ -9,6 +9,8 @@ use ivcore::{Authority, Principal, RecordId, SessionId, SessionKey};
 use ivllm::{ConversationId, ConversationStatus, Delta, Message};
 use serde::{Deserialize, Serialize};
 
+use crate::inbox::SaidId;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Session {
     pub id: SessionId,
@@ -82,6 +84,18 @@ pub trait ConversationStore: Send + Sync {
     async fn messages(&self, conversation: ConversationId) -> anyhow::Result<Vec<Message>>;
 
     async fn append(&self, conversation: ConversationId, message: &Message) -> anyhow::Result<()>;
+
+    /// Appends `message`, which is what was `said` to the conversation's call.
+    /// A store that keeps what's said until it's heard forgets it at the same
+    /// time, so it's heard once whatever happens.
+    async fn hear(
+        &self,
+        conversation: ConversationId,
+        message: &Message,
+        _said: SaidId,
+    ) -> anyhow::Result<()> {
+        self.append(conversation, message).await
+    }
 
     async fn set_status(
         &self,
