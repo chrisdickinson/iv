@@ -16,10 +16,28 @@ use crate::jobs::{self, Job, Outcome};
 /// Something for the model.
 #[derive(Debug)]
 pub enum Item {
-    /// What the user said while the conversation ran.
-    User(String),
+    /// What the user said while the conversation ran, and its id where it's
+    /// kept until it's heard, if it is.
+    User(String, Option<SaidId>),
     /// How a detached job ended.
     JobEnded(Arc<Job>, Outcome),
+}
+
+/// Names something said to a call, where that's kept until the call's agent
+/// has heard it.
+pub type SaidId = i64;
+
+/// A message for the model, from an inbox.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Heard {
+    pub text: String,
+    pub said: Option<SaidId>,
+}
+
+impl From<String> for Heard {
+    fn from(text: String) -> Self {
+        Self { text, said: None }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -36,9 +54,9 @@ impl Inbox {
         self.arrived.notify_one();
     }
 
-    /// Posts what the user said.
-    pub fn say(&self, text: impl Into<String>) {
-        self.post(Item::User(text.into()));
+    /// Posts what the user said, kept as `said` if it's kept anywhere.
+    pub fn say(&self, text: impl Into<String>, said: Option<SaidId>) {
+        self.post(Item::User(text.into(), said));
     }
 
     pub fn is_empty(&self) -> bool {
@@ -55,20 +73,21 @@ impl Inbox {
     /// Takes everything, as the messages to put before the next turn: each
     /// thing the user said, in order, and the jobs that ended between them
     /// as one notice.
-    pub fn drain(&self) -> Vec<String> {
+    pub fn drain(&self) -> Vec<Heard> {
         let items: Vec<Item> = self.lock().drain(..).collect();
         let mut messages = Vec::new();
         let mut ended = Vec::new();
         for item in items {
             match item {
                 Item::JobEnded(job, outcome) => ended.push((job, outcome)),
-                Item::User(text) => {
-                    messages.extend(jobs::notice(&std::mem::take(&mut ended)));
-                    messages.push(text);
+                Item::User(text, said) => {
+                    let notice = jobs::notice(&std::mem::take(&mut ended));
+                    messages.extend(notice.map(Heard::from));
+                    messages.push(Heard { text, said });
                 }
             }
         }
-        messages.extend(jobs::notice(&ended));
+        messages.extend(jobs::notice(&ended).map(Heard::from));
         messages
     }
 
@@ -95,16 +114,23 @@ mod tests {
     #[test]
     fn test_user_messages_keep_their_place() {
         let inbox = Inbox::default();
-        inbox.say("first");
-        inbox.say("second");
-        assert_eq!(inbox.drain(), ["first", "second"]);
+        inbox.say("first", Some(1));
+        inbox.say("second", None);
+        let heard = |text: &str, said| Heard {
+            text: text.to_owned(),
+            said,
+        };
+        assert_eq!(
+            inbox.drain(),
+            [heard("first", Some(1)), heard("second", None)]
+        );
         assert!(inbox.is_empty());
     }
 
     #[tokio::test]
     async fn test_a_post_before_the_wait_isnt_missed() {
         let inbox = Arc::new(Inbox::default());
-        inbox.say("early");
+        inbox.say("early", None);
         tokio::time::timeout(Duration::from_secs(1), inbox.arrival())
             .await
             .unwrap();
@@ -115,7 +141,7 @@ mod tests {
         inbox.drain();
         tokio::task::yield_now().await;
         assert!(!later.is_finished());
-        inbox.say("late");
+        inbox.say("late", None);
         tokio::time::timeout(Duration::from_secs(1), later)
             .await
             .unwrap()

@@ -16,6 +16,15 @@ env:
 jobs:
   test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: iv
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 2s --health-retries 15
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -40,3 +49,7 @@ jobs:
 
       - run: cargo clippy --workspace --all-targets --locked
       - run: cargo test --workspace --locked
+      # Again, with servers that share a database rather than memory.
+      - run: cargo test -p iv-tests --test resume --locked
+        env:
+          IV_TEST_DATABASE_URL: postgres://iv@localhost:5432/postgres

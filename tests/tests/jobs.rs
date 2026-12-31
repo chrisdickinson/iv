@@ -430,7 +430,7 @@ async fn test_what_the_user_says_mid_turn_arrives_at_the_turn_boundary() {
     let (call, inbox, _harness) = start_with_inbox(builder).await;
     // While the first completion is in flight.
     tokio::time::sleep(Duration::from_millis(30)).await;
-    inbox.say("also, say hi");
+    inbox.say("also, say hi", None);
     let outcome = call.outcome().await;
     assert!(
         matches!(outcome, CallOutcome::Returned { .. }),
@@ -456,7 +456,7 @@ async fn test_what_the_user_says_wakes_a_conversation_waiting_on_a_job() {
     while provider.seen().len() < 2 {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
-    inbox.say("stop the build");
+    inbox.say("stop the build", None);
     let outcome = tokio::time::timeout(Duration::from_secs(5), call.outcome())
         .await
         .expect("the user's message ends the wait");

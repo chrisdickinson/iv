@@ -14,7 +14,7 @@ use ivagent::server::protocol::{
     CreateSession, Hello, InstanceRef, Lifetime, ListInstances, ListSessions, Notice,
     ReadConversation, ReadSession, ResumeInstance, SayToCall, StartCall,
 };
-use ivagent::server::{self, Client, Host, Identity, Notices, Options};
+use ivagent::server::{self, Client, Host, Identity, MemoryWork, Notices, Options};
 use ivagent::{
     Capability, Connection, Deployment, MemoryStore, ProviderBinding, ProviderPath, REPLY,
     Registry, START, Scope, Services, Side,
@@ -164,8 +164,7 @@ fn host(limit: Duration, replies: impl IntoIterator<Item = Message>) -> (Arc<Hos
         events,
         triggers: Vec::new(),
         limit,
-        work: None,
-        grace: Duration::from_millis(500),
+        work: Arc::new(MemoryWork::new(Duration::from_millis(500))),
     });
     (host, provider)
 }

@@ -5,11 +5,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use iv_tests::Kept;
+use ivagent::server::MemoryWork;
 use ivcore::{
     ActionContext, Authority, Behavior, BuildError, CallError, CallOptions, CallOutcome, Emission,
     HARNESS, INTERRUPTED, Intrinsic, OUT, Patch, RecordState, ResumeError, Schema, Signature,
-    intrinsic,
+    TreeChange, TreeStore, intrinsic,
 };
 use serde_json::{Value, json};
 
@@ -540,7 +540,7 @@ async fn test_a_suspended_call_goes_on_from_where_it_was() {
         .build()
         .unwrap();
 
-    let kept = Arc::<Kept>::default();
+    let kept = Arc::new(MemoryWork::new(Duration::ZERO));
     let harness = ivcore::spawn(Some(kept.clone()));
     let call = harness
         .call(&patch, "start", json!(null), CallOptions::default())
@@ -608,7 +608,7 @@ async fn test_an_action_that_doesnt_say_how_to_resume_fails() {
             .unwrap()
     };
     let patch = build("waiting");
-    let kept = Arc::<Kept>::default();
+    let kept = Arc::new(MemoryWork::new(Duration::ZERO));
     let harness = ivcore::spawn(Some(kept.clone()));
     let call = harness
         .call(&patch, "start", json!(null), CallOptions::default())
@@ -633,4 +633,52 @@ async fn test_an_action_that_doesnt_say_how_to_resume_fails() {
         error: INTERRUPTED.to_owned(),
     };
     assert_eq!(call.outcome().await, expected);
+}
+
+// MARK: Storage
+
+/// A place to keep the tree that has no room.
+#[derive(Debug)]
+struct Full;
+
+#[async_trait]
+impl TreeStore for Full {
+    async fn apply(&self, _changes: &[TreeChange]) -> anyhow::Result<()> {
+        anyhow::bail!("the disk is full")
+    }
+}
+
+#[tokio::test]
+async fn test_an_action_that_cant_be_stored_first_doesnt_run() {
+    let ran = Arc::new(AtomicUsize::new(0));
+    let count = {
+        let ran = ran.clone();
+        intrinsic(
+            Signature::direct(Schema::any(), Schema::any()),
+            move |_ctx, input| {
+                ran.fetch_add(1, Ordering::SeqCst);
+                async move { Ok(vec![Emission::new(OUT, input)]) }
+            },
+        )
+    };
+    let patch = Patch::builder("count")
+        .hook("start", Schema::any())
+        .intrinsic("count", count)
+        .terminal("done", Schema::any())
+        .edge("start", OUT, "count")
+        .edge("count", OUT, "done")
+        .build()
+        .unwrap();
+    let harness = ivcore::spawn(Some(Arc::new(Full)));
+    let call = harness
+        .call(&patch, "start", json!(null), CallOptions::default())
+        .unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(10), call.outcome())
+        .await
+        .unwrap();
+    let CallOutcome::Failed { error, .. } = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(error.contains("couldn't be stored first"), "{error}");
+    assert_eq!(ran.load(Ordering::SeqCst), 0);
 }

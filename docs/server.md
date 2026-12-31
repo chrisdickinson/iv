@@ -47,12 +47,12 @@ Several clients can be attached to an instance at once.
 
 ## When the server restarts
 
-Detached instances are kept in the database, so the next server at the same
-address goes on with them, whether the last one was stopped or crashed. Each has
-the id, the owner and the time limit it had, and its calls have theirs: attach
-to it as before. The limit goes on counting while no server runs. Instances that
-last as long as their client close with the server, and so does everything under
-`--memory`.
+Instances are kept in the database, so the next server at the same address goes
+on with them, whether the last one was stopped or crashed. Each has the id, the
+owner and the time limit it had, and its calls have theirs: attach to it as
+before. The limit goes on counting while no server runs. For an instance that
+lasts as long as its client, the client has a minute to come back, as when its
+connection drops. Under `--memory`, everything closes with the server.
 
 What was running goes on from what's stored:
 
@@ -73,11 +73,46 @@ can start another in the same session:
   a [handle](runner-kdl.md#what-lasts-through-a-restart) for, such as a VM or a
   copy of a directory, or one whose world has lifecycle hooks.
 
-What you'd sent an agent that it hadn't read yet is lost.
+What you'd sent an agent that it hadn't read yet is kept, and it reads that
+next.
 
-`ivsrv serve --fresh` closes the instances the last server left instead, for
-when resuming one is what makes the server crash. If another server at the same
-address is using the database, this one warns that it won't keep its own.
+`ivsrv serve --fresh` closes the instances no server is running instead, for
+when resuming one is what makes the server crash.
+
+## Several servers
+
+Servers that share a database and a `--pool` share their instances:
+
+```sh
+ivsrv serve --pool iv --listen 127.0.0.1:4100
+ivsrv serve --pool iv --listen 127.0.0.1:4101
+```
+
+- A client can use any of them, for any of the pool's instances. The one that
+  made an instance runs it, and the others pass on what clients ask for, and
+  what happens in it, through the database. That adds up to about half a second.
+- When a server stops, the others go on with its instances
+  [as after a restart](#when-the-server-restarts), each taking those whose id
+  hashes to it. They take about ten seconds to notice one that crashed, unless
+  it's started again at its address first. Instances that a running server has
+  don't move.
+- A server that was silent for that long, say because its machine slept, can
+  store nothing more once the others have given up on it. It exits with an
+  error.
+- They should run the same image. A server with another can take over an
+  instance, but not go on with the calls running in it. The pool prefers one
+  with the same image if there is any.
+
+By default a server's pool is the address it listens at, so servers that only
+happen to share a database keep to their own instances. In one pool, each server
+needs an address of its own: one that starts at an address takes it that the
+last one there is gone. Machines that each listen on `127.0.0.1:4100` need
+different ports.
+
+Closing an instance at its deadline and giving up on a silent server are
+[Graphile Worker](https://docs.rs/graphile_worker) jobs, in the
+`graphile_worker` schema, which any server on the database may do. Servers poll
+for those, and for what clients ask and are told, rather than `LISTEN`.
 
 ## Whose it is
 

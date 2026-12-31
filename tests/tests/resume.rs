@@ -1,26 +1,36 @@
-//! Going on with what a harness left when it stopped.
+//! Going on with what a server left when it stopped, and sharing instances
+//! between servers.
+//!
+//! With `IV_TEST_DATABASE_URL`, the servers share a Postgres database that each
+//! test creates there and drops. Otherwise they share memory.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use indexmap::IndexMap;
-use iv_tests::{Kept, ScriptedProvider, scratch, serve};
+use iv_tests::{ScriptedProvider, scratch, serve};
 use ivagent::serve::{Copies, Workspace};
 use ivagent::server::protocol::{
-    AttachInstance, Attached, CreateInstance, InstanceRef, Lifetime, ListInstances, Notice,
-    StartCall,
+    AttachInstance, Attached, CallInfo, CancelCall, CloseInstance, Closed, CreateInstance,
+    InstanceRef, Lifetime, ListInstances, Notice, ReadConversation, SayToCall, StartCall,
 };
-use ivagent::server::{Client, Host, Identity, Notices, Options, Resumed};
+use ivagent::server::work::{AskedCall, KeptInstance};
+use ivagent::server::{
+    Client, Host, Identity, Lost, MemoryWork, Notices, Options, Resumed, WorkStore,
+};
 use ivagent::{
     Capability, ConversationStore, Deployment, FactoryBinding, Makes, MemoryStore, ProviderBinding,
     ProviderPath, REPLY, Registry, RemoteFactory, Services, Side,
 };
-use ivcore::{CallOutcome, INTERRUPTED, RecordId};
+use ivcore::{CallOutcome, INTERRUPTED, RecordId, StoredRecord, TreeStore};
 use ivllm::{Message, Provider, ProviderError, Request, Response, ToolCall};
+use ivstore::{PgStore, Place};
 use serde_json::{Value, json};
-use tokio::sync::{Semaphore, broadcast};
+use sqlx::{AssertSqlSafe, Connection, PgConnection};
+use tokio::sync::{Semaphore, SemaphorePermit, broadcast};
+use url::Url;
 
 const PATCHES: &str = r#"
 provider main
@@ -123,20 +133,166 @@ impl Provider for Gated {
     }
 }
 
-/// What lasts from one harness to the next.
-#[derive(Default)]
+/// What lasts from one server to the next, and what several share.
 struct Disk {
-    store: Arc<MemoryStore>,
-    kept: Arc<Kept>,
+    store: Arc<dyn ConversationStore>,
+    work: Shared,
+    grace: Duration,
     factories: IndexMap<String, FactoryBinding>,
 }
 
+enum Shared {
+    Memory {
+        work: MemoryWork,
+        /// The last server at each address.
+        servers: Mutex<IndexMap<String, MemoryWork>>,
+    },
+    Postgres(Database),
+}
+
+/// A database of the test's own.
+struct Database {
+    url: Url,
+    /// Where it's created from.
+    from: Url,
+    name: String,
+    _slot: SemaphorePermit<'static>,
+}
+
+/// How many tests use Postgres at once, which has only so many connections.
+static SLOTS: Semaphore = Semaphore::const_new(4);
+
+impl Database {
+    async fn create(from: Url) -> Self {
+        let name = format!("iv_test_{}", RecordId::generate().as_uuid().simple());
+        let mut url = from.clone();
+        url.set_path(&name);
+        let database = Self {
+            url,
+            from,
+            name,
+            _slot: SLOTS.acquire().await.unwrap(),
+        };
+        run(&database.from, format!("create database {}", database.name)).await;
+        database
+    }
+
+    async fn store(&self) -> PgStore {
+        PgStore::connect(self.url.as_str()).await.unwrap()
+    }
+}
+
+impl Drop for Database {
+    fn drop(&mut self) {
+        let drop = format!("drop database {} with (force)", self.name);
+        let from = self.from.clone();
+        // The test's own runtime can't be waited on here.
+        let dropping = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(run(&from, drop));
+        });
+        let _ = dropping.join();
+    }
+}
+
+async fn run(url: &Url, statement: String) {
+    let mut connection = PgConnection::connect(url.as_str()).await.unwrap();
+    let statement = sqlx::raw_sql(AssertSqlSafe(statement));
+    statement.execute(&mut connection).await.unwrap();
+}
+
 impl Disk {
-    /// Starts a harness of `patches` whose agents answer with `replies`, once
-    /// let through.
-    #[track_caller]
-    fn start_with(
+    async fn new() -> Self {
+        Self::keeping(Duration::from_secs(60)).await
+    }
+
+    /// Returns one whose servers keep an instance for `grace` once its
+    /// connection drops.
+    async fn keeping(grace: Duration) -> Self {
+        let (store, work): (Arc<dyn ConversationStore>, _) =
+            match std::env::var("IV_TEST_DATABASE_URL") {
+                Ok(url) => {
+                    let database = Database::create(url.parse().unwrap()).await;
+                    let store = database.store().await;
+                    store.migrate().await.unwrap();
+                    (Arc::new(store), Shared::Postgres(database))
+                }
+                Err(_) => {
+                    let work = MemoryWork::shared(grace);
+                    let servers = Mutex::default();
+                    (
+                        Arc::<MemoryStore>::default(),
+                        Shared::Memory { work, servers },
+                    )
+                }
+            };
+        Self {
+            store,
+            work,
+            grace,
+            factories: IndexMap::new(),
+        }
+    }
+
+    /// Returns the place of a new server at `address`, where to keep its tree,
+    /// and its conversations.
+    async fn join(
         &self,
+        address: &str,
+        image: String,
+    ) -> (
+        Arc<dyn WorkStore>,
+        Arc<dyn TreeStore>,
+        Arc<dyn ConversationStore>,
+    ) {
+        match &self.work {
+            Shared::Memory { work, servers } => {
+                let work = work.join();
+                let mut servers = servers.lock().unwrap();
+                if let Some(last) = servers.insert(address.to_owned(), work.clone()) {
+                    last.expire();
+                }
+                let work = Arc::new(work);
+                (work.clone(), work, self.store.clone())
+            }
+            Shared::Postgres(database) => {
+                let store = Arc::new(database.store().await);
+                let place = Place {
+                    pool: "test".to_owned(),
+                    address: address.to_owned(),
+                    image,
+                    grace: self.grace,
+                };
+                let work = store.join(place).await.unwrap();
+                (Arc::new(work), store.clone(), store)
+            }
+        }
+    }
+
+    /// Returns a place in the store that runs nothing.
+    async fn look(&self) -> Arc<dyn WorkStore> {
+        match &self.work {
+            Shared::Memory { work, .. } => Arc::new(work.clone()),
+            Shared::Postgres(_) => self.join("nowhere", String::new()).await.0,
+        }
+    }
+
+    /// Returns the records of the call `root`.
+    async fn tree(&self, root: RecordId) -> Vec<StoredRecord> {
+        let call = self.look().await.call(root).await.unwrap();
+        call.and_then(|call| call.records).unwrap_or_default()
+    }
+}
+
+impl Disk {
+    /// Starts a server at `address` whose agents answer with `replies`, once
+    /// let through, in place of the last one there.
+    async fn start_with(
+        &self,
+        address: &str,
         patches: &str,
         replies: impl IntoIterator<Item = Message>,
     ) -> (Arc<Host>, Arc<Gated>) {
@@ -146,9 +302,11 @@ impl Disk {
             gate: Semaphore::new(0),
         });
         let config = ivconfig::Config::parse(patches, Path::new("iv.kdl")).unwrap();
+        let image = ivconfig::build(&config).unwrap();
+        let (work, tree, store) = self.join(address, image.hash().to_string()).await;
         let events = broadcast::channel(64).0;
         let services = Services {
-            store: self.store.clone(),
+            store: store.clone(),
             events: events.clone(),
             middleware: Arc::new([]),
         };
@@ -159,8 +317,7 @@ impl Disk {
                 .into_iter()
                 .collect(),
         };
-        let runtime = ivconfig::build(&config)
-            .unwrap()
+        let runtime = image
             .link(Deployment {
                 registry: &Registry::builtin(),
                 services: &services,
@@ -172,21 +329,19 @@ impl Disk {
             })
             .unwrap();
         let host = Host::new(Options {
-            harness: ivcore::spawn(Some(self.kept.clone())),
+            harness: ivcore::spawn(Some(tree)),
             runtime,
-            store: self.store.clone(),
+            store,
             events,
             triggers: Vec::new(),
             limit: Duration::from_secs(3600),
-            grace: Duration::ZERO,
-            work: Some(self.kept.clone()),
+            work,
         });
         (host, provider)
     }
 
-    #[track_caller]
-    fn start(&self, replies: impl IntoIterator<Item = Message>) -> (Arc<Host>, Arc<Gated>) {
-        self.start_with(PATCHES, replies)
+    async fn start(&self, replies: impl IntoIterator<Item = Message>) -> (Arc<Host>, Arc<Gated>) {
+        self.start_with("here", PATCHES, replies).await
     }
 }
 
@@ -213,7 +368,11 @@ async fn connect(host: &Arc<Host>) -> (Client, Notices) {
 
 /// Makes a detached instance and calls `profile` in it.
 async fn call(client: &Client, profile: &str) -> (InstanceRef, RecordId) {
-    let lifetime = Lifetime::Detached { seconds: None };
+    call_in(client, profile, Lifetime::Detached { seconds: None }).await
+}
+
+/// Makes an instance that lasts for `lifetime` and calls `profile` in it.
+async fn call_in(client: &Client, profile: &str, lifetime: Lifetime) -> (InstanceRef, RecordId) {
     let created = client.request(CreateInstance { lifetime }).await.unwrap();
     let instance = created.info.instance;
     let start = StartCall {
@@ -319,25 +478,15 @@ const ONE: Resumed = Resumed {
 
 #[tokio::test]
 async fn test_a_detached_instances_call_goes_on() {
-    let disk = Disk::default();
-    let (host, provider) = disk.start([]);
+    let disk = Disk::new().await;
+    let (host, provider) = disk.start([]).await;
     let (client, mut notices) = connect(&host).await;
-    let lifetime = Lifetime::Connection;
-    let brief = client.request(CreateInstance { lifetime }).await.unwrap();
     let (instance, root) = call(&client, "chat").await;
-    let mut before = client.request(ListInstances {}).await.unwrap();
-    before.retain(|info| info.instance != brief.info.instance);
+    let before = client.request(ListInstances {}).await.unwrap();
     asked(&provider, 1).await;
-    assert!(host.shutdown(Duration::from_secs(10)).await);
-    let closed: Vec<_> = std::iter::from_fn(|| notices.try_recv().ok())
-        .filter_map(|notice| match notice {
-            Notice::Closed { instance, .. } => Some(instance),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(closed, [brief.info.instance]);
+    stop(host, &mut notices).await;
 
-    let (host, provider) = disk.start([Message::assistant("hello")]);
+    let (host, provider) = disk.start([Message::assistant("hello")]).await;
     assert_eq!(host.resume().await.unwrap(), ONE);
     let (client, _notices) = connect(&host).await;
     let after = client.request(ListInstances {}).await.unwrap();
@@ -350,25 +499,25 @@ async fn test_a_detached_instances_call_goes_on() {
     assert_eq!(messages.last(), Some(&Message::user("hi")));
     let prompts = messages.iter().filter(|message| message.role() == "user");
     assert_eq!(prompts.count(), 1);
-    assert_eq!(disk.kept.tree(root), []);
+    assert_eq!(disk.tree(root).await, []);
 }
 
 #[tokio::test]
 async fn test_a_call_goes_on_through_several_restarts() {
-    let disk = Disk::default();
-    let (host, provider) = disk.start([]);
+    let disk = Disk::new().await;
+    let (host, provider) = disk.start([]).await;
     let (client, mut notices) = connect(&host).await;
     let (instance, root) = call(&client, "chat").await;
     asked(&provider, 1).await;
     stop(host, &mut notices).await;
     for _ in 0..2 {
-        let (host, provider) = disk.start([]);
+        let (host, provider) = disk.start([]).await;
         assert_eq!(host.resume().await.unwrap(), ONE);
         let (_client, mut notices) = connect(&host).await;
         asked(&provider, 1).await;
         stop(host, &mut notices).await;
     }
-    let (host, provider) = disk.start([Message::assistant("hello")]);
+    let (host, provider) = disk.start([Message::assistant("hello")]).await;
     host.resume().await.unwrap();
     provider.gate.add_permits(1);
     assert_eq!(outcome(&host, &instance, root).await, replied("hello"));
@@ -376,8 +525,10 @@ async fn test_a_call_goes_on_through_several_restarts() {
 
 #[tokio::test]
 async fn test_an_interrupted_tool_call_is_left_to_the_model() {
-    let disk = Disk::default();
-    let (host, provider) = disk.start([calls("help", json!({"message": "help"}))]);
+    let disk = Disk::new().await;
+    let (host, provider) = disk
+        .start([calls("help", json!({"message": "help"}))])
+        .await;
     let (client, mut notices) = connect(&host).await;
     let (instance, root) = call(&client, "chat").await;
     // The helper's own request is held.
@@ -385,7 +536,7 @@ async fn test_an_interrupted_tool_call_is_left_to_the_model() {
     asked(&provider, 2).await;
     stop(host, &mut notices).await;
 
-    let (host, provider) = disk.start([Message::assistant("never mind")]);
+    let (host, provider) = disk.start([Message::assistant("never mind")]).await;
     assert_eq!(host.resume().await.unwrap(), ONE);
     provider.gate.add_permits(1);
     assert_eq!(outcome(&host, &instance, root).await, replied("never mind"));
@@ -399,9 +550,11 @@ async fn test_an_interrupted_tool_call_is_left_to_the_model() {
 
 #[tokio::test]
 async fn test_a_restart_gives_no_more_turns() {
-    let disk = Disk::default();
+    let disk = Disk::new().await;
     // Each asks for a tool that doesn't exist.
-    let (host, provider) = disk.start([calls("a", json!({})), calls("b", json!({}))]);
+    let (host, provider) = disk
+        .start([calls("a", json!({})), calls("b", json!({}))])
+        .await;
     let (client, mut notices) = connect(&host).await;
     let (instance, root) = call(&client, "chat").await;
     provider.gate.add_permits(2);
@@ -409,7 +562,7 @@ async fn test_a_restart_gives_no_more_turns() {
     stop(host, &mut notices).await;
 
     let replies = [calls("c", json!({})), Message::assistant("out of turns")];
-    let (host, provider) = disk.start(replies);
+    let (host, provider) = disk.start(replies).await;
     host.resume().await.unwrap();
     provider.gate.add_permits(2);
     let ended = outcome(&host, &instance, root).await;
@@ -418,20 +571,20 @@ async fn test_a_restart_gives_no_more_turns() {
 
 #[tokio::test]
 async fn test_a_reply_that_was_stored_isnt_asked_for_again() {
-    let disk = Disk::default();
-    let (host, provider) = disk.start([]);
+    let disk = Disk::new().await;
+    let (host, provider) = disk.start([]).await;
     let (client, mut notices) = connect(&host).await;
     let (instance, root) = call(&client, "chat").await;
     asked(&provider, 1).await;
     stop(host, &mut notices).await;
     // As if it stopped between storing the reply and returning it.
-    let tree = disk.kept.tree(root);
+    let tree = disk.tree(root).await;
     let record = tree.iter().map(|record| record.id).max().unwrap();
     let conversation = disk.store.held_by(record).await.unwrap().unwrap();
     let reply = Message::assistant("already said");
     disk.store.append(conversation, &reply).await.unwrap();
 
-    let (host, provider) = disk.start([]);
+    let (host, provider) = disk.start([]).await;
     host.resume().await.unwrap();
     let ended = outcome(&host, &instance, root).await;
     assert_eq!(ended, replied("already said"));
@@ -442,14 +595,14 @@ async fn test_a_reply_that_was_stored_isnt_asked_for_again() {
 
 #[tokio::test]
 async fn test_an_interrupted_call_node_takes_its_error_output() {
-    let disk = Disk::default();
-    let (host, provider) = disk.start([]);
+    let disk = Disk::new().await;
+    let (host, provider) = disk.start([]).await;
     let (client, mut notices) = connect(&host).await;
     let (instance, root) = call(&client, "direct").await;
     asked(&provider, 1).await;
     stop(host, &mut notices).await;
 
-    let (host, provider) = disk.start([]);
+    let (host, provider) = disk.start([]).await;
     assert_eq!(host.resume().await.unwrap(), ONE);
     let expected = CallOutcome::Returned {
         terminal: "error".into(),
@@ -462,8 +615,8 @@ async fn test_an_interrupted_call_node_takes_its_error_output() {
 
 #[tokio::test]
 async fn test_clients_are_told_how_calls_ended_before_the_restart() {
-    let disk = Disk::default();
-    let (host, provider) = disk.start([Message::assistant("hello")]);
+    let disk = Disk::new().await;
+    let (host, provider) = disk.start([Message::assistant("hello")]).await;
     let (client, mut notices) = connect(&host).await;
     let (instance, root) = call(&client, "chat").await;
     provider.gate.add_permits(1);
@@ -472,7 +625,7 @@ async fn test_clients_are_told_how_calls_ended_before_the_restart() {
     while notices.try_recv().is_ok() {}
     stop(host, &mut notices).await;
 
-    let (host, _provider) = disk.start([]);
+    let (host, _provider) = disk.start([]).await;
     let resumed = host.resume().await.unwrap();
     assert_eq!((resumed.instances, resumed.calls), (1, 0));
     assert_eq!(outcome(&host, &instance, root).await, replied("hello"));
@@ -482,19 +635,19 @@ async fn test_clients_are_told_how_calls_ended_before_the_restart() {
 
 #[tokio::test]
 async fn test_a_call_of_another_image_fails() {
-    let disk = Disk::default();
-    let (host, provider) = disk.start([]);
+    let disk = Disk::new().await;
+    let (host, provider) = disk.start([]).await;
     let (client, mut notices) = connect(&host).await;
     let (instance, root) = call(&client, "chat").await;
     asked(&provider, 1).await;
     stop(host, &mut notices).await;
 
     let changed = PATCHES.replace("max_turns 3", "max_turns 4");
-    let (host, _provider) = disk.start_with(&changed, []);
+    let (host, _provider) = disk.start_with("here", &changed, []).await;
     assert_eq!(host.resume().await.unwrap().failed, 1);
     let error = failed(outcome(&host, &instance, root).await);
     assert!(error.contains("another image"), "{error}");
-    assert_eq!(disk.kept.tree(root), []);
+    assert_eq!(disk.tree(root).await, []);
     // The instance is still of use.
     let (client, _notices) = connect(&host).await;
     assert_eq!(client.request(ListInstances {}).await.unwrap().len(), 1);
@@ -505,22 +658,27 @@ async fn test_a_call_of_another_image_fails() {
 async fn restart_after_reading(name: &str, copies: bool) -> CallOutcome {
     let disk = Disk {
         factories: boxes(name, copies),
-        ..Disk::default()
+        ..Disk::new().await
     };
     let read = calls("read_file", json!({"path": "a.txt"}));
-    let (host, provider) = disk.start_with(READER, [read]);
+    let (host, provider) = disk.start_with("here", READER, [read]).await;
     let (client, mut notices) = connect(&host).await;
     let (instance, root) = call(&client, "reader").await;
     provider.gate.add_permits(1);
     asked(&provider, 2).await;
     stop(host, &mut notices).await;
 
-    let (host, provider) = disk.start_with(READER, [Message::assistant("read it")]);
+    let (host, provider) = disk
+        .start_with("here", READER, [Message::assistant("read it")])
+        .await;
     host.resume().await.unwrap();
     provider.gate.add_permits(1);
     let ended = outcome(&host, &instance, root).await;
     // What's gone is only held against the calls that used it.
-    assert!(disk.kept.instances.lock().unwrap()[0].made.is_empty());
+    assert_eq!(
+        disk.look().await.made(&instance).await.unwrap(),
+        Vec::<String>::new()
+    );
     ended
 }
 
@@ -537,35 +695,234 @@ async fn test_a_call_whose_instance_holds_nothing_goes_on() {
 }
 
 #[tokio::test]
-async fn test_an_instance_past_its_limit_isnt_resumed() {
-    let disk = Disk::default();
-    let (host, provider) = disk.start([]);
+async fn test_an_instance_past_its_time_isnt_resumed() {
+    let disk = Disk::keeping(Duration::ZERO).await;
+    let (host, provider) = disk.start([]).await;
     let (client, mut notices) = connect(&host).await;
-    let (_, root) = call(&client, "chat").await;
+    // It lasts as long as the client, which nobody waits for.
+    let (instance, root) = call_in(&client, "chat", Lifetime::Connection).await;
     asked(&provider, 1).await;
     stop(host, &mut notices).await;
-    {
-        let mut instances = disk.kept.instances.lock().unwrap();
-        let kept = &mut instances[0].instance;
-        kept.expires_at = kept.created_at;
-    }
-    let (host, _provider) = disk.start([]);
+    let (host, _provider) = disk.start([]).await;
     assert_eq!(host.resume().await.unwrap(), Resumed::default());
-    assert!(disk.kept.instances.lock().unwrap().is_empty());
-    assert_eq!(disk.kept.tree(root), []);
+    let left = disk.look().await.instance(&instance).await.unwrap();
+    assert!(left.is_none());
+    assert_eq!(disk.tree(root).await, []);
 }
 
 #[tokio::test]
 async fn test_discarding_closes_what_was_left() {
-    let disk = Disk::default();
-    let (host, provider) = disk.start([]);
+    let disk = Disk::new().await;
+    let (host, provider) = disk.start([]).await;
     let (client, mut notices) = connect(&host).await;
     let (_, root) = call(&client, "chat").await;
     asked(&provider, 1).await;
     stop(host, &mut notices).await;
 
-    let (host, _provider) = disk.start([]);
+    let (host, _provider) = disk.start([]).await;
     assert_eq!(host.discard().await.unwrap(), 1);
     assert_eq!(host.resume().await.unwrap(), Resumed::default());
-    assert_eq!(disk.kept.tree(root), []);
+    assert_eq!(disk.tree(root).await, []);
+}
+
+// MARK: Several servers
+
+/// Waits for a notice that `wanted` returns something for.
+async fn notice<T>(notices: &mut Notices, wanted: impl Fn(Notice) -> Option<T>) -> T {
+    within("a notice", async {
+        loop {
+            if let Some(found) = wanted(notices.recv().await.unwrap()) {
+                return found;
+            }
+        }
+    })
+    .await
+}
+
+fn ended(notice: Notice) -> Option<CallOutcome> {
+    match notice {
+        Notice::Ended { outcome, .. } => Some(outcome),
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn test_a_client_uses_an_instance_another_server_runs() {
+    let disk = Disk::new().await;
+    let replies = [Message::assistant("one"), Message::assistant("two")];
+    let (here, provider) = disk.start_with("here", PATCHES, replies).await;
+    let (there, idle) = disk.start_with("there", PATCHES, []).await;
+    let (client, _notices) = connect(&here).await;
+    let lifetime = Lifetime::Detached { seconds: None };
+    let created = client.request(CreateInstance { lifetime }).await.unwrap();
+    let instance = created.info.instance.clone();
+
+    let (client, mut notices) = connect(&there).await;
+    let listed = client.request(ListInstances {}).await.unwrap();
+    assert_eq!(listed, [created.info]);
+    let attach = AttachInstance {
+        instance: instance.clone(),
+    };
+    client.request(attach).await.unwrap();
+    let start = StartCall {
+        instance: instance.clone(),
+        side: Side::Image,
+        profile: "chat".to_owned(),
+        hook: "start".into(),
+        input: json!({"message": "hi"}),
+        session: None,
+        caller: None,
+    };
+    let root = client.request(start).await.unwrap();
+    asked(&provider, 1).await;
+    let say = SayToCall {
+        instance: instance.clone(),
+        root,
+        text: "and this".to_owned(),
+    };
+    assert!(client.request(say).await.unwrap());
+    // It's heard once the reply it came during is over.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    provider.gate.add_permits(2);
+    let conversation = notice(&mut notices, |notice| match notice {
+        Notice::Message {
+            conversation,
+            message,
+            ..
+        } if message == Message::assistant("two") => Some(conversation),
+        _ => None,
+    })
+    .await;
+    assert_eq!(notice(&mut notices, ended).await, replied("two"));
+    let read = ReadConversation {
+        instance: instance.clone(),
+        conversation,
+    };
+    let messages = client.request(read).await.unwrap();
+    let said: Vec<_> = messages
+        .iter()
+        .filter(|message| **message == Message::user("and this"))
+        .collect();
+    assert_eq!(said.len(), 1);
+    assert_eq!(idle.asked.available_permits(), 0);
+
+    client.request(CloseInstance { instance }).await.unwrap();
+    let reason = notice(&mut notices, |notice| match notice {
+        Notice::Closed { reason, .. } => Some(reason),
+        _ => None,
+    });
+    assert_eq!(reason.await, Closed::Asked);
+}
+
+#[tokio::test]
+async fn test_a_client_cancels_a_call_on_another_server() {
+    let disk = Disk::new().await;
+    let (here, provider) = disk.start_with("here", PATCHES, []).await;
+    let (there, _) = disk.start_with("there", PATCHES, []).await;
+    let (client, _notices) = connect(&here).await;
+    let (instance, root) = call(&client, "chat").await;
+    asked(&provider, 1).await;
+    let (client, _notices) = connect(&there).await;
+    let cancel = CancelCall {
+        instance: instance.clone(),
+        root,
+    };
+    client.request(cancel).await.unwrap();
+    let ended = outcome(&there, &instance, root).await;
+    assert_eq!(ended, CallOutcome::Cancelled);
+}
+
+#[tokio::test]
+async fn test_a_server_takes_over_when_another_stops() {
+    let disk = Disk::new().await;
+    let (here, provider) = disk.start_with("here", PATCHES, []).await;
+    let (there, second) = disk
+        .start_with("there", PATCHES, [Message::assistant("hello")])
+        .await;
+    let (client, mut notices) = connect(&here).await;
+    let (instance, root) = call(&client, "chat").await;
+    asked(&provider, 1).await;
+    // A client of the other server follows it from one to the other.
+    second.gate.add_permits(1);
+    let (client, mut following) = connect(&there).await;
+    let attach = AttachInstance {
+        instance: instance.clone(),
+    };
+    client.request(attach).await.unwrap();
+    stop(here, &mut notices).await;
+    assert_eq!(notice(&mut following, ended).await, replied("hello"));
+    assert_eq!(outcome(&there, &instance, root).await, replied("hello"));
+}
+
+#[tokio::test]
+async fn test_a_server_thats_been_replaced_stores_nothing_more() {
+    let disk = Disk::new().await;
+    if matches!(disk.work, Shared::Memory { .. }) {
+        // Conversations are kept apart from instances there.
+        return;
+    }
+    let (stale, provider) = disk.start([Message::assistant("too late")]).await;
+    let (client, mut notices) = connect(&stale).await;
+    let (instance, root) = call(&client, "chat").await;
+    asked(&provider, 1).await;
+    // It never hears of this. It only finds that it can't store anything.
+    let (host, second) = disk.start([Message::assistant("hello")]).await;
+    assert_eq!(host.resume().await.unwrap(), ONE);
+    provider.gate.add_permits(1);
+    within("the server to notice", stale.lost()).await;
+    second.gate.add_permits(1);
+    assert_eq!(outcome(&host, &instance, root).await, replied("hello"));
+    let messages = &second.script.seen()[0].messages;
+    assert!(!messages.contains(&Message::assistant("too late")));
+    stop(stale, &mut notices).await;
+}
+
+#[tokio::test]
+async fn test_a_silent_servers_instances_are_taken_over() {
+    let disk = Disk::new().await;
+    if matches!(disk.work, Shared::Memory { .. }) {
+        // Nobody notices there.
+        return;
+    }
+    let (host, provider) = disk.start([Message::assistant("hello")]).await;
+    provider.gate.add_permits(1);
+    let (work, tree, _) = disk.join("silent", "another".to_owned()).await;
+    let instance: InstanceRef = "left".to_owned().into();
+    let kept = KeptInstance {
+        instance: instance.clone(),
+        owner: Identity::local().owner,
+        created_at: chrono::Utc::now(),
+        expires_at: None,
+        running: 0,
+        closing: None,
+    };
+    work.keep(&kept, RecordId::generate().as_uuid())
+        .await
+        .unwrap();
+    let root = RecordId::generate();
+    let asked = AskedCall {
+        info: CallInfo {
+            root,
+            side: Side::Image,
+            profile: "chat".to_owned(),
+            session: None,
+            outcome: None,
+        },
+        hook: "start".into(),
+        input: json!({"message": "hi"}),
+        caller: None,
+        actor: Identity::local().actor,
+    };
+    assert!(work.ask(&instance, &asked).await.unwrap());
+    // It never says it's running, so the other has them soon.
+    drop(work);
+    let taken = tokio::time::timeout(Duration::from_secs(30), async {
+        while provider.asked.available_permits() == 0 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    taken.await.expect("another server takes over");
+    assert_eq!(outcome(&host, &instance, root).await, replied("hello"));
+    let error = tree.apply(&[]).await.unwrap_err();
+    assert!(error.is::<Lost>(), "{error:#}");
 }

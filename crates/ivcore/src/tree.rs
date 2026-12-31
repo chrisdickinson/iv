@@ -8,7 +8,7 @@ use indexmap::IndexSet;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::harness::{Authority, CallOptions};
+use crate::harness::{Authority, CallOptions, CallOutcome};
 use crate::name::{ImageHash, InstanceId, NodeId, PatchName, Principal, RecordId, SessionId};
 use crate::patch::{Edge, NodeKind, Patch};
 
@@ -466,6 +466,8 @@ pub enum TreeChange {
         reason: Removal,
         /// Why the record failed, when `reason` is [`Removal::Failed`].
         error: Option<String>,
+        /// How the call ended, when the record is its Root Frame.
+        outcome: Option<CallOutcome>,
     },
     /// Another harness went on with the call of a Root Frame it was left.
     Resume {

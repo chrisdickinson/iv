@@ -9,13 +9,13 @@ use std::time::Duration;
 use anyhow::Context;
 use clap::Args;
 use indexmap::IndexMap;
-use ivagent::server::{self, Host, WorkStore};
+use ivagent::server::{self, Host, MemoryWork, WorkStore};
 use ivagent::{
     AgentEvent, ConversationStore, FactoryBinding, Image, MemoryStore, Registry, Runtime, Services,
 };
 use ivconfig::{Config, RunnerConfig};
 use ivcore::{HarnessHandle, TreeStore};
-use ivstore::PgStore;
+use ivstore::{PgStore, Place};
 use tokio::sync::broadcast;
 
 /// How long an exit waits for instances to be cleaned up.
@@ -184,33 +184,36 @@ impl Harness {
     /// Checks its factories and triggers, and serves it to clients, giving a
     /// detached instance no more time than `limit`.
     pub async fn host(self, limit: Duration) -> anyhow::Result<Arc<Host>> {
-        self.keeping(limit, None).await
+        self.check().await?;
+        self.keeping(limit, Arc::new(MemoryWork::new(GRACE))).await
     }
 
-    /// Hosts it as [`Harness::host`] does, at `address`, where the next harness
-    /// can resume its detached instances if there's a database to keep them in.
-    /// Returns it before it's resumed what the last one left.
-    pub async fn host_at(self, address: SocketAddr, limit: Duration) -> anyhow::Result<Arc<Host>> {
-        let work = match &self.database {
-            Some(database) => database.work(&address.to_string()).await?,
-            None => None,
-        };
-        if work.is_none() && self.database.is_some() {
-            tracing::warn!(
-                "another server at {address} is using the database, so detached instances will \
-                 close with this one"
-            );
-        }
-        self.keeping(limit, work.map(|work| Arc::new(work) as Arc<dyn WorkStore>))
-            .await
-    }
-
-    async fn keeping(
+    /// Hosts it as [`Harness::host`] does, as a server of `pool` listening at
+    /// `address`. With a database, the pool's servers go on with each other's
+    /// instances. Returns it before it's resumed what the last one here left.
+    pub async fn host_at(
         self,
+        address: SocketAddr,
+        pool: Option<String>,
         limit: Duration,
-        work: Option<Arc<dyn WorkStore>>,
     ) -> anyhow::Result<Arc<Host>> {
         self.check().await?;
+        let Some(database) = &self.database else {
+            anyhow::ensure!(pool.is_none(), "a pool's servers share a database");
+            return self.keeping(limit, Arc::new(MemoryWork::new(GRACE))).await;
+        };
+        let address = address.to_string();
+        let place = Place {
+            pool: pool.unwrap_or_else(|| address.clone()),
+            address,
+            image: self.runtime.image.to_string(),
+            grace: GRACE,
+        };
+        let work = database.join(place).await?;
+        self.keeping(limit, Arc::new(work)).await
+    }
+
+    async fn keeping(self, limit: Duration, work: Arc<dyn WorkStore>) -> anyhow::Result<Arc<Host>> {
         let triggers = self.runner.triggers(&self.runtime)?;
         Ok(Host::new(server::Options {
             harness: self.handle,
@@ -220,7 +223,6 @@ impl Harness {
             triggers,
             limit,
             work,
-            grace: GRACE,
         }))
     }
 }

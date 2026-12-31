@@ -53,7 +53,7 @@ the answer follows the arrow.
   - [x] Outer actions silently empty on exhaustion; root frames get *exhausted*. Reconcile. → exhaustion propagates outward to the Root Frame
   - [ ] Recovery: retry transient provider errors? Let a patch handle a failure (e.g. an error output) instead of failing the whole call?
     - A **Call Action** routes a failed tool invocation to its `error` output; other actions still fail the call
-- [ ] Resume semantics → a server's detached instances resume (docs/server.md); other live records left by a dead process are logged `abandoned` and dropped at startup
+- [ ] Resume semantics → a server's instances resume, on another server if there is one (docs/server.md); other live records left by a dead process are logged `abandoned` and dropped at startup
   - [x] Resumed leaves re-execute: state at-least-once → each action says how it resumes (`Intrinsic::resume`), and fails by default
   - [x] Tool side effects repeat; idempotency expectations? → an interrupted tool call isn't repeated; the model is told and decides
   - [x] Agents restart their conversation (record holds only input) → they go on from its last whole message
@@ -161,6 +161,8 @@ the answer follows the arrow.
 - [ ] Harnesses inside harnesses: an inner one asks the outer for completions, so no provider key enters a VM
 - [ ] Budgets per owner
 - [x] ivtui reconnects when its connection drops, within a minute to what it was running; see `docs/server.md`
+- [x] Postgres is the record of instances, so servers of a `--pool` share them and take over from each other; see `docs/server.md`
+- [ ] Move instances to a server that joins, rather than only from one that leaves
 
 ## MicroVMs
 
