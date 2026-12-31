@@ -8,6 +8,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use indexmap::IndexMap;
 use iv_tests::ScriptedProvider;
+use ivagent::mcp::{self, McpServer, Transport};
 use ivagent::server::protocol::{
     AttachInstance, Attached, CallInfo, CancelCall, CloseInstance, Closed, CreateInstance,
     CreateSession, Hello, InstanceRef, Lifetime, ListInstances, ListSessions, Notice,
@@ -15,12 +16,12 @@ use ivagent::server::protocol::{
 };
 use ivagent::server::{self, Client, Host, Identity, Notices, Options};
 use ivagent::{
-    Capability, Deployment, MemoryStore, ProviderBinding, ProviderPath, REPLY, Registry, START,
-    Services, Side,
+    Capability, Connection, Deployment, MemoryStore, ProviderBinding, ProviderPath, REPLY,
+    Registry, START, Scope, Services, Side,
 };
 use ivcore::{CallOutcome, SessionId};
 use ivllm::{Delta, Deltas, Message, Part, Provider, ProviderError, Request, Response, ToolCall};
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::sync::{Semaphore, broadcast};
 
 const PATCHES: &str = r#"
@@ -31,9 +32,11 @@ instance helpers "helpers"
 
 export {
     profile chat "patch:chat" { passing helpers "helpers" }
+    profile echo "patch:echo"
 }
 
 patch chat {
+    description "Answers a message."
     input helpers "helpers"
     hook start {
         param message "string"
@@ -45,6 +48,18 @@ patch chat {
         reply "reply"
     }
     terminal reply { param text "string" }
+}
+
+patch echo {
+    hook once {
+        param text "string"
+        out "said"
+    }
+    hook again {
+        param text "string"
+        out "said"
+    }
+    terminal said { param text "string" }
 }
 
 patch helper {
@@ -599,4 +614,249 @@ async fn test_a_client_of_another_version_is_refused() {
     };
     let error = client.request(hello).await.unwrap_err();
     assert!(error.to_string().contains("version"), "{error}");
+}
+
+// MARK: MCP
+
+/// Serves `host`, returning where MCP is.
+async fn serve_mcp(host: Arc<Host>) -> String {
+    let listener = server::listen("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(server::serve(listener, host));
+    format!("http://{address}{}", mcp::server::PATH)
+}
+
+/// Returns a request in [`mcp::server::STATELESS_VERSION`], as it asks for one.
+fn stateless(url: &str, method: &str, mut params: Value) -> reqwest::RequestBuilder {
+    let version = mcp::server::STATELESS_VERSION;
+    params["_meta"]["io.modelcontextprotocol/protocolVersion"] = json!(version);
+    params["_meta"]["io.modelcontextprotocol/clientCapabilities"] = json!({});
+    let mut request = reqwest::Client::new()
+        .post(url)
+        .header("mcp-protocol-version", version)
+        .header("mcp-method", method);
+    if let Some(name) = params["name"].as_str() {
+        request = request.header("mcp-name", name);
+    }
+    request.json(&json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
+}
+
+/// Returns the next message of a response that's a stream of them.
+async fn event(response: &mut reqwest::Response, read: &mut String) -> Option<Value> {
+    loop {
+        if let Some((event, rest)) = read.split_once("\n\n") {
+            let data = event.strip_prefix("data: ").map(str::to_owned);
+            *read = rest.to_owned();
+            if let Some(data) = data {
+                return Some(serde_json::from_str(&data).unwrap());
+            }
+            continue;
+        }
+        let chunk = tokio::time::timeout(Duration::from_secs(10), response.chunk());
+        let chunk = chunk.await.expect("it says more").unwrap()?;
+        read.push_str(std::str::from_utf8(&chunk).unwrap());
+    }
+}
+
+/// Waits until every instance `client` can see is closed.
+async fn until_no_instances(client: &Client) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !client.request(ListInstances {}).await.unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the instances close");
+}
+
+#[tokio::test]
+async fn test_exports_are_mcp_tools_another_harness_can_call() {
+    let (host, provider) = host(HOUR, [Message::assistant("hello")]);
+    let url = serve_mcp(host.clone()).await;
+    let auth = mcp::Auth::None;
+    let client = McpServer::new(Transport::Http { url, auth })
+        .open(&Scope::Runner)
+        .await
+        .unwrap();
+    let offers = client.tools().await.unwrap();
+    let offered: Vec<_> = offers
+        .iter()
+        .map(|offer| (offer.name.as_str(), offer.description.as_deref().unwrap()))
+        .collect();
+    let echo = |hook| format!("Calls the `echo` patch through its `{hook}` hook.");
+    let (once, again) = (echo("once"), echo("again"));
+    assert_eq!(
+        offered,
+        [
+            ("chat", "Answers a message."),
+            ("echo_once", &once),
+            ("echo_again", &again),
+        ]
+    );
+    let returned = json!({"terminal": "reply", "output": {"text": "hello"}});
+    let returns = offers[0].returns.as_ref().unwrap();
+    returns.validate(&returned).unwrap();
+    let elsewhere = json!({"terminal": "said", "output": {"text": "hello"}});
+    returns.validate(&elsewhere).unwrap_err();
+
+    provider.gate.add_permits(1);
+    let result = client.call("chat", json!({"message": "hi"})).await;
+    assert_eq!(result.unwrap(), returned);
+    let result = client.call("echo_again", json!({"text": "hi"})).await;
+    let returned = json!({"terminal": "said", "output": {"text": "hi"}});
+    assert_eq!(result.unwrap(), returned);
+    let error = client.call("chat", json!({"text": "hi"})).await;
+    let error = error.unwrap_err().to_string();
+    assert!(error.contains("invalid input for `start`"), "{error}");
+    // A patch the image doesn't export.
+    let error = client.call("helper", json!({"message": "hi"})).await;
+    let error = error.unwrap_err().to_string();
+    assert!(error.contains("no tool `helper`"), "{error}");
+
+    // Each call's instance closes once it's answered.
+    let (watching, _notices) = host.connect(Identity::local(), "test").await.unwrap();
+    until_no_instances(&watching).await;
+}
+
+#[tokio::test]
+async fn test_an_mcp_client_is_told_what_models_write() {
+    let (host, provider) = host(
+        HOUR,
+        [
+            calls_helper(),
+            Message::assistant("helped"),
+            Message::assistant("héllo"),
+        ],
+    );
+    let url = serve_mcp(host).await;
+    let params = json!({
+        "name": "chat",
+        "arguments": {"message": "hi"},
+        "_meta": {"progressToken": "t"},
+    });
+    let mut response = stateless(&url, "tools/call", params).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let (mut read, mut told) = (String::new(), 0);
+    let mut messages: Vec<String> = Vec::new();
+    // By agent and part, as `iv/delta` puts it together.
+    let mut written: IndexMap<(String, String), String> = IndexMap::new();
+    let answer = loop {
+        let event = event(&mut response, &mut read).await.expect("an answer");
+        let params = &event["params"];
+        if event["method"].is_null() {
+            break event;
+        }
+        assert_eq!(event["method"], "notifications/progress");
+        assert_eq!(params["progressToken"], "t");
+        let progress = params["progress"].as_u64().unwrap();
+        assert!(progress > told, "{progress} after {told}");
+        told = progress;
+        messages.push(params["message"].as_str().unwrap().to_owned());
+        let delta = &params["_meta"]["iv/delta"];
+        let text = |key: &str| delta[key].as_str().unwrap().to_owned();
+        let so_far = written.entry((text("agent"), text("part"))).or_default();
+        so_far.truncate(delta["at"].as_u64().unwrap() as usize);
+        so_far.push_str(&text("text"));
+        // It's told before the model is done.
+        if messages.last().unwrap().ends_with("hél") {
+            provider.gate.add_permits(1);
+        }
+    };
+    let result = &answer["result"];
+    assert_eq!(answer["id"], 1);
+    assert_eq!(result["resultType"], "complete");
+    let returned = json!({"terminal": "reply", "output": {"text": "héllo"}});
+    assert_eq!(result["structuredContent"], returned);
+    let of = |agent: &str, part: &str| written[&(agent.to_owned(), part.to_owned())].as_str();
+    assert_eq!(of("chat/agent", "reasoning"), "A greeting.");
+    assert_eq!(of("chat/agent", "content"), "héllo");
+    // A subagent's says whose it is.
+    for expected in ["A greeting.", "helper/agent: hél", "héllo"] {
+        assert!(messages.iter().any(|m| m == expected), "{messages:?}");
+    }
+    assert_eq!(event(&mut response, &mut read).await, None);
+}
+
+#[tokio::test]
+async fn test_hanging_up_on_an_mcp_call_cancels_it() {
+    let (host, _provider) = host(HOUR, []);
+    let (watching, mut notices) = host.connect(Identity::local(), "test").await.unwrap();
+    let url = serve_mcp(host).await;
+    let params = json!({"name": "chat", "arguments": {"message": "hi"}});
+    let response = stateless(&url, "tools/call", params).send().await.unwrap();
+    let started = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let listed = watching.request(ListInstances {}).await.unwrap();
+            if let [info] = listed.as_slice()
+                && info.running == 1
+            {
+                return info.instance.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    let instance = started.await.expect("the call starts");
+    watching.request(AttachInstance { instance }).await.unwrap();
+    drop(response);
+    assert_eq!(next(&mut notices, ended).await, CallOutcome::Cancelled);
+    until_no_instances(&watching).await;
+}
+
+#[tokio::test]
+async fn test_mcp_requests_that_say_their_version_are_held_to_it() {
+    let (host, _provider) = host(HOUR, []);
+    let url = serve_mcp(host).await;
+    let send = async |request: reqwest::RequestBuilder| {
+        let response = request.send().await.unwrap();
+        let status = response.status().as_u16();
+        (status, response.json::<Value>().await.unwrap())
+    };
+    let version = mcp::server::STATELESS_VERSION;
+    let supported = json!([version, mcp::PROTOCOL_VERSION]);
+
+    let (status, found) = send(stateless(&url, "server/discover", json!({}))).await;
+    assert_eq!(status, 200);
+    assert_eq!(found["result"]["supportedVersions"], supported);
+    assert_eq!(found["result"]["cacheScope"], "private");
+    let (status, listed) = send(stateless(&url, "tools/list", json!({}))).await;
+    assert_eq!((status, &listed["result"]["ttlMs"]), (200, &json!(0)));
+    let (status, refused) = send(stateless(&url, "resources/list", json!({}))).await;
+    assert_eq!((status, &refused["error"]["code"]), (404, &json!(-32601)));
+
+    let post = |body_version: &str, headers: [&str; 2]| {
+        let meta = json!({
+            "io.modelcontextprotocol/protocolVersion": body_version,
+            "io.modelcontextprotocol/clientCapabilities": {},
+        });
+        let params = json!({"_meta": meta});
+        reqwest::Client::new()
+            .post(&url)
+            .header("mcp-protocol-version", headers[0])
+            .header("mcp-method", headers[1])
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": params}))
+    };
+    let newer = post("2999-01-01", ["2999-01-01", "tools/list"]);
+    let (status, refused) = send(newer).await;
+    assert_eq!((status, &refused["error"]["code"]), (400, &json!(-32022)));
+    assert_eq!(refused["error"]["data"]["supported"], supported);
+    // Headers that say otherwise than the body.
+    for headers in [[version, "tools/call"], ["2025-06-18", "tools/list"]] {
+        let (status, refused) = send(post(version, headers)).await;
+        assert_eq!((status, &refused["error"]["code"]), (400, &json!(-32020)));
+    }
+}
+
+#[tokio::test]
+async fn test_web_pages_cant_use_mcp() {
+    let (host, _provider) = host(HOUR, []);
+    let url = serve_mcp(host).await;
+    let list = || stateless(&url, "tools/list", json!({}));
+    let status = async |request: reqwest::RequestBuilder| request.send().await.unwrap().status();
+    assert_eq!(status(list()).await, 200);
+    let page = list().header("origin", "https://example.com");
+    assert_eq!(status(page).await, 403);
+    let rebound = list().header("host", "example.com");
+    assert_eq!(status(rebound).await, 403);
 }

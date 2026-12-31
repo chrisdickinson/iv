@@ -47,7 +47,9 @@ per call. Everything a call into it starts, nested patches and jobs
 included, runs under that instance, and ends when the consumer disposes
 of it. Its profiles are patches, `profile <name> "patch:<patch>"`, each
 passing the instances its patch takes, as any [profile](#world-profile)
-does. The TUI, `ivcli call` and `patches`, and runner.kdl's triggers
+does. `ivsrv serve` also offers them to [other MCP
+clients](server.md#from-other-mcp-clients), each call in an instance of its
+own. The TUI, `ivcli call` and `patches`, and runner.kdl's triggers
 and middleware name these profiles, and reach no other patch of the image's; the rest are
 the module's own, reached through its worlds. One `export` per file, with
 at least one profile.
@@ -286,6 +288,9 @@ hooks are its inputs and its terminals its outputs. Agents are its nodes
 the TUI, from a runner `trigger`, through a [`profile`](#world-profile) of
 its interface, `patch:<name>`, or as an intercept. A runner may declare
 [patches of its own](runner-kdl.md#patch), written the same way.
+
+An optional `description` ([text](#text)) tells callers what it does: models,
+through a profile, and [other MCP clients](server.md#from-other-mcp-clients).
 
 ```kdl
 patch outline {

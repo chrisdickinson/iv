@@ -4,19 +4,20 @@
 //!
 //! [`Host`] is the harness's end, and [`Client`] a client's. They're joined by
 //! a [`Link`]: in one process, a [`pair`] of them, or a WebSocket ([`listen`]
-//! and [`dial`]).
+//! and [`dial`]). To other MCP clients, a harness is an MCP server, whose tools
+//! are the image's exports.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 
 use anyhow::Context;
 use axum::Router;
-use axum::extract::State;
 use axum::extract::ws::{self, WebSocketUpgrade};
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Json, State};
 use axum::http::uri::Authority;
-use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::{IntoResponse, Response};
-use axum::routing::any;
+use axum::http::{HeaderMap, StatusCode, header, request};
+use axum::response::Response;
+use axum::routing::{any, post};
 use futures::{Sink, SinkExt, Stream, StreamExt};
 use serde_json::Value;
 use tokio::net::{TcpListener, TcpStream};
@@ -26,8 +27,12 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use url::Url;
 
 pub mod client;
+mod exports;
 pub mod host;
 pub mod protocol;
+
+use crate::mcp;
+use exports::Exports;
 
 pub use client::{Client, Notices};
 pub use host::{Host, Identity, Options};
@@ -92,23 +97,51 @@ pub async fn listen(address: SocketAddr) -> anyhow::Result<TcpListener> {
         .with_context(|| format!("listening on {address}"))
 }
 
-/// Serves `host` to clients that connect to `listener`, from [`listen`], at
-/// [`PATH`].
+/// Serves `host` to clients that connect to `listener`, from [`listen`]: its
+/// own at [`PATH`], and MCP's at [`mcp::server::PATH`].
 pub async fn serve(listener: TcpListener, host: Arc<Host>) -> std::io::Result<()> {
-    let router = Router::new().route(PATH, any(upgrade)).with_state(host);
+    let mcp = post(answer).layer(DefaultBodyLimit::max(mcp::server::BODY_LIMIT));
+    let router = Router::new()
+        .route(PATH, any(upgrade))
+        .route(mcp::server::PATH, mcp)
+        .with_state(host);
     axum::serve(listener, router).await
 }
 
-async fn upgrade(
+/// Says who a request is from, whatever it's for. Every handler takes one, so
+/// this is where logging in would go.
+impl<S: Sync> FromRequestParts<S> for Identity {
+    type Rejection = (StatusCode, &'static str);
+
+    async fn from_request_parts(
+        parts: &mut request::Parts,
+        _state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        let headers = &parts.headers;
+        // Browsers let any page reach this machine, and name the page. A page
+        // whose domain resolves here names that as the host.
+        if headers.contains_key(header::ORIGIN) || !headers.get(header::HOST).is_some_and(loopback)
+        {
+            return Err((StatusCode::FORBIDDEN, "web pages can't use this server"));
+        }
+        Ok(Self::local())
+    }
+}
+
+async fn answer(
+    identity: Identity,
     State(host): State<Arc<Host>>,
     headers: HeaderMap,
+    Json(message): Json<Value>,
+) -> Response {
+    mcp::server::answer(Arc::new(Exports::new(host, identity)), &headers, message).await
+}
+
+async fn upgrade(
+    identity: Identity,
+    State(host): State<Arc<Host>>,
     socket: WebSocketUpgrade,
 ) -> Response {
-    // Browsers let any page open a WebSocket to this machine, and name the
-    // page. A page whose domain resolves here names that as the host.
-    if headers.contains_key(header::ORIGIN) || !headers.get(header::HOST).is_some_and(loopback) {
-        return (StatusCode::FORBIDDEN, "web pages can't use this server").into_response();
-    }
     socket
         .max_message_size(MESSAGE_LIMIT)
         .max_frame_size(MESSAGE_LIMIT)
@@ -121,7 +154,7 @@ async fn upgrade(
                     _ => None,
                 },
             );
-            host.serve(Identity::local(), link)
+            host.serve(identity, link)
         })
 }
 

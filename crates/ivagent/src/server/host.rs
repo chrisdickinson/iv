@@ -201,6 +201,7 @@ fn profiles(world: &ExportWorld) -> IndexMap<String, Profile> {
         .map(|(name, patch)| {
             let profile = Profile {
                 hooks: patch.hooks().map(own).collect(),
+                descriptions: world.descriptions(name),
                 terminals: patch.terminals().map(own).collect(),
                 images: images(name),
             };
