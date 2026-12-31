@@ -31,8 +31,8 @@ use crate::interface::{Interface, Linked, ProfileError, ProfileSpec, Rename};
 use crate::link::{LinkContext, LinkedWorld, ProviderBinding, Registry};
 use crate::middleware::{Layer, LayerKind, NEXT, NextArgs, Site, Stack, fit, intercept_input};
 use crate::mint::{
-    AttachSpec, Backing, Factories, FactoryBinding, Makes, Mint, MintProfile, MintSpec, Minting,
-    Placement, Resolve, SlotTool,
+    AttachSpec, Backing, Factories, FactoryBinding, Keeper, Makes, Mint, MintProfile, MintSpec,
+    Minting, Placement, Resolve, SlotTool,
 };
 use crate::text::ProviderPath;
 use crate::tools::patch::{Agents, Calls, Shared};
@@ -485,6 +485,12 @@ pub struct Runtime {
 }
 
 impl Runtime {
+    /// Tells `keeper` of the instances made from now on that a restart would
+    /// lose. Later calls are ignored.
+    pub(crate) fn kept_by(&self, keeper: Arc<dyn Keeper>) {
+        let _ = self.exports.agents().shared().calls.keeper.set(keeper);
+    }
+
     /// The patches of `side`.
     pub fn world(&self, side: Side) -> Option<&Arc<ExportWorld>> {
         match side {

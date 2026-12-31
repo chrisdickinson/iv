@@ -24,6 +24,7 @@ use crate::facilitator::{Facilitator, FacilitatorParts, IMAGES, REPLY};
 use crate::image::{Capability, Reason, Requirement};
 use crate::interface::{Interface, Linked, ProfileError, ProfileSpec, ToolSpec};
 use crate::link::{LinkContext, LinkedWorld};
+use crate::mint::Handle;
 use crate::template::Template;
 use crate::text::{Parameters, ProviderPath, Text};
 use crate::tools::patch::Agents;
@@ -128,6 +129,11 @@ impl Intrinsic for Render {
             output[IMAGES] = images.clone();
         }
         Ok(vec![Emission::new(OUT, output)])
+    }
+
+    /// Rendering changes nothing, so it's done again.
+    async fn resume(&self, ctx: ActionContext, input: Value) -> anyhow::Result<Vec<Emission>> {
+        self.run(ctx, input).await
     }
 }
 
@@ -500,7 +506,20 @@ impl Intrinsic for SlotFacilitator {
     }
 
     async fn run(&self, ctx: ActionContext, input: Value) -> anyhow::Result<Vec<Emission>> {
-        // Held while the agent runs.
+        let (_held, facilitator) = self.bind(&ctx)?;
+        facilitator.run(ctx, input).await
+    }
+
+    async fn resume(&self, ctx: ActionContext, input: Value) -> anyhow::Result<Vec<Emission>> {
+        let (_held, facilitator) = self.bind(&ctx)?;
+        facilitator.resume(ctx, input).await
+    }
+}
+
+impl SlotFacilitator {
+    /// Returns a facilitator using the instance passed to `ctx`'s call, to
+    /// hold while the agent runs.
+    fn bind(&self, ctx: &ActionContext) -> anyhow::Result<(Handle, Facilitator)> {
         let passed = self.agents.slot(ctx.root, &self.slot)?;
         let pinned = passed.pinned()?;
         let mut profiles = Vec::with_capacity(self.profiles.len());
@@ -514,7 +533,6 @@ impl Intrinsic for SlotFacilitator {
             })?;
             profiles.push(linked.declared_as(declared));
         }
-        let facilitator = self.unbound.bind(profiles.iter())?;
-        facilitator.run(ctx, input).await
+        Ok((passed, self.unbound.bind(profiles.iter())?))
     }
 }

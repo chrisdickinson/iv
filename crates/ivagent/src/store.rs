@@ -32,7 +32,7 @@ pub struct Entry {
 pub struct NewConversation<'a> {
     pub agent: &'a str,
     pub session: Option<SessionId>,
-    /// The facilitator record that started the conversation.
+    /// The facilitator record starting the conversation.
     pub record: RecordId,
     pub provider: &'a str,
     pub model: &'a str,
@@ -71,8 +71,13 @@ pub trait ConversationStore: Send + Sync {
         agent: &str,
     ) -> anyhow::Result<Option<ConversationId>>;
 
-    /// Returns the conversation the facilitator record `record` started.
-    async fn started_by(&self, record: RecordId) -> anyhow::Result<Option<ConversationId>>;
+    /// Returns the conversation the facilitator record `record` holds: the one
+    /// it started, or continued.
+    async fn held_by(&self, record: RecordId) -> anyhow::Result<Option<ConversationId>>;
+
+    /// Records that `record` continues the conversation, rather than whichever
+    /// held it before.
+    async fn hold(&self, conversation: ConversationId, record: RecordId) -> anyhow::Result<()>;
 
     async fn messages(&self, conversation: ConversationId) -> anyhow::Result<Vec<Message>>;
 
@@ -269,13 +274,22 @@ impl ConversationStore for MemoryStore {
             .map(|(id, _)| *id))
     }
 
-    async fn started_by(&self, record: RecordId) -> anyhow::Result<Option<ConversationId>> {
+    async fn held_by(&self, record: RecordId) -> anyhow::Result<Option<ConversationId>> {
         Ok(self
             .lock()
             .conversations
             .iter()
             .find(|(_, conversation)| conversation.record == record)
             .map(|(id, _)| *id))
+    }
+
+    async fn hold(&self, conversation: ConversationId, record: RecordId) -> anyhow::Result<()> {
+        self.lock()
+            .conversations
+            .get_mut(&conversation)
+            .ok_or_else(|| anyhow::anyhow!("no conversation `{conversation}`"))?
+            .record = record;
+        Ok(())
     }
 
     async fn messages(&self, conversation: ConversationId) -> anyhow::Result<Vec<Message>> {

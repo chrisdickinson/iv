@@ -8,6 +8,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+anyhow.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 base64.workspace = true
@@ -22,7 +23,6 @@ tokio.workspace = true
 url.workspace = true
 
 [dev-dependencies]
-anyhow.workspace = true
 iv-microvm.workspace = true
 ivscript.workspace = true
 ivtui.workspace = true

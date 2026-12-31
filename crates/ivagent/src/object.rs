@@ -52,6 +52,11 @@ impl Intrinsic for RenderObject {
         }
         Ok(vec![Emission::new(OUT, Value::Object(object))])
     }
+
+    /// Rendering changes nothing, so it's done again.
+    async fn resume(&self, ctx: ActionContext, input: Value) -> anyhow::Result<Vec<Emission>> {
+        self.run(ctx, input).await
+    }
 }
 
 /// Constructs [`OBJECT`] from its fields.

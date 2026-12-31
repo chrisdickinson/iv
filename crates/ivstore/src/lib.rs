@@ -1,4 +1,5 @@
-//! Postgres storage for conversations and the Activation Tree.
+//! Postgres storage for conversations, the Activation Tree, and detached
+//! instances.
 
 use std::sync::Arc;
 
@@ -13,6 +14,10 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgConnection, PgPool};
 use tokio::sync::Mutex;
 use uuid::Uuid;
+
+mod work;
+
+pub use work::PgWork;
 
 #[derive(Clone, Debug)]
 pub struct PgStore {
@@ -84,21 +89,28 @@ impl PgStore {
         Ok(settled)
     }
 
-    /// Removes records left by a previous process, logging each as
-    /// abandoned, and returns how many there were. The harness does not yet
-    /// resume durable execution, so these records can never complete.
+    /// Removes records left by a previous process, logging each as abandoned,
+    /// and returns how many there were. Those of a detached instance's calls
+    /// stay until its time limit, for its server to resume.
     async fn abandon_stale_records(&self) -> anyhow::Result<u64> {
         let mut tx = self.pool.begin().await?;
-        sqlx::query(
-            "insert into activation_events (record_id, kind) \
-             select id, 'abandoned' from activation_records",
+        sqlx::query("delete from detached_instances where expires_at <= now()")
+            .execute(&mut *tx)
+            .await?;
+        let removed = sqlx::query(
+            "with recursive kept as ( \
+               select root as id from detached_calls where outcome is null \
+               union all \
+               select r.id from activation_records r join kept on r.parent_id = kept.id \
+             ), gone as ( \
+               delete from activation_records r \
+               where not exists (select from kept where kept.id = r.id) returning r.id \
+             ) \
+             insert into activation_events (record_id, kind) select id, 'abandoned' from gone",
         )
         .execute(&mut *tx)
-        .await?;
-        let removed = sqlx::query("delete from activation_records")
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
+        .await?
+        .rows_affected();
         tx.commit().await?;
         Ok(removed)
     }
@@ -261,13 +273,22 @@ impl ConversationStore for PgStore {
         Ok(row.map(|(id,)| id.into()))
     }
 
-    async fn started_by(&self, record: RecordId) -> anyhow::Result<Option<ConversationId>> {
+    async fn held_by(&self, record: RecordId) -> anyhow::Result<Option<ConversationId>> {
         let row: Option<(Uuid,)> =
             sqlx::query_as("select id from conversations where record_id = $1 limit 1")
                 .bind(record.as_uuid())
                 .fetch_optional(&self.pool)
                 .await?;
         Ok(row.map(|(id,)| id.into()))
+    }
+
+    async fn hold(&self, conversation: ConversationId, record: RecordId) -> anyhow::Result<()> {
+        sqlx::query("update conversations set record_id = $2 where id = $1")
+            .bind(conversation.as_uuid())
+            .bind(record.as_uuid())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     async fn messages(&self, conversation: ConversationId) -> anyhow::Result<Vec<Message>> {
@@ -322,6 +343,7 @@ impl TreeStore for PgStore {
         let mut tx = self.pool.begin().await?;
         for change in changes {
             let (record, kind, detail) = match change {
+                TreeChange::Resume { id } => (*id, "resumed", None),
                 TreeChange::Insert(record) => {
                     sqlx::query(
                         "insert into activation_records \

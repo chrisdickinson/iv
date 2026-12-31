@@ -104,7 +104,18 @@ pub trait Intrinsic: Send + Sync {
 
     /// Executes the action against `input`, returning the activations to emit.
     async fn run(&self, ctx: ActionContext, input: Value) -> anyhow::Result<Vec<Emission>>;
+
+    /// Goes on with an execution that a harness was running when it stopped,
+    /// under the same record. Nothing says how far it got, and what it did may
+    /// not bear repeating, so an action fails unless it knows better.
+    async fn resume(&self, _ctx: ActionContext, _input: Value) -> anyhow::Result<Vec<Emission>> {
+        anyhow::bail!(INTERRUPTED)
+    }
 }
+
+/// Why an action that a harness was running when it stopped has no result.
+pub const INTERRUPTED: &str = "the harness restarted before this returned; it may have finished, \
+                               or done part of its work";
 
 /// An intrinsic backed by a closure.
 pub struct FnIntrinsic<F> {

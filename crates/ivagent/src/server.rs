@@ -30,12 +30,14 @@ pub mod client;
 mod exports;
 pub mod host;
 pub mod protocol;
+pub mod work;
 
 use crate::mcp;
 use exports::Exports;
 
 pub use client::{Client, Notices};
-pub use host::{Host, Identity, Options};
+pub use host::{Host, Identity, Options, Resumed};
+pub use work::{KeptInstance, Left, WorkStore};
 
 /// Where a harness serves its clients.
 pub const PATH: &str = "/iv";

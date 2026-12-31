@@ -53,11 +53,14 @@ the answer follows the arrow.
   - [x] Outer actions silently empty on exhaustion; root frames get *exhausted*. Reconcile. → exhaustion propagates outward to the Root Frame
   - [ ] Recovery: retry transient provider errors? Let a patch handle a failure (e.g. an error output) instead of failing the whole call?
     - A **Call Action** routes a failed tool invocation to its `error` output; other actions still fail the call
-- [ ] Resume semantics (v1 has none: live records left by a dead process are logged `abandoned` and dropped at startup)
-  - [ ] Resumed leaves re-execute: state at-least-once
-  - [ ] Tool side effects repeat; idempotency expectations?
-  - [ ] Agents restart their conversation (record holds only input)
-    - Conversations are now persisted, so a resumed Facilitator could continue from the store
+- [ ] Resume semantics → a server's detached instances resume (docs/server.md); other live records left by a dead process are logged `abandoned` and dropped at startup
+  - [x] Resumed leaves re-execute: state at-least-once → each action says how it resumes (`Intrinsic::resume`), and fails by default
+  - [x] Tool side effects repeat; idempotency expectations? → an interrupted tool call isn't repeated; the model is told and decides
+  - [x] Agents restart their conversation (record holds only input) → they go on from its last whole message
+  - [ ] Resume subagents and jobs, whose Root Frames end with the server
+  - [ ] Keep an instance a factory made (a VM, a copy) for the next server
+  - [ ] Resume a call after its image changes
+  - [ ] Keep what's said to a call until its agent has read it
 - [x] Cancellation across root frames
   - [x] Select cancelling an agent orphans subagent root frames started by its tools (cost leak) → the patch tool cancels the frame it started
   - [x] Consider linked-by-default cancellation with opt-out → not adopted; Root Frames stay independent and callers propagate
@@ -122,7 +125,8 @@ the answer follows the arrow.
 - [ ] Output rules, e.g. `yield-on match="Listening on"` for servers that never exit
 - [ ] Spill output past a threshold to `$IV_STATE_DIR/jobs/<id>.log`
 - [ ] Session lifetime: a job that outlives its call, whose end starts a turn in the session
-- [ ] Persist jobs (Postgres) for history; after a restart, tell the model a job was lost, as with unanswered calls
+- [ ] Persist jobs (Postgres) for history
+  - [x] After a restart, tell the model a job was lost, as with unanswered calls
 - [ ] Cap jobs per Root Frame
 - [ ] Code mode: async, interruptible Wasm (epoch interruption) so a script can be detached and cancelled
 

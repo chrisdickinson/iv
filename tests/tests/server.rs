@@ -163,6 +163,7 @@ fn host(limit: Duration, replies: impl IntoIterator<Item = Message>) -> (Arc<Hos
         events,
         triggers: Vec::new(),
         limit,
+        work: None,
     });
     (host, provider)
 }

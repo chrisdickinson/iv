@@ -23,12 +23,13 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use indexmap::IndexMap;
 use ivcore::schema::Kind;
 use ivcore::{
     ActionContext, CallOptions, CallOutcome, Emission, HarnessHandle, Intrinsic, OUT, Patch,
     RecordId, Schema, Signature,
 };
-use ivllm::ToolDefinition;
+use ivllm::{Message, ToolDefinition};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, oneshot, watch};
 
@@ -629,6 +630,41 @@ pub fn placeholder(job: &Job) -> Value {
     summary
 }
 
+/// Returns the jobs `messages` say are running and not that they ended, each as
+/// its id and tool.
+pub(crate) fn open(messages: &[Message]) -> Vec<String> {
+    let mut open: IndexMap<String, String> = IndexMap::new();
+    let mut hear = |summary: &str, tool: Option<&str>| {
+        let Ok(summary) = serde_json::from_str::<Value>(summary) else {
+            return;
+        };
+        let (Some(id), Some(status)) = (summary["id"].as_str(), summary["status"].as_str()) else {
+            return;
+        };
+        if status != "running" {
+            open.shift_remove(id);
+        } else if tool == summary["tool"].as_str() && summary["note"].is_string() {
+            open.insert(id.to_owned(), format!("`{id}` (`{}`)", tool.unwrap_or("?")));
+        }
+    };
+    for message in messages {
+        match message {
+            Message::Tool { name, content, .. } => hear(content, Some(name)),
+            Message::User { content, .. } => {
+                if let Some(ended) = content.strip_prefix(ENDED) {
+                    let lines = ended.lines().filter_map(|line| line.strip_prefix("- "));
+                    lines.for_each(|line| hear(line, None));
+                }
+            }
+            _ => {}
+        }
+    }
+    open.into_values().collect()
+}
+
+/// What a notice of jobs that ended opens with; one follows on each line.
+const ENDED: &str = "Background jobs ended:\n";
+
 /// How much of a job's latest output a placeholder or notice carries.
 const TAIL: usize = 2 * 1024;
 
@@ -648,7 +684,7 @@ pub fn notice(ended: &[(Arc<Job>, Outcome)]) -> Option<String> {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    Some(format!("Background jobs ended:\n{lines}"))
+    Some(format!("{ENDED}{lines}"))
 }
 
 #[cfg(test)]
@@ -703,6 +739,7 @@ mod tests {
             panic!("expected the call to yield");
         };
         assert_eq!(job.output.read(0, 100), "started\n");
+        let waited_on = placeholder(&job);
         assert_eq!(jobs.running().len(), 1);
         tokio::time::timeout(Duration::from_secs(5), jobs.inbox().arrival())
             .await
@@ -710,6 +747,17 @@ mod tests {
         let messages = jobs.inbox().drain();
         assert_eq!(messages.len(), 1);
         assert!(messages[0].contains(r#""result":"slept""#), "{messages:?}");
+        // A transcript that ends before the notice leaves it open.
+        let result = |name: &str, content: Value| Message::Tool {
+            call_id: "1".to_owned(),
+            name: name.to_owned(),
+            content: content.to_string(),
+            error: false,
+        };
+        let mut heard = vec![result("sleep", waited_on), Message::user("carry on")];
+        assert_eq!(open(&heard), ["`j1` (`sleep`)"]);
+        heard.push(Message::user(&messages[0]));
+        assert_eq!(open(&heard), Vec::<String>::new());
         // Posted once.
         assert!(jobs.inbox().is_empty());
     }

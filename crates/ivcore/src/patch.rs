@@ -294,6 +294,11 @@ impl Patch {
             .map_or(&[], Vec::as_slice)
     }
 
+    /// Returns the edges entering `node`.
+    pub fn edges_into(&self, node: &NodeId) -> impl Iterator<Item = &Edge> {
+        self.edges.iter().filter(move |edge| edge.to == *node)
+    }
+
     /// Returns the patch's input interface: each hook's name and schema.
     pub fn hooks(&self) -> impl Iterator<Item = (&NodeId, &Schema)> {
         self.interface(|kind| matches!(kind, NodeKind::Hook))

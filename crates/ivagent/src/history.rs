@@ -175,7 +175,7 @@ impl History {
                 .into_iter()
                 .map(|entry| (Some(entry.agent), entry.message))
                 .collect(),
-            None => match self.store.started_by(ctx.record).await? {
+            None => match self.store.held_by(ctx.record).await? {
                 Some(conversation) => self
                     .store
                     .messages(conversation)

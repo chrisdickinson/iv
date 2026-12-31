@@ -18,7 +18,7 @@ use crate::image::PatchBinding;
 use crate::interface::{Factory, Provided, Request};
 use crate::link::LinkedWorld;
 use crate::middleware::Pending;
-use crate::mint::{Live, Minting, Mints, Slots};
+use crate::mint::{Keeper, Live, Minting, Mints, Slots};
 use crate::world::{Tool, ToolImpl, ToolProfile};
 
 /// How deep patches may call patches through their tools, counting the
@@ -150,6 +150,8 @@ pub(crate) struct Calls {
     passed: Mutex<HashMap<RecordId, Slots>>,
     /// The agents of the image the runner links, which hold its own.
     image: OnceLock<Weak<Agents>>,
+    /// Told of the instances a restart would lose, if anything's kept.
+    pub(crate) keeper: OnceLock<Arc<dyn Keeper>>,
 }
 
 impl Calls {

@@ -54,16 +54,16 @@ methods! {
     ReadConversation => "iv/conversations/read" -> Vec<Message>;
 }
 
-/// Names an export instance to the harness holding it. Only that harness can
-/// read the id, so to a client it's text.
+/// Names an export instance to the harness holding it, and to the one that
+/// takes over a detached instance after a restart. It's only text: each harness
+/// has an id of its own for the instance.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct InstanceRef(String);
 
 impl InstanceRef {
-    /// Returns the id, if this harness made it.
-    pub(crate) fn id(&self) -> Option<InstanceId> {
-        self.0.parse().ok()
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
 }
 
@@ -308,7 +308,8 @@ pub enum Notice {
     #[serde(rename = "iv/missed")]
     Missed { instance: InstanceRef },
     /// The instance is closed, with every call into it. It's the last notice
-    /// of it.
+    /// of it. None comes when the harness stops and keeps the instance for the
+    /// next one: the connection just ends.
     #[serde(rename = "iv/closed")]
     Closed {
         instance: InstanceRef,
@@ -317,9 +318,9 @@ pub enum Notice {
 }
 
 impl Notice {
-    pub(crate) fn tree(instance: InstanceId, tree: TreeSnapshot) -> Self {
+    pub(crate) fn tree(instance: InstanceRef, tree: TreeSnapshot) -> Self {
         Self::Tree {
-            instance: instance.into(),
+            instance,
             records: tree.records,
         }
     }

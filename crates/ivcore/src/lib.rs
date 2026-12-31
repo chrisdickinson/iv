@@ -13,8 +13,10 @@ pub mod patch;
 pub mod schema;
 pub mod tree;
 
-pub use action::{ActionContext, Behavior, Emission, Intrinsic, Signature, intrinsic};
-pub use harness::{Authority, Call, CallError, CallOptions, CallOutcome, HarnessHandle, spawn};
+pub use action::{ActionContext, Behavior, Emission, INTERRUPTED, Intrinsic, Signature, intrinsic};
+pub use harness::{
+    Authority, Call, CallError, CallOptions, CallOutcome, HARNESS, HarnessHandle, spawn,
+};
 pub use name::{
     ImageHash, ImageHashError, InstanceId, InstanceIdError, NodeId, OUT, OutputName, PatchName,
     Principal, RecordId, SessionId, SessionKey,
@@ -24,4 +26,6 @@ pub use patch::{
     PatchBuilder, PatchSpec,
 };
 pub use schema::{Schema, SchemaError};
-pub use tree::{RecordState, RecordView, TreeChange, TreeSnapshot, TreeStore};
+pub use tree::{
+    RecordState, RecordView, ResumeError, StoredRecord, TreeChange, TreeSnapshot, TreeStore,
+};
