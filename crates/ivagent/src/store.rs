@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
 use ivcore::{Authority, Principal, RecordId, SessionId};
-use ivllm::{ConversationId, ConversationStatus, Message};
+use ivllm::{ConversationId, ConversationStatus, Delta, Message};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,6 +95,18 @@ pub enum AgentEvent {
         agent: Arc<str>,
         message: Message,
     },
+    /// More of a message its agent's model is writing. The whole message
+    /// follows, unless writing it fails.
+    Delta {
+        conversation: ConversationId,
+        session: Option<SessionId>,
+        root: RecordId,
+        authority: Authority,
+        agent: Arc<str>,
+        /// How many bytes of the message's part came before this.
+        at: usize,
+        delta: Delta,
+    },
     Status {
         conversation: ConversationId,
         session: Option<SessionId>,
@@ -120,6 +132,7 @@ impl AgentEvent {
     pub fn authority(&self) -> &Authority {
         match self {
             Self::Message { authority, .. }
+            | Self::Delta { authority, .. }
             | Self::Status { authority, .. }
             | Self::Inbox { authority, .. } => authority,
         }

@@ -16,4 +16,7 @@ pub use message::{
 };
 pub use mistral::{Mistral, MistralConfig};
 pub use openai::{OpenAiCompatible, OpenAiConfig, SendReasoning};
-pub use provider::{FinishReason, Provider, ProviderError, Request, Response, ToolChoice, Usage};
+pub use provider::{
+    Delta, Deltas, FinishReason, Part, Provider, ProviderError, Request, Response, ToolChoice,
+    Usage,
+};

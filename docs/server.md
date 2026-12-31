@@ -86,3 +86,11 @@ names.
 JSON-RPC 2.0 over a WebSocket at `/iv`, one message per text frame. The first
 request is `iv/hello`. The rest are in
 [`protocol.rs`](../crates/ivagent/src/server/protocol.rs).
+
+A client is sent notices of what happens in the instances it's attached to:
+each message of a conversation, calls ending, and the tree changing. While a
+model writes a message, `iv/delta` carries what it has written of its reasoning
+and its reply, at most every 50ms. That's only for showing meanwhile. The whole
+message always follows in an `iv/message`, unless writing it fails, so a client
+can ignore deltas or miss some. Only `openai` providers stream so far. With the
+others, a message shows when it's whole.

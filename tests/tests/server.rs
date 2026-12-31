@@ -19,7 +19,7 @@ use ivagent::{
     Services, Side,
 };
 use ivcore::{CallOutcome, SessionId};
-use ivllm::{Message, Provider, ProviderError, Request, Response, ToolCall};
+use ivllm::{Delta, Deltas, Message, Part, Provider, ProviderError, Request, Response, ToolCall};
 use serde_json::json;
 use tokio::sync::{Semaphore, broadcast};
 
@@ -81,7 +81,30 @@ impl Provider for Gated {
         self.gate.acquire().await.unwrap().forget();
         self.script.complete(request).await
     }
+
+    /// Writes [`DRAFT`] before it's let through.
+    async fn stream(
+        &self,
+        request: Request<'_>,
+        deltas: Deltas<'_>,
+    ) -> Result<Response, ProviderError> {
+        for (part, text) in DRAFT {
+            let text = text.to_owned();
+            deltas(Delta { part, text });
+            // Long enough that each is published on its own.
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        self.complete(request).await
+    }
 }
+
+/// What a [`Gated`] provider's messages begin with, as it tells it.
+const DRAFT: [(Part, &str); 4] = [
+    (Part::Reasoning, "A greet"),
+    (Part::Reasoning, "ing."),
+    (Part::Content, "hé"),
+    (Part::Content, "l"),
+];
 
 /// Returns a host whose agents answer with `replies`, once let through, and
 /// give detached instances no more than `limit`.
@@ -201,6 +224,54 @@ fn calls_helper() -> Message {
             name: "start".to_owned(),
             arguments: json!({"message": "help"}),
         }],
+    }
+}
+
+// MARK: Messages being written
+
+#[tokio::test]
+async fn test_a_message_is_told_of_as_its_written_then_whole() {
+    let (host, provider) = host(HOUR, [Message::assistant("héllo")]);
+    let (ada, mut notices) = host.connect(identity("ada", "ada"), "test").await.unwrap();
+    let (bo, mut others) = host.connect(identity("bo", "bo"), "test").await.unwrap();
+    let instance = create(&ada, Lifetime::Connection).await;
+    create(&bo, Lifetime::Connection).await;
+    let root = ada.request(start(&instance, None)).await.unwrap();
+
+    let (mut reasoning, mut content) = (String::new(), String::new());
+    while (reasoning.as_str(), content.as_str()) != ("A greeting.", "hél") {
+        let delta = |notice| match notice {
+            Notice::Delta {
+                root: of,
+                part,
+                at,
+                text,
+                ..
+            } => Some((of, part, at, text)),
+            _ => None,
+        };
+        let (of, part, at, text) = next(&mut notices, delta).await;
+        assert_eq!(of, root);
+        let written = match part {
+            Part::Reasoning => &mut reasoning,
+            Part::Content => &mut content,
+        };
+        assert_eq!(at, written.len());
+        written.push_str(&text);
+    }
+
+    provider.gate.add_permits(1);
+    let message = next(&mut notices, |notice| match notice {
+        Notice::Message { message, .. } => Some(message),
+        Notice::Delta { text, .. } => panic!("`{text}` was told twice"),
+        _ => None,
+    });
+    assert_eq!(message.await, Message::assistant("héllo"));
+    assert_eq!(next(&mut notices, ended).await, replied("héllo"));
+    // One more answer, so any notice sent before it has arrived.
+    bo.request(ListSessions {}).await.unwrap();
+    while let Ok(notice) = others.try_recv() {
+        assert!(!matches!(notice, Notice::Delta { .. }), "{notice:?}");
     }
 }
 

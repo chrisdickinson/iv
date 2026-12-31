@@ -12,7 +12,8 @@ use ivcore::RecordId;
 use ivsrv::Harness;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use tokio::net::TcpListener;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 
 use crate::transcript::Item;
 use crate::{App, Connected, Heard, Home, Live, Options};
@@ -60,16 +61,26 @@ trigger tidy {{
 
 /// Connects to a harness running `runner`, with [`CHAT`] if it's a `server`.
 async fn connect(runner: &str, server: bool) -> (Arc<Host>, Connected) {
+    if server {
+        return connect_to(CHAT, runner).await;
+    }
     let path = Path::new("runner.kdl");
     let runner = RunnerConfig::parse_for(runner, path, crate::INTERFACES).unwrap();
-    let harness = if server {
-        let config = Config::parse(CHAT, Path::new("iv.kdl")).unwrap();
-        let image = ivconfig::build(&config).unwrap();
-        Harness::link(&image, runner, Arc::new(MemoryStore::default()), None)
-    } else {
-        Harness::own(runner)
-    };
-    let host = harness.unwrap().host(ivsrv::LIMIT).await.unwrap();
+    connected(Harness::own(runner).unwrap()).await
+}
+
+/// Connects to a harness running `image` as `runner` says.
+async fn connect_to(image: &str, runner: &str) -> (Arc<Host>, Connected) {
+    let path = Path::new("runner.kdl");
+    let runner = RunnerConfig::parse_for(runner, path, crate::INTERFACES).unwrap();
+    let config = Config::parse(image, Path::new("iv.kdl")).unwrap();
+    let image = ivconfig::build(&config).unwrap();
+    let harness = Harness::link(&image, runner, Arc::new(MemoryStore::default()), None);
+    connected(harness.unwrap()).await
+}
+
+async fn connected(harness: Harness) -> (Arc<Host>, Connected) {
+    let host = harness.host(ivsrv::LIMIT).await.unwrap();
     let connected = host.connect(Identity::local(), "test").await.unwrap();
     let (client, notices) = connected;
     let lifetime = Lifetime::Connection;
@@ -333,4 +344,106 @@ async fn test_one_harnesss_tree_forgets_only_its_own_calls() {
         app.on_heard(home, Some(tree)).await.unwrap();
         assert_eq!(app.live.len(), left, "{home:?}");
     }
+}
+
+// MARK: Messages being written
+
+/// A chat whose model is at `model`.
+fn chat(model: &TcpListener) -> (String, String) {
+    let image = r#"
+provider main
+export { profile chat "patch:chat" }
+
+patch chat {
+    hook start {
+        param message "string"
+        out "agent"
+    }
+    agent agent {
+        provider "main"
+        prompt "{{message}}"
+        reply "reply"
+    }
+    terminal reply { param text "string" }
+}
+"#;
+    let runner = format!(
+        "provider main {{\n kind \"openai\"\n base_url \"http://{}/v1\"\n model \"slow\"\n}}",
+        model.local_addr().unwrap()
+    );
+    (image.to_owned(), runner)
+}
+
+/// Takes the next request to `model`, and begins its reply.
+async fn answer(model: &TcpListener) -> TcpStream {
+    let (mut socket, _) = model.accept().await.unwrap();
+    let mut request = Vec::new();
+    while !request.ends_with(b"}") {
+        socket.read_buf(&mut request).await.unwrap();
+    }
+    let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+    socket.write_all(head.as_bytes()).await.unwrap();
+    socket
+}
+
+async fn say(socket: &mut TcpStream, delta: &str) {
+    let event = format!("data: {{\"choices\": [{{\"delta\": {delta}}}]}}\n\n");
+    socket.write_all(event.as_bytes()).await.unwrap();
+}
+
+impl App {
+    /// Handles notices until `text` shows, or doesn't.
+    async fn until(&mut self, heard: &mut Heard, text: &str, shows: bool) {
+        let waiting = async {
+            while self.screen().contains(text) != shows {
+                let (home, notice) = heard.next().await;
+                self.on_heard(home, notice).await.unwrap();
+            }
+        };
+        let waited = tokio::time::timeout(Duration::from_secs(10), waiting).await;
+        waited.unwrap_or_else(|_| panic!("`{text}` shows: {}\n{}", !shows, self.screen()));
+    }
+}
+
+#[tokio::test]
+async fn test_a_reply_shows_as_its_written() {
+    let model = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (image, runner) = chat(&model);
+    let (_host, server) = connect_to(&image, &runner).await;
+    let (mut app, mut heard) = App::open(Options {
+        server,
+        own: Ok(None),
+        patch: "chat".to_owned(),
+    })
+    .await
+    .unwrap();
+
+    app.enter("hi").await;
+    let mut socket = answer(&model).await;
+    say(&mut socket, r#"{"reasoning_content": "Greet them."}"#).await;
+    app.until(&mut heard, "Greet them.", true).await;
+    say(&mut socket, r#"{"content": "Hello"}"#).await;
+    app.until(&mut heard, "Hello", true).await;
+    say(&mut socket, r#"{"content": " there"}"#).await;
+    app.until(&mut heard, "Hello there", true).await;
+    assert!(app.running.is_some());
+    socket.write_all(b"data: [DONE]\n\n").await.unwrap();
+    drop(socket);
+    while app.running.is_some() {
+        let (home, notice) = heard.next().await;
+        app.on_heard(home, notice).await.unwrap();
+        // Once, not beside its draft.
+        assert_eq!(app.screen().matches("Hello there").count(), 1);
+    }
+
+    // One that's cut off goes, since it isn't in the conversation.
+    app.enter("again").await;
+    let mut socket = answer(&model).await;
+    say(&mut socket, r#"{"content": "Half a"}"#).await;
+    app.until(&mut heard, "Half a", true).await;
+    drop(socket);
+    app.until(&mut heard, "Half a", false).await;
+    assert!(app.running.is_none());
+    let errors = app.errors();
+    assert!(errors[0].contains("cut off"), "{errors:?}");
 }

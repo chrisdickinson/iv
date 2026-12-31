@@ -73,6 +73,24 @@ pub enum ProviderError {
     Refusal { category: String },
 }
 
+/// The next part of a message a provider is still writing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Delta {
+    pub part: Part,
+    pub text: String,
+}
+
+/// Which text of an assistant message something is in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Part {
+    Reasoning,
+    Content,
+}
+
+/// Told of each [`Delta`] as it arrives.
+pub type Deltas<'a> = &'a (dyn Fn(Delta) + Sync);
+
 /// An LLM provider, configured with a model.
 #[async_trait]
 pub trait Provider: Send + Sync {
@@ -84,4 +102,16 @@ pub trait Provider: Send + Sync {
     /// Sends the conversation in `request` and returns the next assistant
     /// message.
     async fn complete(&self, request: Request<'_>) -> Result<Response, ProviderError>;
+
+    /// Does what [`Provider::complete`] does, telling `deltas` what the model
+    /// writes meanwhile. Each part's deltas join into the start of what the
+    /// message ends up with. A provider that doesn't stream tells it nothing.
+    async fn stream(
+        &self,
+        request: Request<'_>,
+        deltas: Deltas<'_>,
+    ) -> Result<Response, ProviderError> {
+        let _ = deltas;
+        self.complete(request).await
+    }
 }
