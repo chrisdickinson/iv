@@ -7,6 +7,7 @@ pub mod message;
 pub mod mistral;
 pub mod openai;
 pub mod provider;
+mod stream;
 
 pub use anthropic::{Anthropic, AnthropicConfig};
 pub use apple::{Apple, AppleConfig};

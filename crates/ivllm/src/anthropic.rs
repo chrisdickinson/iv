@@ -1,5 +1,6 @@
 //! A client for Anthropic's Messages API.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use async_trait::async_trait;
@@ -8,8 +9,9 @@ use serde_json::{Map, Value, json};
 
 use crate::message::{Message, Native, ToolCall};
 use crate::provider::{
-    FinishReason, Provider, ProviderError, Request, Response, ToolChoice, Usage,
+    Deltas, FinishReason, Part, Provider, ProviderError, Request, Response, ToolChoice, Usage,
 };
+use crate::stream::{self, Blocks};
 
 /// Sent as `anthropic-version`.
 const VERSION: &str = "2026-10-21";
@@ -38,8 +40,6 @@ pub struct AnthropicConfig {
 
 impl AnthropicConfig {
     pub const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
-    /// Requests aren't streamed, so they stay small enough to finish well
-    /// within HTTP timeouts.
     pub const DEFAULT_MAX_TOKENS: u32 = 16_000;
 }
 
@@ -138,6 +138,7 @@ impl Anthropic {
         // Caches through the last block, so each turn of an agent loop reads
         // the turns before it from cache.
         body.insert("cache_control".to_owned(), json!({"type": "ephemeral"}));
+        body.insert("stream".to_owned(), json!(true));
         Value::Object(body)
     }
 
@@ -165,32 +166,54 @@ impl Anthropic {
             Some("max_tokens" | "model_context_window_exceeded") => FinishReason::Length,
             Some(other) => FinishReason::Other(other.to_owned()),
         };
+        // Where the model that finished took over. Partway through a stream, the
+        // one before it may have thought or called tools, which it didn't see.
+        let handover = wire
+            .content
+            .iter()
+            .rposition(|block| block["type"] == "fallback")
+            .unwrap_or(0);
         let mut text = Vec::new();
         let mut thoughts = Vec::new();
         let mut tool_calls = Vec::new();
-        for block in &wire.content {
+        for (index, block) in wire.content.iter().enumerate() {
             match WireBlock::deserialize(block)
                 .map_err(|error| ProviderError::Decode(format!("content block: {error}")))?
             {
                 WireBlock::Text { text: part } if !part.is_empty() => text.push(part),
                 WireBlock::Thinking { thinking } if !thinking.is_empty() => thoughts.push(thinking),
-                WireBlock::ToolUse { id, name, input } => tool_calls.push(ToolCall {
-                    id,
-                    name,
-                    arguments: input,
-                }),
+                WireBlock::ToolUse { id, name, input } if index >= handover => {
+                    tool_calls.push(ToolCall {
+                        id,
+                        name,
+                        arguments: input,
+                    })
+                }
                 _ => {}
             }
         }
+        let native = wire
+            .content
+            .iter()
+            .enumerate()
+            .filter_map(|(index, block)| {
+                let kind = block["type"].as_str().unwrap_or_default();
+                let unseen = matches!(kind, "thinking" | "redacted_thinking" | "tool_use");
+                let mut block = (index >= handover || !unseen).then(|| block.clone())?;
+                // Input that was cut short is only text, which the API rejects.
+                if kind == "tool_use" && !block["input"].is_object() {
+                    block["input"] = json!({});
+                }
+                Some(block)
+            });
+        let native: Vec<_> = native.collect();
         let usage = &wire.usage;
         Ok(Response {
             message: Message::Assistant {
                 content: text.join("\n\n"),
                 reasoning: (!thoughts.is_empty()).then(|| thoughts.join("\n\n")),
                 tool_calls,
-                native: (!wire.content.is_empty()).then(|| Native::Anthropic {
-                    content: wire.content.clone(),
-                }),
+                native: (!native.is_empty()).then_some(Native::Anthropic { content: native }),
             },
             finish,
             usage: Usage {
@@ -214,6 +237,14 @@ impl Provider for Anthropic {
     }
 
     async fn complete(&self, request: Request<'_>) -> Result<Response, ProviderError> {
+        self.stream(request, &|_| {}).await
+    }
+
+    async fn stream(
+        &self,
+        request: Request<'_>,
+        deltas: Deltas<'_>,
+    ) -> Result<Response, ProviderError> {
         let url = format!("{}/v1/messages", self.config.base_url.trim_end_matches('/'));
         let response = self
             .client
@@ -232,11 +263,132 @@ impl Provider for Anthropic {
                 body,
             });
         }
-        let wire = response
-            .json()
-            .await
-            .map_err(|error| ProviderError::Decode(error.to_string()))?;
-        self.response(wire)
+        if !stream::streams(&response) {
+            let wire = response
+                .json()
+                .await
+                .map_err(|error| ProviderError::Decode(error.to_string()))?;
+            return self.response(wire);
+        }
+        let mut written = Written::new(deltas);
+        stream::events(response, |data| written.event(data)).await?;
+        self.response(written.finish()?)
+    }
+}
+
+/// A message being streamed, as far as it's written.
+struct Written<'a> {
+    blocks: Blocks<'a>,
+    /// The message, without its content.
+    message: Value,
+    content: BTreeMap<usize, Value>,
+    /// The JSON of each tool call's input, by its block's index.
+    inputs: BTreeMap<usize, String>,
+    /// Whether the server said it's done.
+    done: bool,
+}
+
+impl<'a> Written<'a> {
+    fn new(deltas: Deltas<'a>) -> Self {
+        Self {
+            blocks: Blocks::new(deltas),
+            message: Value::Null,
+            content: BTreeMap::new(),
+            inputs: BTreeMap::new(),
+            done: false,
+        }
+    }
+
+    fn event(&mut self, data: &str) -> Result<(), ProviderError> {
+        let event = serde_json::from_str(data)
+            .map_err(|error| ProviderError::Decode(format!("stream: {error}")))?;
+        match event {
+            WireEvent::MessageStart { message } => self.message = message,
+            WireEvent::ContentBlockStart {
+                index,
+                content_block,
+            } => {
+                // Another model took over.
+                if content_block["type"] == "fallback" {
+                    self.message["model"] = content_block["to"]["model"].clone();
+                }
+                self.content.insert(index, content_block);
+            }
+            WireEvent::ContentBlockDelta { index, delta } => self.delta(index, delta)?,
+            WireEvent::MessageDelta(changes) => self.change(changes),
+            WireEvent::MessageStop => self.done = true,
+            WireEvent::Error { error } => {
+                return Err(ProviderError::Sdk(format!(
+                    "{}: {}",
+                    error.kind, error.message
+                )));
+            }
+            WireEvent::Other => {}
+        }
+        Ok(())
+    }
+
+    fn delta(&mut self, index: usize, delta: WireDelta) -> Result<(), ProviderError> {
+        let block = self.content.get_mut(&index).ok_or_else(|| {
+            ProviderError::Decode(format!("stream: block {index} hasn't started"))
+        })?;
+        let mut append = |field: &str, more: &str| {
+            let text = block[field].as_str().unwrap_or_default();
+            block[field] = json!(format!("{text}{more}"));
+        };
+        match delta {
+            WireDelta::TextDelta { text } => {
+                append("text", &text);
+                self.blocks.tell(index, Part::Content, &text);
+            }
+            WireDelta::ThinkingDelta { thinking } => {
+                append("thinking", &thinking);
+                self.blocks.tell(index, Part::Reasoning, &thinking);
+            }
+            WireDelta::SignatureDelta { signature } => append("signature", &signature),
+            WireDelta::InputJsonDelta { partial_json } => {
+                self.inputs
+                    .entry(index)
+                    .or_default()
+                    .push_str(&partial_json);
+            }
+            WireDelta::Other => {}
+        }
+        Ok(())
+    }
+
+    /// Applies `changes`, whose counts are totals.
+    fn change(&mut self, changes: WireChanges) {
+        for (field, value) in changes.delta {
+            self.message[field] = value;
+        }
+        for (field, value) in changes.usage {
+            if !value.is_null() {
+                self.message["usage"][field] = value;
+            }
+        }
+        if let Some(transformations) = changes.input_transformations {
+            self.message["input_transformations"] = transformations;
+        }
+    }
+
+    /// Returns the whole message.
+    fn finish(mut self) -> Result<WireResponse, ProviderError> {
+        if !self.done {
+            return Err(stream::cut_off());
+        }
+        for (index, input) in self.inputs {
+            if let Some(block) = self.content.get_mut(&index)
+                && !input.is_empty()
+            {
+                // What the output limit cut short stays as text, so the call
+                // fails and says what was sent.
+                block["input"] = serde_json::from_str(&input).unwrap_or(Value::String(input));
+            }
+        }
+        self.message["content"] = self.content.into_values().collect();
+        serde_json::from_value(self.message)
+            .map_err(|error| ProviderError::Decode(format!("stream: {error}")))
     }
 }
 
@@ -389,6 +541,66 @@ enum WireBlock {
     Other,
 }
 
+/// A streamed event.
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WireEvent {
+    /// A [`WireResponse`] with no content yet.
+    MessageStart {
+        message: Value,
+    },
+    ContentBlockStart {
+        index: usize,
+        content_block: Value,
+    },
+    ContentBlockDelta {
+        index: usize,
+        delta: WireDelta,
+    },
+    MessageDelta(WireChanges),
+    MessageStop,
+    Error {
+        error: WireError,
+    },
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+struct WireChanges {
+    #[serde(default)]
+    delta: Map<String, Value>,
+    #[serde(default)]
+    usage: Map<String, Value>,
+    input_transformations: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct WireError {
+    #[serde(rename = "type")]
+    kind: String,
+    message: String,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WireDelta {
+    TextDelta {
+        text: String,
+    },
+    ThinkingDelta {
+        thinking: String,
+    },
+    SignatureDelta {
+        signature: String,
+    },
+    InputJsonDelta {
+        partial_json: String,
+    },
+    #[serde(other)]
+    Other,
+}
+
 #[cfg(test)]
 mod tests {
     use ivcore::Schema;
@@ -396,12 +608,18 @@ mod tests {
     use super::*;
 
     use crate::message::ToolDefinition;
+    use crate::provider::Delta;
+    use crate::stream::testing::{self, Reply, joined};
 
     fn provider() -> Anthropic {
+        at(AnthropicConfig::DEFAULT_BASE_URL.to_owned())
+    }
+
+    fn at(base_url: String) -> Anthropic {
         Anthropic::new(
             "claude",
             AnthropicConfig {
-                base_url: AnthropicConfig::DEFAULT_BASE_URL.to_owned(),
+                base_url,
                 model: "claude-opus-5-5".to_owned(),
                 api_key: "key".to_owned(),
                 max_tokens: AnthropicConfig::DEFAULT_MAX_TOKENS,
@@ -600,5 +818,229 @@ mod tests {
                 }},
             ]})]
         );
+    }
+
+    // MARK: Streaming
+
+    fn start(index: usize, block: &Value) -> Value {
+        json!({"type": "content_block_start", "index": index, "content_block": block})
+    }
+
+    fn delta(index: usize, kind: &str, field: &str, text: &str) -> Value {
+        let delta = json!({"type": kind, field: text});
+        json!({"type": "content_block_delta", "index": index, "delta": delta})
+    }
+
+    fn stop(index: usize) -> Value {
+        json!({"type": "content_block_stop", "index": index})
+    }
+
+    /// Streams a message of `blocks`, ending for `reason`, in small pieces.
+    async fn stream(
+        blocks: &[Value],
+        reason: &str,
+        more: Value,
+    ) -> (Result<Response, ProviderError>, Vec<Delta>) {
+        let mut ending = json!({"stop_reason": reason, "stop_sequence": null});
+        for (field, value) in more.as_object().unwrap() {
+            ending[field] = value.clone();
+        }
+        let begin = json!({"type": "message_start", "message": {
+            "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-opus-5-5",
+            "content": [], "stop_reason": null,
+            "usage": {"input_tokens": 10, "cache_read_input_tokens": 1000, "output_tokens": 1},
+        }});
+        let end = [
+            json!({"type": "message_delta", "delta": ending, "usage": {"output_tokens": 20}}),
+            json!({"type": "message_stop"}),
+        ];
+        let ping = json!({"type": "ping"});
+        let sent: String = [&begin, &ping]
+            .into_iter()
+            .chain(blocks)
+            .chain(&end)
+            .map(|event| {
+                format!(
+                    "event: {}\ndata: {event}\n\n",
+                    event["type"].as_str().unwrap()
+                )
+            })
+            .collect();
+        let pieces = sent.as_bytes().chunks(7).collect();
+        let (response, deltas, requests) = testing::stream(at, &[Reply::events(pieces)]).await;
+        assert!(requests[0].contains(r#""stream":true"#), "{}", requests[0]);
+        (response, deltas)
+    }
+
+    #[tokio::test]
+    async fn test_stream_tells_what_the_message_ends_up_with() {
+        let events = [
+            start(
+                0,
+                &json!({"type": "thinking", "thinking": "", "signature": ""}),
+            ),
+            delta(0, "thinking_delta", "thinking", "The user "),
+            delta(0, "thinking_delta", "thinking", "wants the time."),
+            delta(0, "signature_delta", "signature", "sig"),
+            stop(0),
+            start(1, &json!({"type": "text", "text": ""})),
+            delta(1, "text_delta", "text", "Checking the clock."),
+            stop(1),
+            start(2, &json!({"type": "text", "text": ""})),
+            delta(2, "text_delta", "text", "Très "),
+            delta(2, "text_delta", "text", "vite."),
+            stop(2),
+            start(
+                3,
+                &json!({"type": "tool_use", "id": "toolu_1", "name": "now", "input": {}}),
+            ),
+            delta(3, "input_json_delta", "partial_json", ""),
+            delta(3, "input_json_delta", "partial_json", "{\"zone\":"),
+            delta(3, "input_json_delta", "partial_json", " \"UTC\"}"),
+            stop(3),
+            start(
+                4,
+                &json!({"type": "tool_use", "id": "toolu_2", "name": "date", "input": {}}),
+            ),
+            stop(4),
+        ];
+        let (response, deltas) = stream(&events, "tool_use", json!({})).await;
+        let call = |id: &str, name: &str, arguments| ToolCall {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            arguments,
+        };
+        let content = "Checking the clock.\n\nTrès vite.";
+        assert_eq!(
+            response.unwrap(),
+            Response {
+                message: Message::Assistant {
+                    content: content.to_owned(),
+                    reasoning: Some("The user wants the time.".to_owned()),
+                    tool_calls: vec![
+                        call("toolu_1", "now", json!({"zone": "UTC"})),
+                        call("toolu_2", "date", json!({})),
+                    ],
+                    native: Some(Native::Anthropic {
+                        content: vec![
+                            json!({"type": "thinking", "thinking": "The user wants the time.", "signature": "sig"}),
+                            json!({"type": "text", "text": "Checking the clock."}),
+                            json!({"type": "text", "text": "Très vite."}),
+                            json!({"type": "tool_use", "id": "toolu_1", "name": "now", "input": {"zone": "UTC"}}),
+                            json!({"type": "tool_use", "id": "toolu_2", "name": "date", "input": {}}),
+                        ],
+                    }),
+                },
+                finish: FinishReason::ToolCalls,
+                usage: Usage {
+                    input_tokens: 1010,
+                    output_tokens: 20,
+                },
+            }
+        );
+        assert_eq!(joined(&deltas, Part::Reasoning), "The user wants the time.");
+        assert_eq!(joined(&deltas, Part::Content), content);
+    }
+
+    /// The model that took over didn't see the first one's thinking or call,
+    /// so neither goes back.
+    #[tokio::test]
+    async fn test_a_fallback_partway_drops_what_it_didnt_see() {
+        let fallback = json!({
+            "type": "fallback",
+            "from": {"model": "claude-opus-5-5"},
+            "to": {"model": "claude-opus-4-8"},
+        });
+        let events = [
+            start(
+                0,
+                &json!({"type": "thinking", "thinking": "", "signature": ""}),
+            ),
+            delta(0, "thinking_delta", "thinking", "Hm."),
+            stop(0),
+            start(1, &json!({"type": "text", "text": ""})),
+            delta(1, "text_delta", "text", "First,"),
+            stop(1),
+            start(
+                2,
+                &json!({"type": "tool_use", "id": "toolu_1", "name": "now", "input": {}}),
+            ),
+            stop(2),
+            start(3, &fallback),
+            stop(3),
+            start(4, &json!({"type": "text", "text": ""})),
+            delta(4, "text_delta", "text", "check bounds."),
+            stop(4),
+        ];
+        let (response, deltas) = stream(&events, "end_turn", json!({})).await;
+        assert_eq!(
+            response.unwrap().message,
+            Message::Assistant {
+                content: "First,\n\ncheck bounds.".to_owned(),
+                reasoning: Some("Hm.".to_owned()),
+                tool_calls: vec![],
+                native: Some(Native::Anthropic {
+                    content: vec![
+                        json!({"type": "text", "text": "First,"}),
+                        fallback,
+                        json!({"type": "text", "text": "check bounds."}),
+                    ],
+                }),
+            }
+        );
+        assert_eq!(joined(&deltas, Part::Content), "First,\n\ncheck bounds.");
+    }
+
+    #[tokio::test]
+    async fn test_a_call_cut_short_keeps_what_was_sent() {
+        let events = [
+            start(
+                0,
+                &json!({"type": "tool_use", "id": "toolu_1", "name": "now", "input": {}}),
+            ),
+            delta(0, "input_json_delta", "partial_json", "{\"zone\": \"U"),
+        ];
+        let (response, _) = stream(&events, "max_tokens", json!({})).await;
+        let response = response.unwrap();
+        assert_eq!(response.finish, FinishReason::Length);
+        let Message::Assistant {
+            tool_calls, native, ..
+        } = response.message
+        else {
+            panic!("{response:?}");
+        };
+        assert_eq!(tool_calls[0].arguments, json!("{\"zone\": \"U"));
+        let Some(Native::Anthropic { content }) = native else {
+            panic!("{native:?}");
+        };
+        assert_eq!(content[0]["input"], json!({}));
+    }
+
+    #[tokio::test]
+    async fn test_a_stream_can_end_in_a_refusal() {
+        let events = [
+            start(0, &json!({"type": "text", "text": ""})),
+            delta(0, "text_delta", "text", "Sure"),
+            stop(0),
+        ];
+        let details = json!({"stop_details": {"type": "refusal", "category": "cyber"}});
+        let (response, _) = stream(&events, "refusal", details).await;
+        let error = response.unwrap_err();
+        assert!(
+            matches!(&error, ProviderError::Refusal { category } if category == "cyber"),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_stream_that_fails_or_is_cut_off_is_an_error() {
+        let begun = "data: {\"type\": \"message_start\", \"message\": {}}\n\n";
+        let failed = "event: error\ndata: {\"type\": \"error\", \"error\": {\"type\": \"overloaded_error\", \"message\": \"Overloaded\"}}\n\n";
+        for (then, expected) in [(failed, "Overloaded"), ("", "cut off")] {
+            let reply = Reply::events(vec![begun.as_bytes(), then.as_bytes()]);
+            let (response, ..) = testing::stream(at, &[reply]).await;
+            let error = response.unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
+        }
     }
 }

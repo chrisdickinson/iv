@@ -1,7 +1,9 @@
 //! A client for Amazon Bedrock's Converse API.
 
-use std::collections::HashMap;
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Display;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use aws_sdk_bedrockruntime::Client;
@@ -9,13 +11,19 @@ use aws_sdk_bedrockruntime::config::http::HttpResponse;
 use aws_sdk_bedrockruntime::config::{BehaviorVersion, Region};
 use aws_sdk_bedrockruntime::error::{DisplayErrorContext, SdkError};
 use aws_sdk_bedrockruntime::operation::converse::builders::ConverseInputBuilder;
-use aws_sdk_bedrockruntime::operation::converse::{ConverseError, ConverseInput, ConverseOutput};
+use aws_sdk_bedrockruntime::operation::converse::{ConverseInput, ConverseOutput};
+use aws_sdk_bedrockruntime::operation::converse_stream::builders::ConverseStreamInputBuilder;
+use aws_sdk_bedrockruntime::operation::converse_stream::{
+    ConverseStreamError, ConverseStreamInput,
+};
 use aws_sdk_bedrockruntime::types::{
-    self, AutoToolChoice, CachePointBlock, CachePointType, ContentBlock, ConversationRole,
-    ImageBlock, ImageFormat, ImageSource, InferenceConfiguration, JsonSchemaDefinition,
-    OutputConfig, OutputFormat, OutputFormatStructure, OutputFormatType, ReasoningContentBlock,
-    ReasoningTextBlock, StopReason, SystemContentBlock, Tool, ToolConfiguration, ToolInputSchema,
-    ToolResultBlock, ToolResultContentBlock, ToolResultStatus, ToolSpecification, ToolUseBlock,
+    self, AutoToolChoice, CachePointBlock, CachePointType, ContentBlock, ContentBlockDelta,
+    ContentBlockStart, ConversationRole, ConverseStreamOutput, ImageBlock, ImageFormat,
+    ImageSource, InferenceConfiguration, JsonSchemaDefinition, OutputConfig, OutputFormat,
+    OutputFormatStructure, OutputFormatType, ReasoningContentBlock, ReasoningContentBlockDelta,
+    ReasoningTextBlock, StopReason, SystemContentBlock, TokenUsage, Tool, ToolConfiguration,
+    ToolInputSchema, ToolResultBlock, ToolResultContentBlock, ToolResultStatus, ToolSpecification,
+    ToolUseBlock, ToolUseBlockStart,
 };
 use aws_smithy_types::{Blob, Document, Number, base64};
 use serde::{Deserialize, Serialize};
@@ -24,8 +32,9 @@ use tokio::sync::OnceCell;
 
 use crate::message::{Image, Message, Native, ToolCall};
 use crate::provider::{
-    FinishReason, Provider, ProviderError, Request, Response, ToolChoice, Usage,
+    Deltas, FinishReason, Part, Provider, ProviderError, Request, Response, ToolChoice, Usage,
 };
+use crate::stream::{self, Blocks};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct BedrockConfig {
@@ -53,6 +62,8 @@ pub struct Bedrock {
     config: BedrockConfig,
     /// Loading AWS config is async, so the client is built on first use.
     client: OnceCell<Client>,
+    /// Whether streaming was refused, but not the same request without it.
+    whole: AtomicBool,
 }
 
 impl Bedrock {
@@ -61,6 +72,7 @@ impl Bedrock {
             name: name.into(),
             config,
             client: OnceCell::new(),
+            whole: AtomicBool::new(false),
         }
     }
 
@@ -237,13 +249,229 @@ impl Provider for Bedrock {
             .map_err(sdk_error)?;
         self.response(output)
     }
+
+    /// Some models don't stream, or not with tools, and an account may be
+    /// allowed `bedrock:InvokeModel` but not
+    /// `bedrock:InvokeModelWithResponseStream`. For those, this is
+    /// [`Provider::complete`].
+    async fn stream(
+        &self,
+        request: Request<'_>,
+        deltas: Deltas<'_>,
+    ) -> Result<Response, ProviderError> {
+        if self.whole.load(Ordering::Relaxed) {
+            return self.complete(request).await;
+        }
+        let input = streamed(self.input(request)?)?;
+        let mut events = match input.send_with(self.client().await).await {
+            Ok(output) => output.stream,
+            Err(SdkError::ServiceError(error))
+                if matches!(
+                    error.err(),
+                    ConverseStreamError::AccessDeniedException(_)
+                        | ConverseStreamError::ValidationException(_)
+                ) =>
+            {
+                // The request itself may be at fault, and then this fails too.
+                let response = self.complete(request).await?;
+                let error = DisplayErrorContext(error.err()).to_string();
+                tracing::warn!(provider = %self.name, error, "can't stream; replies will come whole");
+                self.whole.store(true, Ordering::Relaxed);
+                return Ok(response);
+            }
+            Err(error) => return Err(sdk_error(error)),
+        };
+        let mut written = Written::new(deltas);
+        while let Some(event) = events
+            .recv()
+            .await
+            .map_err(|error| ProviderError::Sdk(DisplayErrorContext(&error).to_string()))?
+        {
+            written.event(event);
+        }
+        self.response(written.finish()?)
+    }
+}
+
+/// Returns the request for a stream of what `input` asks for.
+fn streamed(input: ConverseInputBuilder) -> Result<ConverseStreamInputBuilder, ProviderError> {
+    let input = input.build().map_err(sdk)?;
+    Ok(ConverseStreamInput::builder()
+        .set_model_id(input.model_id)
+        .set_messages(input.messages)
+        .set_system(input.system)
+        .set_inference_config(input.inference_config)
+        .set_tool_config(input.tool_config)
+        .set_output_config(input.output_config)
+        .set_additional_model_request_fields(input.additional_model_request_fields))
+}
+
+/// A message being streamed, as far as it's written.
+struct Written<'a> {
+    told: Blocks<'a>,
+    blocks: BTreeMap<i32, WrittenBlock>,
+    /// Set once the message is whole.
+    stop_reason: Option<StopReason>,
+    usage: Option<TokenUsage>,
+}
+
+enum WrittenBlock {
+    Text(String),
+    Reasoning {
+        text: String,
+        signature: Option<String>,
+    },
+    Redacted(Vec<u8>),
+    ToolUse {
+        start: ToolUseBlockStart,
+        /// JSON.
+        input: String,
+    },
+}
+
+impl<'a> Written<'a> {
+    fn new(deltas: Deltas<'a>) -> Self {
+        Self {
+            told: Blocks::new(deltas),
+            blocks: BTreeMap::new(),
+            stop_reason: None,
+            usage: None,
+        }
+    }
+
+    fn event(&mut self, event: ConverseStreamOutput) {
+        match event {
+            ConverseStreamOutput::ContentBlockStart(event) => {
+                if let Some(ContentBlockStart::ToolUse(start)) = event.start {
+                    let input = String::new();
+                    self.blocks.insert(
+                        event.content_block_index,
+                        WrittenBlock::ToolUse { start, input },
+                    );
+                }
+            }
+            ConverseStreamOutput::ContentBlockDelta(event) => {
+                if let Some(delta) = event.delta {
+                    self.delta(event.content_block_index, delta);
+                }
+            }
+            ConverseStreamOutput::MessageStop(event) => self.stop_reason = Some(event.stop_reason),
+            ConverseStreamOutput::Metadata(event) => self.usage = event.usage,
+            _ => {}
+        }
+    }
+
+    /// Adds `delta` to block `index`. Only a tool call's block says when it
+    /// starts.
+    fn delta(&mut self, index: i32, delta: ContentBlockDelta) {
+        let at = usize::try_from(index).unwrap_or_default();
+        let mut block = self.blocks.entry(index);
+        match delta {
+            ContentBlockDelta::Text(more) => {
+                self.told.tell(at, Part::Content, &more);
+                let block = block.or_insert_with(|| WrittenBlock::Text(String::new()));
+                if let WrittenBlock::Text(text) = block {
+                    text.push_str(&more);
+                }
+            }
+            ContentBlockDelta::ReasoningContent(ReasoningContentBlockDelta::RedactedContent(
+                more,
+            )) => {
+                let block = block.or_insert_with(|| WrittenBlock::Redacted(Vec::new()));
+                if let WrittenBlock::Redacted(data) = block {
+                    data.extend_from_slice(more.as_ref());
+                }
+            }
+            ContentBlockDelta::ReasoningContent(more) => {
+                let block = block.or_insert_with(|| WrittenBlock::Reasoning {
+                    text: String::new(),
+                    signature: None,
+                });
+                let WrittenBlock::Reasoning { text, signature } = block else {
+                    return;
+                };
+                match more {
+                    ReasoningContentBlockDelta::Text(more) => {
+                        self.told.tell(at, Part::Reasoning, &more);
+                        text.push_str(&more);
+                    }
+                    ReasoningContentBlockDelta::Signature(more) => {
+                        signature.get_or_insert_default().push_str(&more);
+                    }
+                    _ => {}
+                }
+            }
+            ContentBlockDelta::ToolUse(more) => {
+                if let Entry::Occupied(block) = &mut block
+                    && let WrittenBlock::ToolUse { input, .. } = block.get_mut()
+                {
+                    input.push_str(&more.input);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Returns the whole message.
+    fn finish(self) -> Result<ConverseOutput, ProviderError> {
+        let stop_reason = self.stop_reason.ok_or_else(stream::cut_off)?;
+        let content = self.blocks.into_values().map(WrittenBlock::finish);
+        let content = content.collect::<Result<Vec<_>, _>>()?;
+        let mut output = ConverseOutput::builder()
+            .stop_reason(stop_reason)
+            .set_usage(self.usage);
+        if !content.is_empty() {
+            output = output.output(types::ConverseOutput::Message(message(
+                ConversationRole::Assistant,
+                content,
+            )?));
+        }
+        output.build().map_err(sdk)
+    }
+}
+
+impl WrittenBlock {
+    fn finish(self) -> Result<ContentBlock, ProviderError> {
+        Ok(match self {
+            Self::Text(text) => ContentBlock::Text(text),
+            Self::Reasoning { text, signature } => {
+                ContentBlock::ReasoningContent(ReasoningContentBlock::ReasoningText(
+                    ReasoningTextBlock::builder()
+                        .text(text)
+                        .set_signature(signature)
+                        .build()
+                        .map_err(sdk)?,
+                ))
+            }
+            Self::Redacted(data) => ContentBlock::ReasoningContent(
+                ReasoningContentBlock::RedactedContent(Blob::new(data)),
+            ),
+            Self::ToolUse { start, input } => {
+                // What the output limit cut short stays as text, so the call
+                // fails and says what was sent.
+                let input = if input.trim().is_empty() {
+                    Value::Object(Map::new())
+                } else {
+                    serde_json::from_str(&input).unwrap_or(Value::String(input))
+                };
+                ContentBlock::ToolUse(
+                    ToolUseBlock::builder()
+                        .tool_use_id(start.tool_use_id)
+                        .name(start.name)
+                        .input(document(&input))
+                        .build()
+                        .map_err(sdk)?,
+                )
+            }
+        })
+    }
 }
 
 fn sdk(error: impl Display) -> ProviderError {
     ProviderError::Sdk(error.to_string())
 }
 
-fn sdk_error(error: SdkError<ConverseError, HttpResponse>) -> ProviderError {
+fn sdk_error(error: SdkError<impl std::error::Error + 'static, HttpResponse>) -> ProviderError {
     let message = DisplayErrorContext(&error).to_string();
     match &error {
         SdkError::ServiceError(service) => ProviderError::Status {
@@ -436,7 +664,11 @@ impl NativeBlock {
             ContentBlock::ToolUse(call) => NativeBlock::ToolUse(NativeToolUse {
                 tool_use_id: call.tool_use_id.clone(),
                 name: call.name.clone(),
-                input: value(&call.input),
+                // Input that was cut short is only text, which Converse rejects.
+                input: match value(&call.input) {
+                    Value::String(_) => Value::Object(Map::new()),
+                    input => input,
+                },
             }),
             ContentBlock::ReasoningContent(ReasoningContentBlock::ReasoningText(reasoning)) => {
                 NativeBlock::ReasoningContent(NativeReasoning::ReasoningText {
@@ -532,13 +764,14 @@ fn value(document: &Document) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use aws_sdk_bedrockruntime::types::TokenUsage;
+    use aws_sdk_bedrockruntime::config::Credentials;
     use ivcore::Schema;
     use serde_json::json;
 
     use super::*;
 
     use crate::message::ToolDefinition;
+    use crate::stream::testing::{self, Reply, joined};
 
     fn config() -> BedrockConfig {
         BedrockConfig {
@@ -910,5 +1143,214 @@ mod tests {
             }],
         };
         assert!(project(&[bad]).is_err());
+    }
+
+    // MARK: Streaming
+
+    /// Returns a provider whose requests go to `url`.
+    fn at(url: String) -> Bedrock {
+        let aws = aws_sdk_bedrockruntime::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new("us-west-2"))
+            .credentials_provider(Credentials::new("id", "secret", None, None, "test"))
+            .endpoint_url(url)
+            .build();
+        Bedrock {
+            client: OnceCell::from(Client::from_conf(aws)),
+            ..provider()
+        }
+    }
+
+    fn crc32(bytes: &[u8]) -> [u8; 4] {
+        let crc = bytes.iter().fold(u32::MAX, |crc, byte| {
+            (0..8).fold(crc ^ u32::from(*byte), |crc, _| {
+                (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg())
+            })
+        });
+        (!crc).to_be_bytes()
+    }
+
+    /// Encodes an event as `application/vnd.amazon.eventstream` does.
+    fn frame(kind: &str, payload: &Value) -> Vec<u8> {
+        let mut headers = Vec::new();
+        for (name, value) in [
+            (":message-type", "event"),
+            (":event-type", kind),
+            (":content-type", "application/json"),
+        ] {
+            headers.push(u8::try_from(name.len()).unwrap());
+            headers.extend(name.as_bytes());
+            // A string.
+            headers.push(7);
+            headers.extend(u16::try_from(value.len()).unwrap().to_be_bytes());
+            headers.extend(value.as_bytes());
+        }
+        let payload = payload.to_string();
+        let total = 16 + headers.len() + payload.len();
+        let mut frame = Vec::new();
+        frame.extend(u32::try_from(total).unwrap().to_be_bytes());
+        frame.extend(u32::try_from(headers.len()).unwrap().to_be_bytes());
+        frame.extend(crc32(&frame));
+        frame.extend(headers);
+        frame.extend(payload.as_bytes());
+        frame.extend(crc32(&frame));
+        frame
+    }
+
+    fn delta(index: usize, delta: &Value) -> Vec<u8> {
+        let payload = json!({"contentBlockIndex": index, "delta": delta});
+        frame("contentBlockDelta", &payload)
+    }
+
+    fn call_start(index: usize, id: &str, name: &str) -> Vec<u8> {
+        let start = json!({"toolUse": {"toolUseId": id, "name": name}});
+        let payload = json!({"contentBlockIndex": index, "start": start});
+        frame("contentBlockStart", &payload)
+    }
+
+    fn end(reason: &str) -> Vec<u8> {
+        let usage = json!({"inputTokens": 10, "outputTokens": 20, "totalTokens": 1030, "cacheReadInputTokens": 1000});
+        let mut end = frame("messageStop", &json!({"stopReason": reason}));
+        end.extend(frame(
+            "metadata",
+            &json!({"usage": usage, "metrics": {"latencyMs": 1}}),
+        ));
+        end
+    }
+
+    fn events(sent: &[u8]) -> Reply<'_> {
+        Reply {
+            headers: "content-type: application/vnd.amazon.eventstream",
+            ..Reply::events(sent.chunks(11).collect())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_stream_tells_what_the_message_ends_up_with() {
+        let sent = [
+            frame("messageStart", &json!({"role": "assistant"})),
+            delta(0, &json!({"reasoningContent": {"text": "The user "}})),
+            delta(0, &json!({"reasoningContent": {"text": "wants the time."}})),
+            delta(0, &json!({"reasoningContent": {"signature": "sig"}})),
+            delta(
+                1,
+                &json!({"reasoningContent": {"redactedContent": base64::encode(b"opaque")}}),
+            ),
+            delta(2, &json!({"text": "Checking "})),
+            delta(2, &json!({"text": "the clock."})),
+            frame("contentBlockStop", &json!({"contentBlockIndex": 2})),
+            delta(3, &json!({"text": "Très vite."})),
+            call_start(4, "tooluse_1", "now"),
+            delta(4, &json!({"toolUse": {"input": "{\"zone\":"}})),
+            delta(4, &json!({"toolUse": {"input": "\"UTC\"}"}})),
+            call_start(5, "tooluse_2", "date"),
+            end("tool_use"),
+        ]
+        .concat();
+        let (response, deltas, requests) = testing::stream(at, &[events(&sent)]).await;
+        let content = "Checking the clock.\n\nTrès vite.";
+        assert_eq!(
+            response.unwrap(),
+            Response {
+                message: Message::Assistant {
+                    content: content.to_owned(),
+                    reasoning: Some("The user wants the time.".to_owned()),
+                    tool_calls: vec![
+                        ToolCall {
+                            arguments: json!({"zone": "UTC"}),
+                            ..call("tooluse_1")
+                        },
+                        ToolCall {
+                            name: "date".to_owned(),
+                            ..call("tooluse_2")
+                        },
+                    ],
+                    native: Some(Native::Bedrock {
+                        content: vec![
+                            json!({"reasoningContent": {"reasoningText": {"text": "The user wants the time.", "signature": "sig"}}}),
+                            json!({"reasoningContent": {"redactedContent": base64::encode(b"opaque")}}),
+                            json!({"text": "Checking the clock."}),
+                            json!({"text": "Très vite."}),
+                            json!({"toolUse": {"toolUseId": "tooluse_1", "name": "now", "input": {"zone": "UTC"}}}),
+                            json!({"toolUse": {"toolUseId": "tooluse_2", "name": "date", "input": {}}}),
+                        ],
+                    }),
+                },
+                finish: FinishReason::ToolCalls,
+                usage: Usage {
+                    input_tokens: 1010,
+                    output_tokens: 20,
+                },
+            }
+        );
+        assert_eq!(joined(&deltas, Part::Reasoning), "The user wants the time.");
+        assert_eq!(joined(&deltas, Part::Content), content);
+        // What the request asks for is what `complete` does.
+        let [request] = requests.as_slice() else {
+            panic!("{requests:?}");
+        };
+        assert!(request.contains("/converse-stream"), "{request}");
+        for field in ["maxTokens", "thinking", "effort", "cachePoint"] {
+            assert!(request.contains(field), "no `{field}` in {request}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_a_stream_cut_off_is_an_error() {
+        let sent = delta(0, &json!({"text": "Half a"}));
+        let (response, ..) = testing::stream(at, &[events(&sent)]).await;
+        let error = response.unwrap_err().to_string();
+        assert!(error.contains("cut off"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn test_a_call_cut_short_keeps_what_was_sent() {
+        let sent = [
+            call_start(0, "tooluse_1", "now"),
+            delta(0, &json!({"toolUse": {"input": "{\"zone\": \"U"}})),
+            end("max_tokens"),
+        ]
+        .concat();
+        let (response, ..) = testing::stream(at, &[events(&sent)]).await;
+        let Message::Assistant {
+            tool_calls, native, ..
+        } = response.unwrap().message
+        else {
+            panic!("not an assistant's");
+        };
+        assert_eq!(tool_calls[0].arguments, json!("{\"zone\": \"U"));
+        let Some(Native::Bedrock { content }) = native else {
+            panic!("{native:?}");
+        };
+        assert_eq!(content[0]["toolUse"]["input"], json!({}));
+    }
+
+    #[tokio::test]
+    async fn test_what_cant_stream_replies_whole() {
+        let denied = Reply {
+            status: "403 Forbidden",
+            headers: "content-type: application/json\r\nx-amzn-errortype: AccessDeniedException",
+            pieces: vec![br#"{"message": "not authorized"}"#],
+        };
+        let whole = json!({
+            "output": {"message": {"role": "assistant", "content": [{"text": "hello"}]}},
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+            "metrics": {"latencyMs": 1},
+        })
+        .to_string();
+        let whole = Reply {
+            status: "200 OK",
+            headers: "content-type: application/json",
+            pieces: vec![whole.as_bytes()],
+        };
+        let (response, deltas, requests) = testing::stream(at, &[denied, whole]).await;
+        let Message::Assistant { content, .. } = response.unwrap().message else {
+            panic!("not an assistant's");
+        };
+        assert_eq!(content, "hello");
+        assert_eq!(deltas, []);
+        assert!(requests[0].contains("/converse-stream"), "{}", requests[0]);
+        assert!(requests[1].contains("/converse "), "{}", requests[1]);
     }
 }

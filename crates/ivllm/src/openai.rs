@@ -12,6 +12,7 @@ use crate::provider::{
     Delta, Deltas, FinishReason, Part, Provider, ProviderError, Request, Response, ToolChoice,
     Usage,
 };
+use crate::stream;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct OpenAiConfig {
@@ -155,7 +156,7 @@ impl Provider for OpenAiCompatible {
         if let Some(key) = &self.config.api_key {
             builder = builder.bearer_auth(key);
         }
-        let mut response = builder.send().await?;
+        let response = builder.send().await?;
         let status = response.status();
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
@@ -164,13 +165,7 @@ impl Provider for OpenAiCompatible {
                 body,
             });
         }
-        let streams = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|kind| kind.to_str().ok())
-            .is_some_and(|kind| kind.starts_with("text/event-stream"));
-        if !streams {
-            // Some servers don't, whatever they're asked.
+        if !stream::streams(&response) {
             let wire: WireResponse = response
                 .json()
                 .await
@@ -178,15 +173,7 @@ impl Provider for OpenAiCompatible {
             return wire.into_response();
         }
         let mut written = Written::default();
-        let mut unread = Vec::new();
-        while let Some(bytes) = response.chunk().await? {
-            unread.extend_from_slice(&bytes);
-            while let Some(end) = unread.iter().position(|byte| *byte == b'\n') {
-                let line: Vec<u8> = unread.drain(..=end).collect();
-                written.line(&line, deltas)?;
-            }
-        }
-        written.line(&unread, deltas)?;
+        stream::events(response, |data| written.event(data, deltas)).await?;
         written.finish()
     }
 }
@@ -207,19 +194,14 @@ struct Written {
 }
 
 impl Written {
-    /// Reads a line of the server's events. Each is one line of JSON.
-    fn line(&mut self, line: &[u8], deltas: Deltas<'_>) -> Result<(), ProviderError> {
-        let decode = |error: String| ProviderError::Decode(format!("stream: {error}"));
-        let line = std::str::from_utf8(line).map_err(|error| decode(error.to_string()))?;
-        let Some(data) = line.strip_prefix("data:").map(str::trim) else {
-            return Ok(());
-        };
+    /// Reads one of the server's events.
+    fn event(&mut self, data: &str, deltas: Deltas<'_>) -> Result<(), ProviderError> {
         if data == "[DONE]" {
             self.done = true;
             return Ok(());
         }
-        let chunk: WireChunk =
-            serde_json::from_str(data).map_err(|error| decode(error.to_string()))?;
+        let chunk: WireChunk = serde_json::from_str(data)
+            .map_err(|error| ProviderError::Decode(format!("stream: {error}")))?;
         if let Some(error) = chunk.error {
             let message = error.get("message").and_then(Value::as_str);
             let message = message.map_or_else(|| error.to_string(), str::to_owned);
@@ -271,13 +253,10 @@ impl Written {
             .push_str(&arguments.unwrap_or_default());
     }
 
-    /// Returns the whole message. One that ended before the server said so was
-    /// cut off, and what it holds can't be trusted.
+    /// Returns the whole message.
     fn finish(self) -> Result<Response, ProviderError> {
         if !self.done && self.finish_reason.is_none() {
-            return Err(ProviderError::Decode(
-                "the reply was cut off before it ended".to_owned(),
-            ));
+            return Err(stream::cut_off());
         }
         let message = WireMessage {
             content: Some(self.content),
@@ -515,16 +494,11 @@ struct WireFunctionDelta {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-    use std::time::Duration;
-
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-
     use super::*;
 
     use crate::message::ToolCall;
     use crate::provider::ToolChoice;
+    use crate::stream::testing::{self, Reply, joined};
 
     #[test]
     fn test_untag_keeps_text_wrapped_in_think_tags() {
@@ -631,43 +605,20 @@ mod tests {
 
     // MARK: Streaming
 
-    /// A server's reply, in the pieces it arrives in.
-    async fn stream(kind: &str, pieces: &[&[u8]]) -> (Result<Response, ProviderError>, Vec<Delta>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let provider = OpenAiCompatible::new(
+    fn local(url: String) -> OpenAiCompatible {
+        OpenAiCompatible::new(
             "local",
             OpenAiConfig {
-                base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
+                base_url: url,
                 model: "model".to_owned(),
                 ..OpenAiConfig::default()
             },
-        );
-        let serve = async {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            socket.set_nodelay(true).unwrap();
-            let mut request = Vec::new();
-            while !request.ends_with(b"}") {
-                socket.read_buf(&mut request).await.unwrap();
-            }
-            let head =
-                format!("HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\nconnection: close\r\n\r\n");
-            socket.write_all(head.as_bytes()).await.unwrap();
-            for piece in pieces {
-                socket.write_all(piece).await.unwrap();
-                tokio::time::sleep(Duration::from_millis(2)).await;
-            }
-        };
-        let told = Mutex::new(Vec::new());
-        let deltas = |delta| told.lock().unwrap().push(delta);
-        let messages = [Message::user("hi")];
-        let request = Request {
-            messages: &messages,
-            tools: &[],
-            tool_choice: ToolChoice::Auto,
-            format: None,
-        };
-        let (response, ()) = tokio::join!(provider.stream(request, &deltas), serve);
-        (response, told.into_inner().unwrap())
+        )
+    }
+
+    async fn stream(pieces: Vec<&[u8]>) -> (Result<Response, ProviderError>, Vec<Delta>) {
+        let (response, deltas, _) = testing::stream(local, &[Reply::events(pieces)]).await;
+        (response, deltas)
     }
 
     /// The events of `deltas`, then of `finish` and what it cost.
@@ -683,12 +634,6 @@ mod tests {
             .chain(last)
             .map(|event| format!("data: {event}\n\n"));
         events.collect::<String>() + "data: [DONE]\n\n"
-    }
-
-    /// Joins what `deltas` told of `part`.
-    fn joined(deltas: &[Delta], part: Part) -> String {
-        let deltas = deltas.iter().filter(|delta| delta.part == part);
-        deltas.map(|delta| delta.text.as_str()).collect()
     }
 
     #[tokio::test]
@@ -707,8 +652,7 @@ mod tests {
             "tool_calls",
         );
         // Three bytes at a time splits lines, and characters.
-        let pieces: Vec<_> = sent.as_bytes().chunks(3).collect();
-        let (response, deltas) = stream("text/event-stream", &pieces).await;
+        let (response, deltas) = stream(sent.as_bytes().chunks(3).collect()).await;
         let call = |id: &str, name: &str, arguments| ToolCall {
             id: id.to_owned(),
             name: name.to_owned(),
@@ -742,7 +686,7 @@ mod tests {
     async fn test_a_stream_leaves_out_think_tags() {
         let sent = ["<th", "ink>Plan.</", "think>\n\nDone."].map(|text| json!({"content": text}));
         let sent = events(&sent, "stop");
-        let (response, deltas) = stream("text/event-stream", &[sent.as_bytes()]).await;
+        let (response, deltas) = stream(vec![sent.as_bytes()]).await;
         let whole = "Plan.\n\nDone.";
         assert_eq!(response.unwrap().message, Message::assistant(whole));
         assert_eq!(joined(&deltas, Part::Content), whole);
@@ -752,7 +696,7 @@ mod tests {
     async fn test_a_stream_cut_off_is_an_error() {
         let whole = events(&[json!({"content": "Half a"})], "stop");
         let (cut, _) = whole.split_once("\n\n").unwrap();
-        let (response, deltas) = stream("text/event-stream", &[cut.as_bytes(), b"\n\n"]).await;
+        let (response, deltas) = stream(vec![cut.as_bytes(), b"\n\n"]).await;
         let error = response.unwrap_err().to_string();
         assert!(error.contains("cut off"), "{error}");
         assert_eq!(joined(&deltas, Part::Content), "Half a");
@@ -761,7 +705,7 @@ mod tests {
     #[tokio::test]
     async fn test_an_error_in_a_stream_is_the_requests() {
         let sent = b"event: error\ndata: {\"error\": {\"message\": \"out of memory\"}}\n\n";
-        let (response, _) = stream("text/event-stream", &[sent]).await;
+        let (response, _) = stream(vec![sent]).await;
         let error = response.unwrap_err().to_string();
         assert!(error.contains("out of memory"), "{error}");
     }
@@ -770,7 +714,12 @@ mod tests {
     async fn test_a_server_that_doesnt_stream_is_read_whole() {
         let reply =
             json!({"choices": [{"message": {"content": "hello"}, "finish_reason": "stop"}]});
-        let (response, deltas) = stream("application/json", &[reply.to_string().as_bytes()]).await;
+        let reply = reply.to_string();
+        let reply = Reply {
+            headers: "content-type: application/json",
+            ..Reply::events(vec![reply.as_bytes()])
+        };
+        let (response, deltas, _) = testing::stream(local, &[reply]).await;
         assert_eq!(response.unwrap().message, Message::assistant("hello"));
         assert_eq!(deltas, []);
     }
