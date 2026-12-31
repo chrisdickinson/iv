@@ -178,6 +178,7 @@ impl Disk {
             events,
             triggers: Vec::new(),
             limit: Duration::from_secs(3600),
+            grace: Duration::ZERO,
             work: Some(self.kept.clone()),
         });
         (host, provider)

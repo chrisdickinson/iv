@@ -160,7 +160,7 @@ the answer follows the arrow.
 - [ ] The server's exports reach the TUI's harness, or another, over MCP
 - [ ] Harnesses inside harnesses: an inner one asks the outer for completions, so no provider key enters a VM
 - [ ] Budgets per owner
-- [ ] ivtui reconnects when its connection drops
+- [x] ivtui reconnects when its connection drops, within a minute to what it was running; see `docs/server.md`
 
 ## MicroVMs
 

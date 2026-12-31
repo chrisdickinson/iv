@@ -43,6 +43,7 @@ methods! {
     Hello => "iv/hello" -> Welcome;
     CreateInstance => "iv/instances/create" -> Attached;
     AttachInstance => "iv/instances/attach" -> Attached;
+    ResumeInstance => "iv/instances/resume" -> Attached;
     ListInstances => "iv/instances/list" -> Vec<InstanceInfo>;
     CloseInstance => "iv/instances/close" -> ();
     StartCall => "iv/calls/start" -> RecordId;
@@ -142,7 +143,9 @@ pub struct Profile {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Lifetime {
-    /// Until the client that made it disconnects.
+    /// Until the client that made it hangs up. If its connection drops
+    /// instead, the instance is kept a little while, for the client to
+    /// connect again and take it back with [`ResumeInstance`].
     Connection,
     /// Until its time limit, whoever is connected: `seconds`, or the most the
     /// harness allows, whichever is less.
@@ -156,6 +159,15 @@ pub struct CreateInstance {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AttachInstance {
+    pub instance: InstanceRef,
+}
+
+/// Attaches to an instance in place of the client that made it, which is this
+/// one on an earlier connection. One that lasts as long as a connection lasts
+/// as long as this one instead, even if the harness hasn't noticed yet that
+/// the earlier one dropped.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ResumeInstance {
     pub instance: InstanceRef,
 }
 

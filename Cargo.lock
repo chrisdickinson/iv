@@ -2402,6 +2402,7 @@ dependencies = [
  "serde",
  "serde_json",
  "signal-hook 0.4.6",
+ "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite",
  "unicode-width 0.2.3",

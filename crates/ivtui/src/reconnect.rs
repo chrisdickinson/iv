@@ -1,0 +1,132 @@
+//! Connecting again to a harness whose connection dropped.
+
+use std::time::Duration;
+
+use anyhow::Context;
+use chrono::{DateTime, Utc};
+use futures::future::BoxFuture;
+use ivagent::mcp::RpcError;
+use ivagent::server::protocol::{
+    AttachInstance, Attached, CreateInstance, InstanceRef, Lifetime, ResumeInstance,
+};
+use ivagent::server::{Client, Notices};
+
+/// The first wait between attempts, which doubles up to [`LONGEST_WAIT`].
+const FIRST_WAIT: Duration = Duration::from_millis(250);
+const LONGEST_WAIT: Duration = Duration::from_secs(5);
+
+/// How long an attempt gets, in case something accepts the connection and
+/// never answers.
+const PATIENCE: Duration = Duration::from_secs(10);
+
+/// Connects to the harness, and greets it.
+pub type Dial =
+    Box<dyn Fn() -> BoxFuture<'static, anyhow::Result<(Client, Notices)>> + Send + Sync>;
+
+/// How to return to a harness.
+pub struct Redial {
+    pub dial: Dial,
+    /// Whether the TUI's client made its instance, rather than joining one
+    /// that's another's.
+    pub made: bool,
+}
+
+/// Returns the TUI to its instance, or to a new one if that's gone.
+pub(crate) struct Reconnect {
+    redial: Redial,
+    instance: InstanceRef,
+    expires_at: Option<DateTime<Utc>>,
+}
+
+/// A connection to a harness that had dropped.
+pub(crate) struct Reconnected {
+    pub(crate) client: Client,
+    pub(crate) attached: Attached,
+    /// Whether the instance is new: what ran in the last one is gone.
+    pub(crate) fresh: bool,
+}
+
+impl Reconnect {
+    pub(crate) fn new(redial: Redial, attached: &Attached) -> Self {
+        Self {
+            redial,
+            instance: attached.info.instance.clone(),
+            expires_at: attached.info.expires_at,
+        }
+    }
+
+    /// Tries until the harness answers, however long that takes. Fails if it
+    /// answers that the TUI can't come back.
+    pub(crate) async fn run(mut self) -> (Self, anyhow::Result<(Reconnected, Notices)>) {
+        let mut wait = FIRST_WAIT;
+        loop {
+            let attempt = tokio::time::timeout(PATIENCE, self.attempt()).await;
+            match attempt {
+                Ok(Ok(connected)) => return (self, Ok(connected)),
+                Ok(Err(error)) if refused(&error) || error.is::<Expired>() => {
+                    return (self, Err(error));
+                }
+                // It isn't back yet.
+                Ok(Err(_)) | Err(_) => {}
+            }
+            tokio::time::sleep(wait).await;
+            wait = (wait * 2).min(LONGEST_WAIT);
+        }
+    }
+
+    async fn attempt(&mut self) -> anyhow::Result<(Reconnected, Notices)> {
+        let (client, notices) = (self.redial.dial)().await?;
+        let instance = self.instance.clone();
+        let rejoined = if self.redial.made {
+            client.request(ResumeInstance { instance }).await
+        } else {
+            client.request(AttachInstance { instance }).await
+        };
+        let (attached, fresh) = match rejoined {
+            Ok(attached) => (attached, false),
+            Err(error) if refused(&error) => {
+                let lifetime = self.left()?;
+                let created = client.request(CreateInstance { lifetime }).await;
+                (created.context("making another instance")?, true)
+            }
+            Err(error) => return Err(error),
+        };
+        if fresh {
+            self.redial.made = true;
+            self.instance = attached.info.instance.clone();
+            self.expires_at = attached.info.expires_at;
+        }
+        let reconnected = Reconnected {
+            client,
+            attached,
+            fresh,
+        };
+        Ok((reconnected, notices))
+    }
+
+    /// Returns the lifetime for an instance to replace one that's gone: what
+    /// was left of its own.
+    fn left(&self) -> anyhow::Result<Lifetime> {
+        let Some(expires_at) = self.expires_at else {
+            return Ok(Lifetime::Connection);
+        };
+        let left = (expires_at - Utc::now()).num_seconds();
+        match u64::try_from(left) {
+            Ok(seconds @ 1..) => Ok(Lifetime::Detached {
+                seconds: Some(seconds),
+            }),
+            _ => Err(Expired.into()),
+        }
+    }
+}
+
+/// The instance's time limit was up before the TUI got back to it.
+#[derive(Debug, thiserror::Error)]
+#[error("the instance's time limit was up")]
+struct Expired;
+
+/// Whether the harness answered with `error`, rather than the connection
+/// failing.
+pub(crate) fn refused(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<RpcError>())
+}

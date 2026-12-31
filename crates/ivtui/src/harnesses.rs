@@ -1,7 +1,7 @@
 //! Tests of the TUI with two harnesses: a server's, and its own.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ivagent::MemoryStore;
@@ -16,7 +16,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::transcript::Item;
-use crate::{App, Connected, Heard, Home, Live, Options};
+use crate::{App, Connected, Fired, Heard, Home, Live, News, Options, Redial};
 
 const CHAT: &str = r#"
 export { profile chat "patch:chat" }
@@ -98,8 +98,8 @@ impl App {
     async fn settle(&mut self, heard: &mut Heard) {
         let settling = async {
             while !self.triggered.is_empty() {
-                let (home, notice) = heard.next().await;
-                self.on_heard(home, notice).await.unwrap();
+                let (home, news) = heard.next().await;
+                self.on_heard(home, news).await.unwrap();
             }
         };
         let settled = tokio::time::timeout(Duration::from_secs(10), settling).await;
@@ -154,6 +154,7 @@ async fn test_a_trigger_runs_in_the_tuis_own_harness() {
         server,
         own: Ok(Some(own)),
         patch: "chat".to_owned(),
+        redial: None,
     })
     .await
     .unwrap();
@@ -184,6 +185,7 @@ trigger other {
         server,
         own: Ok(Some(own)),
         patch: "chat".to_owned(),
+        redial: None,
     })
     .await
     .unwrap();
@@ -216,6 +218,7 @@ async fn test_the_servers_triggers_stand_in_for_a_harness_that_wont_start() {
         server,
         own: Err(anyhow::anyhow!("no such file")),
         patch: "chat".to_owned(),
+        redial: None,
     })
     .await
     .unwrap();
@@ -266,6 +269,7 @@ trigger slow {{
         server,
         own: Ok(Some(own)),
         patch: "chat".to_owned(),
+        redial: None,
     })
     .await
     .unwrap();
@@ -275,8 +279,8 @@ trigger slow {{
     // It shows among what's running, though the server says nothing is.
     let (&root, _) = app.triggered.first().unwrap();
     while !app.roots().any(|record| record.id == root) {
-        let (home, notice) = heard.next().await;
-        app.on_heard(home, notice).await.unwrap();
+        let (home, news) = heard.next().await;
+        app.on_heard(home, news).await.unwrap();
     }
     app.cancel(root).await.unwrap();
     app.settle(&mut heard).await;
@@ -308,14 +312,15 @@ async fn test_losing_the_server_leaves_the_tuis_own_triggers() {
         server,
         own: Ok(Some(own)),
         patch: "chat".to_owned(),
+        redial: None,
     })
     .await
     .unwrap();
 
     serving.abort();
     while heard.server.is_some() {
-        let (home, notice) = heard.next().await;
-        app.on_heard(home, notice).await.unwrap();
+        let (home, news) = heard.next().await;
+        app.on_heard(home, news).await.unwrap();
     }
     assert_eq!(app.errors(), ["the harness disconnected"]);
     app.enter("/tidy this").await;
@@ -331,6 +336,7 @@ async fn test_one_harnesss_tree_forgets_only_its_own_calls() {
         server,
         own: Ok(Some(own)),
         patch: "chat".to_owned(),
+        redial: None,
     })
     .await
     .unwrap();
@@ -341,7 +347,7 @@ async fn test_one_harnesss_tree_forgets_only_its_own_calls() {
         let instance = app.harness(home).unwrap().instance.clone();
         let records = Vec::new();
         let tree = Notice::Tree { instance, records };
-        app.on_heard(home, Some(tree)).await.unwrap();
+        app.on_heard(home, News::Notice(tree)).await.unwrap();
         assert_eq!(app.live.len(), left, "{home:?}");
     }
 }
@@ -397,8 +403,8 @@ impl App {
     async fn until(&mut self, heard: &mut Heard, text: &str, shows: bool) {
         let waiting = async {
             while self.screen().contains(text) != shows {
-                let (home, notice) = heard.next().await;
-                self.on_heard(home, notice).await.unwrap();
+                let (home, news) = heard.next().await;
+                self.on_heard(home, news).await.unwrap();
             }
         };
         let waited = tokio::time::timeout(Duration::from_secs(10), waiting).await;
@@ -415,6 +421,7 @@ async fn test_a_reply_shows_as_its_written() {
         server,
         own: Ok(None),
         patch: "chat".to_owned(),
+        redial: None,
     })
     .await
     .unwrap();
@@ -431,8 +438,8 @@ async fn test_a_reply_shows_as_its_written() {
     socket.write_all(b"data: [DONE]\n\n").await.unwrap();
     drop(socket);
     while app.running.is_some() {
-        let (home, notice) = heard.next().await;
-        app.on_heard(home, notice).await.unwrap();
+        let (home, news) = heard.next().await;
+        app.on_heard(home, news).await.unwrap();
         // Once, not beside its draft.
         assert_eq!(app.screen().matches("Hello there").count(), 1);
     }
@@ -447,4 +454,231 @@ async fn test_a_reply_shows_as_its_written() {
     assert!(app.running.is_none());
     let errors = app.errors();
     assert!(errors[0].contains("cut off"), "{errors:?}");
+}
+
+// MARK: Reconnecting
+
+/// A connection to `host` that drops when it's aborted: the host never learns
+/// that the client is gone.
+async fn dropping(host: &Arc<Host>) -> (Connected, tokio::task::JoinHandle<()>) {
+    let (link, end) = server::pair();
+    let serving = tokio::spawn(host.clone().serve(Identity::local(), end));
+    let (client, notices) = Client::connect(link, "test").await.unwrap();
+    let lifetime = Lifetime::Connection;
+    let attached = client.request(CreateInstance { lifetime }).await.unwrap();
+    let connected = Connected {
+        client,
+        notices,
+        attached,
+    };
+    (connected, serving)
+}
+
+/// Returns to the host the other half holds, once it holds one.
+fn redial() -> (Redial, Arc<Mutex<Option<Arc<Host>>>>) {
+    let found: Arc<Mutex<Option<Arc<Host>>>> = Arc::default();
+    let host = found.clone();
+    let dial: crate::Dial = Box::new(move || {
+        let host = host.lock().unwrap().clone();
+        Box::pin(async move {
+            let host = host.ok_or_else(|| anyhow::anyhow!("nobody's there"))?;
+            host.connect(Identity::local(), "test").await
+        })
+    });
+    (Redial { dial, made: true }, found)
+}
+
+/// Finishes the reply `socket` is of.
+async fn finish(mut socket: TcpStream, text: &str) {
+    say(&mut socket, &format!(r#"{{"content": "{text}"}}"#)).await;
+    socket.write_all(b"data: [DONE]\n\n").await.unwrap();
+}
+
+#[tokio::test]
+async fn test_reconnecting_shows_what_was_missed() {
+    let model = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (image, runner) = chat(&model);
+    let (host, _first) = connect_to(&image, &runner).await;
+    let (server, serving) = dropping(&host).await;
+    let (redial, found) = redial();
+    let (mut app, mut heard) = App::open(Options {
+        server,
+        own: Ok(None),
+        patch: "chat".to_owned(),
+        redial: Some(redial),
+    })
+    .await
+    .unwrap();
+    let instance = app.server.instance.clone();
+
+    app.enter("hi").await;
+    let mut socket = answer(&model).await;
+    say(&mut socket, r#"{"content": "Hello"}"#).await;
+    app.until(&mut heard, "Hello", true).await;
+    serving.abort();
+    app.until(&mut heard, " reconnecting ", true).await;
+    // The call isn't given up on, and a message isn't lost.
+    assert!(app.running.is_some());
+    app.input.paste("more");
+    assert!(app.send().await.is_err());
+    assert_eq!(app.input.text(), "more");
+    finish(socket, " again").await;
+    let (watcher, mut ending) = host.connect(Identity::local(), "test").await.unwrap();
+    let attach = AttachInstance {
+        instance: instance.clone(),
+    };
+    let calls = watcher.request(attach).await.unwrap().calls;
+    if calls[0].outcome.is_none() {
+        while !matches!(ending.recv().await.unwrap(), Notice::Ended { .. }) {}
+    }
+
+    *found.lock().unwrap() = Some(host.clone());
+    app.until(&mut heard, "Hello again", true).await;
+    assert!(app.running.is_none() && !app.reconnecting);
+    assert_eq!(app.server.instance, instance);
+    assert_eq!(app.screen().matches("Hello again").count(), 1);
+    assert_eq!(app.errors(), Vec::<&str>::new());
+
+    app.send().await.unwrap();
+    finish(answer(&model).await, "Yes?").await;
+    app.until(&mut heard, "Yes?", true).await;
+}
+
+#[tokio::test]
+async fn test_reconnecting_follows_a_call_thats_still_running() {
+    let model = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (image, runner) = chat(&model);
+    let (host, _first) = connect_to(&image, &runner).await;
+    let (server, serving) = dropping(&host).await;
+    let (redial, found) = redial();
+    *found.lock().unwrap() = Some(host.clone());
+    let (mut app, mut heard) = App::open(Options {
+        server,
+        own: Ok(None),
+        patch: "chat".to_owned(),
+        redial: Some(redial),
+    })
+    .await
+    .unwrap();
+
+    app.enter("hi").await;
+    let socket = answer(&model).await;
+    // As if the answer to starting it was lost.
+    let root = app.running.take();
+    serving.abort();
+    app.until(&mut heard, "reconnected", true).await;
+    assert!(root.is_some());
+    assert_eq!(app.running, root);
+    finish(socket, "Hello").await;
+    while app.running.is_some() {
+        let (home, news) = heard.next().await;
+        app.on_heard(home, news).await.unwrap();
+    }
+    assert_eq!(app.screen().matches("Hello").count(), 1);
+}
+
+#[tokio::test]
+async fn test_a_harness_that_started_again_gets_a_new_instance() {
+    let (first, _) = connect(&tidy("the first"), true).await;
+    let (server, serving) = dropping(&first).await;
+    let (_own_host, own) = connect(&tidy("the TUI").replace("/tidy", "/own"), false).await;
+    let (redial, found) = redial();
+    let (mut app, mut heard) = App::open(Options {
+        server,
+        own: Ok(Some(own)),
+        patch: "chat".to_owned(),
+        redial: Some(redial),
+    })
+    .await
+    .unwrap();
+    let instance = app.server.instance.clone();
+    app.enter("hi").await;
+    app.until(&mut heard, "hi", true).await;
+    let session = app.session;
+    assert!(session.is_some());
+
+    serving.abort();
+    let (second, _) = connect(&tidy("the second"), true).await;
+    *found.lock().unwrap() = Some(second);
+    while app.server.instance == instance {
+        let (home, news) = heard.next().await;
+        // It kept its sessions in memory.
+        if let Err(error) = app.on_heard(home, news).await {
+            assert!(error.to_string().contains("no longer has this session"));
+        }
+    }
+    assert!(app.session.is_none() && app.running.is_none());
+    assert!(app.errors().iter().any(|e| e.contains("has stopped")));
+    app.enter("/tidy this").await;
+    app.settle(&mut heard).await;
+    assert_eq!(app.input.text(), "the second tidied this");
+    app.enter("/own this").await;
+    app.settle(&mut heard).await;
+    assert_eq!(app.input.text(), "the TUI tidied this");
+}
+
+#[tokio::test]
+async fn test_an_instance_whose_time_was_up_isnt_replaced() {
+    let (first, _) = connect("", true).await;
+    let (mut server, serving) = dropping(&first).await;
+    server.attached.info.expires_at = Some(chrono::Utc::now());
+    let (redial, found) = redial();
+    let (second, _) = connect("", true).await;
+    *found.lock().unwrap() = Some(second);
+    let (mut app, mut heard) = App::open(Options {
+        server,
+        own: Ok(None),
+        patch: "chat".to_owned(),
+        redial: Some(redial),
+    })
+    .await
+    .unwrap();
+    serving.abort();
+    while heard.any() {
+        let (home, news) = heard.next().await;
+        app.on_heard(home, news).await.unwrap();
+    }
+    assert!(!app.reconnecting);
+    let errors = app.errors();
+    assert!(errors[1].contains("time limit was up"), "{errors:?}");
+}
+
+#[tokio::test]
+async fn test_a_servers_new_triggers_keep_calls_with_their_own() {
+    let (_first, server) = connect(&tidy("the first"), true).await;
+    let (_own_host, own) = connect(&tidy("the TUI").replace("/tidy", "/own"), false).await;
+    let (mut app, _heard) = App::open(Options {
+        server,
+        own: Ok(Some(own)),
+        patch: "chat".to_owned(),
+        redial: None,
+    })
+    .await
+    .unwrap();
+    // Both are named `tidy`: the TUI's, then the server's.
+    let fired = |index| Fired {
+        index,
+        prompt: None,
+        finish: false,
+    };
+    let (own, servers) = (RecordId::generate(), RecordId::generate());
+    app.triggered.extend([(own, fired(0)), (servers, fired(1))]);
+
+    let tidied = tidy("the second");
+    let earlier = tidied[tidied.find("trigger").unwrap()..]
+        .replace("trigger tidy", "trigger earlier")
+        .replace("/tidy", "/earlier")
+        .replace("ctrl-alt-t", "ctrl-alt-e");
+    let (_second, more) = connect(&(earlier + &tidied), true).await;
+    app.adopt(more.client.welcome());
+    let bound = &app.triggers[app.triggered[&servers].index];
+    assert_eq!(
+        (bound.home, bound.trigger.name.as_str()),
+        (Home::Server, "tidy")
+    );
+    assert_eq!(app.triggers.len(), 3);
+
+    let (_third, none) = connect("", true).await;
+    app.adopt(none.client.welcome());
+    assert_eq!(app.triggered.keys().collect::<Vec<_>>(), [&own]);
 }

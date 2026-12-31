@@ -15,10 +15,11 @@ use crossterm::event::{
     MouseEventKind,
 };
 use futures::StreamExt;
+use futures::future::BoxFuture;
 use indexmap::IndexMap;
 use ivagent::server::protocol::{
     Attached, CancelCall, CreateSession, InstanceRef, ListSessions, Notice, Profile,
-    ReadConversation, ReadSession, SayToCall, StartCall,
+    ReadConversation, ReadSession, SayToCall, StartCall, Welcome,
 };
 use ivagent::server::{Client, Notices};
 use ivagent::{Delivery, IMAGES, Key, Keys, REPLY, Registry, Session, Side, Trigger};
@@ -33,6 +34,7 @@ use serde_json::json;
 use crate::attach::Attachments;
 use crate::input::Input;
 use crate::menu::{Kind, Menu, Outcome, Row, Target};
+use crate::reconnect::{Reconnect, Reconnected, refused};
 use crate::transcript::{Item, Transcript};
 
 mod attach;
@@ -42,10 +44,13 @@ mod help;
 mod input;
 mod menu;
 mod nvim;
+mod reconnect;
 mod rex;
 mod transcript;
 mod tty;
 mod view;
+
+pub use reconnect::{Dial, Redial};
 
 /// How far one wheel notch scrolls the transcript.
 const WHEEL_LINES: usize = 3;
@@ -83,15 +88,38 @@ pub struct Options {
     pub own: anyhow::Result<Option<Connected>>,
     /// The exported profile new sessions talk to.
     pub patch: String,
+    /// How to return to `server` if its connection drops. Without it, the
+    /// TUI does without the server from then on.
+    pub redial: Option<Redial>,
 }
 
-/// Runs the TUI until the user quits.
-pub async fn run(options: Options) -> anyhow::Result<()> {
+/// What the TUI was using when it ended. Either may not be what it began
+/// with, if it had to reconnect.
+pub struct Ended {
+    pub client: Client,
+    pub instance: InstanceRef,
+    /// Whether the user quit, or why it failed.
+    pub result: anyhow::Result<()>,
+}
+
+/// Runs the TUI until the user quits. Fails if it can't open.
+pub async fn run(options: Options) -> anyhow::Result<Ended> {
     let (mut app, heard) = App::open(options).await?;
-    let mut terminal = tty::init(app.mouse)?;
-    let result = app.run(&mut terminal, heard).await;
-    tty::restore();
-    result
+    let result = async {
+        let mut terminal = tty::init(app.mouse)?;
+        let result = app.run(&mut terminal, heard).await;
+        tty::restore();
+        result
+    };
+    let result = result.await;
+    let Harness {
+        client, instance, ..
+    } = app.server;
+    Ok(Ended {
+        client,
+        instance,
+        result,
+    })
 }
 
 /// What the event loop does after an input event.
@@ -135,6 +163,22 @@ struct Harness {
 struct Heard {
     server: Option<Notices>,
     own: Option<Notices>,
+    /// How to return to the server, while it's connected.
+    reconnect: Option<Reconnect>,
+    /// The return to it, once its connection has dropped.
+    returning: Option<BoxFuture<'static, Returned>>,
+}
+
+type Returned = (Reconnect, anyhow::Result<(Reconnected, Notices)>);
+
+/// What the TUI hears of a harness.
+enum News {
+    Notice(Notice),
+    /// Its connection dropped, and the TUI is connecting again.
+    Reconnecting,
+    Reconnected(Box<Reconnected>),
+    /// It's gone for good, and this is why.
+    Lost(String),
 }
 
 /// A trigger, and the harness that runs its patches. One whose bindings the
@@ -169,6 +213,9 @@ impl Live {
 
 struct App {
     server: Harness,
+    /// Whether the server's connection dropped, and isn't back yet. What was
+    /// running there may still be.
+    reconnecting: bool,
     own: Option<Harness>,
     /// The exported world's profiles.
     patches: IndexMap<String, Profile>,
@@ -245,37 +292,72 @@ impl Harness {
 
 impl Heard {
     fn any(&self) -> bool {
-        self.server.is_some() || self.own.is_some()
+        self.server.is_some() || self.own.is_some() || self.returning.is_some()
     }
 
-    /// Returns the next notice, or `None` for a harness that hung up. Never
-    /// returns once both have.
-    async fn next(&mut self) -> (Home, Option<Notice>) {
-        let Self { server, own } = self;
+    /// Returns what's heard next, and of which harness. Never returns once
+    /// both are gone for good.
+    async fn next(&mut self) -> (Home, News) {
+        let Self {
+            server,
+            own,
+            reconnect,
+            returning,
+        } = self;
         async fn hear(notices: &mut Option<Notices>) -> Option<Notice> {
             match notices {
                 Some(notices) => notices.recv().await,
                 None => std::future::pending().await,
             }
         }
+        async fn arrive(returning: &mut Option<BoxFuture<'static, Returned>>) -> Returned {
+            match returning {
+                Some(returning) => returning.await,
+                None => std::future::pending().await,
+            }
+        }
         let (home, notice) = tokio::select! {
             notice = hear(server) => (Home::Server, notice),
             notice = hear(own) => (Home::Own, notice),
-        };
-        if notice.is_none() {
-            match home {
-                Home::Server => *server = None,
-                Home::Own => *own = None,
+            (back, result) = arrive(returning) => {
+                *returning = None;
+                let news = match result {
+                    Ok((reconnected, notices)) => {
+                        *server = Some(notices);
+                        *reconnect = Some(back);
+                        News::Reconnected(Box::new(reconnected))
+                    }
+                    Err(error) => News::Lost(format!("won't have the TUI back: {error:#}")),
+                };
+                return (Home::Server, news);
             }
+        };
+        if let Some(notice) = notice {
+            return (home, News::Notice(notice));
         }
-        (home, notice)
+        match home {
+            Home::Server => {
+                *server = None;
+                if let Some(reconnect) = reconnect.take() {
+                    *returning = Some(Box::pin(reconnect.run()));
+                    return (home, News::Reconnecting);
+                }
+            }
+            Home::Own => *own = None,
+        }
+        (home, News::Lost("disconnected".to_owned()))
     }
 }
 
 impl App {
     /// Opens on the session the server's instance was last used for, if any.
     async fn open(options: Options) -> anyhow::Result<(Self, Heard)> {
-        let Options { server, own, patch } = options;
+        let Options {
+            server,
+            own,
+            patch,
+            redial,
+        } = options;
         let welcome = server.client.welcome();
         let patches = welcome.image_profiles.clone();
         anyhow::ensure!(
@@ -303,10 +385,12 @@ impl App {
         let triggers = bind(own_triggers, free(welcome.triggers.clone()));
         let sessions = server.client.request(ListSessions {}).await?;
         let attached = server.attached.clone();
+        let reconnect = redial.map(|redial| Reconnect::new(redial, &attached));
         let (server, server_notices) = Harness::new(server);
         let (own, own_notices) = own.map(Harness::new).unzip();
         let mut app = Self {
             server,
+            reconnecting: false,
             own,
             patches,
             default_patch: patch.clone(),
@@ -358,6 +442,8 @@ impl App {
         let heard = Heard {
             server: Some(server_notices),
             own: own_notices,
+            reconnect,
+            returning: None,
         };
         Ok((app, heard))
     }
@@ -388,8 +474,8 @@ impl App {
                     Some(Err(error)) => return Err(error.into()),
                     None => break,
                 },
-                (home, notice) = heard.next(), if heard.any() => {
-                    if let Err(error) = self.on_heard(home, notice).await {
+                (home, news) = heard.next(), if heard.any() => {
+                    if let Err(error) = self.on_heard(home, news).await {
                         self.note(format!("{error:#}"), true);
                     }
                 }
@@ -527,9 +613,11 @@ impl App {
     }
 
     /// Ctrl+C: cancels the running call, or else clears the input, or else
-    /// quits.
+    /// quits. While the server's away, there's no cancelling.
     async fn interrupt(&mut self) -> anyhow::Result<Flow> {
-        if let Some(root) = self.running {
+        if let Some(root) = self.running
+            && !self.reconnecting
+        {
             self.cancel(root).await?;
         } else if !self.input.is_empty() {
             self.input.clear();
@@ -603,13 +691,22 @@ impl App {
         Ok(())
     }
 
-    /// Handles what `home` tells of its instance: a notice, or that it hung
-    /// up.
-    async fn on_heard(&mut self, home: Home, notice: Option<Notice>) -> anyhow::Result<()> {
-        let Some(notice) = notice else {
-            self.lost(home, "disconnected");
-            return Ok(());
-        };
+    /// Handles what's heard of `home`.
+    async fn on_heard(&mut self, home: Home, news: News) -> anyhow::Result<()> {
+        match news {
+            News::Notice(notice) => return self.on_notice(home, notice).await,
+            News::Reconnecting => {
+                self.reconnecting = true;
+                self.note("the harness disconnected; reconnecting".to_owned(), true);
+            }
+            News::Reconnected(reconnected) => return self.on_reconnected(*reconnected).await,
+            News::Lost(why) => self.lost(home, &why),
+        }
+        Ok(())
+    }
+
+    /// Handles a notice of `home`'s instance.
+    async fn on_notice(&mut self, home: Home, notice: Notice) -> anyhow::Result<()> {
         match notice {
             Notice::Message {
                 conversation,
@@ -672,8 +769,112 @@ impl App {
         self.tree.records = self.server.records.iter().chain(own).cloned().collect();
     }
 
-    /// Nothing more comes of what was running in `home`.
+    /// Catches up with the server after its connection dropped.
+    async fn on_reconnected(&mut self, reconnected: Reconnected) -> anyhow::Result<()> {
+        let Reconnected {
+            client,
+            attached,
+            fresh,
+        } = reconnected;
+        self.reconnecting = false;
+        if fresh {
+            self.stopped(Home::Server);
+            // Nor can its conversations be read any more.
+            if self.watch.is_some_and(|root| {
+                let live = self.live.get(&root);
+                live.is_some_and(|live| live.home == Home::Server)
+            }) {
+                self.watch = None;
+            }
+            self.prune(Home::Server);
+        }
+        self.adopt(client.welcome());
+        self.server.client = client;
+        self.server.instance = attached.info.instance;
+        let caught_up = self.catch_up().await;
+        if fresh {
+            self.note(
+                "reconnected, but what was running on the harness has stopped".to_owned(),
+                true,
+            );
+        } else {
+            self.note("reconnected".to_owned(), false);
+        }
+
+        // How calls ended meanwhile.
+        let calls = attached.calls;
+        let known = |root: &RecordId| calls.iter().any(|call| call.root == *root);
+        self.running = self.running.filter(known).or_else(|| {
+            // The answer to starting it may be what was lost.
+            let session = self.session?;
+            let mut calls = calls.iter().rev();
+            let running = calls.find(|c| c.session == Some(session) && c.outcome.is_none());
+            running.map(|call| call.root)
+        });
+        let triggers = &self.triggers;
+        self.triggered
+            .retain(|root, fired| triggers[fired.index].home != Home::Server || known(root));
+        for call in calls {
+            if let Some(outcome) = call.outcome {
+                self.on_outcome(call.root, outcome).await?;
+            }
+        }
+        caught_up
+    }
+
+    /// Takes up what the server offers, which may have started again with
+    /// another image and runner.
+    fn adopt(&mut self, welcome: &Welcome) {
+        self.patches = welcome.image_profiles.clone();
+        let old = std::mem::take(&mut self.triggers);
+        let own = old.iter().filter(|bound| bound.home == Home::Own);
+        let own = own.map(|bound| bound.trigger.clone()).collect();
+        let mut triggers = welcome.triggers.clone();
+        triggers.retain(|trigger| !trigger.keys.is_some_and(reserved));
+        self.triggers = bind(own, triggers);
+        // A call whose trigger is gone has nowhere to deliver to.
+        let new = &self.triggers;
+        self.triggered.retain(|_, fired| {
+            let Bound { home, trigger } = &old[fired.index];
+            let index = new
+                .iter()
+                .position(|bound| bound.home == *home && bound.trigger.name == trigger.name);
+            fired.index = index.unwrap_or(fired.index);
+            index.is_some()
+        });
+    }
+
+    /// Reads again what the server may have changed while it couldn't say.
+    async fn catch_up(&mut self) -> anyhow::Result<()> {
+        self.sessions = self.server.client.request(ListSessions {}).await?;
+        if let Some(session) = self.session {
+            let mut sessions = self.sessions.iter();
+            let Some(index) = sessions.position(|candidate| candidate.id == session) else {
+                // Its messages stay up, though no agent has them any more.
+                self.session = None;
+                self.selected = 0;
+                anyhow::bail!("the harness no longer has this session; a message starts a new one");
+            };
+            self.selected = index + 1;
+        }
+        self.reload().await
+    }
+
+    /// Gives up on `home`, for the reason `why`.
     fn lost(&mut self, home: Home, why: &str) {
+        self.stopped(home);
+        let who = match home {
+            Home::Server => {
+                self.reconnecting = false;
+                "the harness"
+            }
+            Home::Own => "the TUI's own harness",
+        };
+        self.note(format!("{who} {why}"), true);
+    }
+
+    /// Nothing more comes of what was running in `home`.
+    fn stopped(&mut self, home: Home) {
         let triggers = &self.triggers;
         self.triggered
             .retain(|_, fired| triggers[fired.index].home != home);
@@ -681,15 +882,10 @@ impl App {
         for live in self.live.values_mut().filter(|live| live.home == home) {
             live.transcript.abandon(None);
         }
-        let who = match home {
-            Home::Server => {
-                self.running = None;
-                self.transcript.abandon(None);
-                "the harness"
-            }
-            Home::Own => "the TUI's own harness",
-        };
-        self.note(format!("{who} {why}"), true);
+        if home == Home::Server {
+            self.running = None;
+            self.transcript.abandon(None);
+        }
     }
 
     fn on_message(
@@ -955,7 +1151,7 @@ impl App {
                 .collect(),
         };
         self.transcript.replace(items);
-        for live in self.live.values_mut() {
+        'live: for live in self.live.values_mut() {
             let harness = match live.home {
                 Home::Server => &self.server,
                 Home::Own => self.own.as_ref().context("the TUI has no harness")?,
@@ -966,7 +1162,14 @@ impl App {
                     instance: harness.instance.clone(),
                     conversation: *conversation,
                 };
-                for message in harness.client.request(read).await? {
+                let messages = match harness.client.request(read).await {
+                    Ok(messages) => messages,
+                    // A server that started again tells only of conversations
+                    // since. What's shown of this one stays.
+                    Err(error) if refused(&error) => continue 'live,
+                    Err(error) => return Err(error),
+                };
+                for message in messages {
                     items.push(Item::Message {
                         agent: agent.clone(),
                         message,
@@ -987,7 +1190,10 @@ impl App {
             return;
         }
         let index = self.patches.get_index_of(&self.patch).unwrap_or(0);
-        if let Some((name, _)) = self.patches.get_index((index + 1) % self.patches.len()) {
+        if let Some((name, _)) = self
+            .patches
+            .get_index((index + 1) % self.patches.len().max(1))
+        {
             self.patch = name.clone();
         }
     }
@@ -1121,9 +1327,11 @@ impl App {
 
     // MARK: Menus and patches
 
-    /// Whether anything is running: the session's call, or another.
+    /// Whether anything is running (the session's call, or another), or being
+    /// waited for.
     fn busy(&self) -> bool {
         self.running.is_some()
+            || self.reconnecting
             || self
                 .tree
                 .records
