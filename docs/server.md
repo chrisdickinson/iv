@@ -102,9 +102,17 @@ its runner.kdl, `ivcli import Iv` writes the interface.
   aren't served.
 - **Results.** A call returns `{terminal, output}`, as a patch's tool does in
   iv.kdl. One that fails is a tool error.
+- **Sessions.** A call that runs an agent also returns a `session_id`, and
+  passing that to another call of the same profile continues the conversation.
+  Without one, each call starts a new session, which ivtui lists too. A session
+  answers one call at a time. An agent that concludes with an exit can't be
+  continued, so a patch with only those has no `session_id`, and neither does
+  one whose hook has a `session_id` param of its own. The ids are signed for
+  their owner with a key kept in the database, so one that's made up or altered
+  is refused, and one that was given still works after the server restarts.
 - **Lifetime.** Each call gets an instance of its own, which closes once the
-  call is answered. Hanging up cancels the call. Calls don't share a
-  conversation, and aren't in a session.
+  call is answered. Hanging up cancels the call. Only what was said
+  carries over to a call that continues its session, not what the instance held.
 
 A call with a `progressToken` is sent `notifications/progress` as models write.
 Each `message` is for showing: the last 1,000 bytes of the reasoning or reply

@@ -130,6 +130,10 @@ pub struct Profile {
     pub terminals: IndexMap<NodeId, Schema>,
     /// Whether every provider its agents run on takes images.
     pub images: bool,
+    /// Whether an agent of its can continue a conversation from earlier in the
+    /// session.
+    #[serde(default)]
+    pub continues: bool,
 }
 
 // MARK: Instances

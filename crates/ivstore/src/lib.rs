@@ -6,7 +6,7 @@ use anyhow::Context;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use ivagent::{ConversationStore, Entry, NewConversation, Session};
-use ivcore::{Principal, RecordId, SessionId, TreeChange, TreeStore};
+use ivcore::{Principal, RecordId, SessionId, SessionKey, TreeChange, TreeStore};
 use ivllm::{ConversationId, ConversationStatus, Message};
 use serde_json::json;
 use sqlx::postgres::PgPoolOptions;
@@ -184,6 +184,21 @@ impl ConversationStore for PgStore {
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.map(Session::from))
+    }
+
+    async fn session_key(&self) -> anyhow::Result<SessionKey> {
+        // Kept by whichever process asks first.
+        sqlx::query("insert into session_key (key) values ($1) on conflict do nothing")
+            .bind(SessionKey::generate().as_bytes().as_slice())
+            .execute(&self.pool)
+            .await?;
+        let key: Vec<u8> = sqlx::query_scalar("select key from session_key")
+            .fetch_one(&self.pool)
+            .await?;
+        let key: [u8; 32] = key
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("the session key isn't 32 bytes"))?;
+        Ok(key.into())
     }
 
     async fn transcript(&self, session: SessionId) -> anyhow::Result<Vec<Entry>> {

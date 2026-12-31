@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
-use ivcore::{Authority, Principal, RecordId, SessionId};
+use ivcore::{Authority, Principal, RecordId, SessionId, SessionKey};
 use ivllm::{ConversationId, ConversationStatus, Delta, Message};
 use serde::{Deserialize, Serialize};
 
@@ -52,6 +52,10 @@ pub trait ConversationStore: Send + Sync {
 
     /// Returns a session, if there is one, whoever owns it.
     async fn session(&self, id: SessionId) -> anyhow::Result<Option<Session>>;
+
+    /// Returns the key the session ids given to MCP clients are signed with:
+    /// the same one for as long as the sessions are kept.
+    async fn session_key(&self) -> anyhow::Result<SessionKey>;
 
     /// Returns the messages of every conversation in `session`, oldest
     /// first.
@@ -149,6 +153,7 @@ pub struct MemoryStore {
 
 #[derive(Debug, Default)]
 struct Memory {
+    session_key: Option<SessionKey>,
     sessions: Vec<Session>,
     conversations: IndexMap<ConversationId, Conversation>,
 }
@@ -203,6 +208,12 @@ impl ConversationStore for MemoryStore {
     async fn session(&self, id: SessionId) -> anyhow::Result<Option<Session>> {
         let memory = self.lock();
         Ok(memory.sessions.iter().find(|s| s.id == id).cloned())
+    }
+
+    async fn session_key(&self) -> anyhow::Result<SessionKey> {
+        let mut memory = self.lock();
+        let key = memory.session_key.get_or_insert_with(SessionKey::generate);
+        Ok(key.clone())
     }
 
     async fn transcript(&self, session: SessionId) -> anyhow::Result<Vec<Entry>> {

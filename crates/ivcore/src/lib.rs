@@ -17,7 +17,7 @@ pub use action::{ActionContext, Behavior, Emission, Intrinsic, Signature, intrin
 pub use harness::{Authority, Call, CallError, CallOptions, CallOutcome, HarnessHandle, spawn};
 pub use name::{
     ImageHash, ImageHashError, InstanceId, InstanceIdError, NodeId, OUT, OutputName, PatchName,
-    Principal, RecordId, SessionId,
+    Principal, RecordId, SessionId, SessionKey,
 };
 pub use patch::{
     BuildError, Edge, IntrinsicRef, LinkError, Node, NodeKind, NodeSpec, NotData, Patch,

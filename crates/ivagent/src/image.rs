@@ -13,7 +13,7 @@ use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use ivcore::{
     HarnessHandle, ImageHash, InstanceId, LinkError, NodeSpec, PatchSpec, Principal, Schema,
 };
@@ -945,7 +945,8 @@ impl Image {
             image,
             exports: Arc::new(
                 ExportWorld::new(patches, capabilities, agents, runner)
-                    .describing(self.descriptions()),
+                    .describing(self.descriptions())
+                    .continuing(self.continuing()),
             ),
         })
     }
@@ -1130,6 +1131,16 @@ impl Image {
             .iter()
             .filter_map(|(profile, export)| Some((profile.clone(), of(export)?)))
             .collect()
+    }
+
+    /// Returns the exported profiles whose patches run an agent that can pick
+    /// its conversation up again.
+    fn continuing(&self) -> IndexSet<String> {
+        let continues = |profile: &&String| {
+            let agents = self.exported(profile).map(embedded).unwrap_or_default();
+            agents.iter().any(|agent| agent.continues)
+        };
+        self.exports.keys().filter(continues).cloned().collect()
     }
 
     /// Returns the patch of exported profile `profile`.
