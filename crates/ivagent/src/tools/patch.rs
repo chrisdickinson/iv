@@ -590,15 +590,23 @@ pub(crate) async fn call_framed(
     let guard = CancelOnDrop::new(&ctx.harness, call.root);
     let outcome = call.outcome().await;
     guard.disarm();
+    returned(patch.name(), outcome)
+}
+
+/// Returns what a call to `name` returned, as [`crate::agent::returns`] has
+/// it, or why it didn't.
+pub(crate) fn returned(
+    name: impl std::fmt::Display,
+    outcome: CallOutcome,
+) -> anyhow::Result<Value> {
     match outcome {
         CallOutcome::Returned { terminal, data } => {
             Ok(json!({"terminal": terminal, "output": data}))
         }
-        CallOutcome::Exhausted => anyhow::bail!(
-            "`{}` ended without reaching a terminal action",
-            patch.name()
-        ),
-        CallOutcome::Cancelled => anyhow::bail!("`{}` was cancelled", patch.name()),
+        CallOutcome::Exhausted => {
+            anyhow::bail!("`{name}` ended without reaching a terminal action")
+        }
+        CallOutcome::Cancelled => anyhow::bail!("`{name}` was cancelled"),
         CallOutcome::Failed { action, error } => anyhow::bail!("`{action}` failed: {error}"),
     }
 }

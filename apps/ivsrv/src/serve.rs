@@ -1,10 +1,10 @@
-//! `ivsrv serve`: a harness, for clients on this machine.
+//! `ivsrv serve`: a harness, for clients on this machine, MCP's included.
 
 use std::net::SocketAddr;
 use std::time::Duration;
 
 use clap::Args;
-use ivagent::server;
+use ivagent::{mcp, server};
 use ivsrv::{CLOSING, LIMIT, Source};
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -36,10 +36,11 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
     let host = harness.host(Duration::from_secs(limit * 3600)).await?;
     let mut interrupted = signal(SignalKind::interrupt())?;
     let mut terminated = signal(SignalKind::terminate())?;
+    let address = listener.local_addr()?;
+    eprintln!("serving {} on ws://{address}", image.hash());
     eprintln!(
-        "serving {} on ws://{}",
-        image.hash(),
-        listener.local_addr()?
+        "its exports are MCP tools at http://{address}{}",
+        mcp::server::PATH
     );
     let served = tokio::select! {
         served = server::serve(listener, host.clone()) => served,

@@ -23,7 +23,7 @@ use sha2::{Digest, Sha256};
 
 use crate::Services;
 use crate::address::{PatchAddress, RUNNER_PREFIX, Side};
-use crate::agent::embedded;
+use crate::agent::{PATCH_INTERFACE, embedded};
 use crate::attach::Remote;
 use crate::call::{ERROR, SUCCESS};
 use crate::export::{ExportError, ExportInstance, ExportWorld};
@@ -193,7 +193,8 @@ pub struct Image {
     /// profile's patch, by profile name. Consumers reach only these.
     pub exports: IndexMap<String, PatchBinding>,
     pub slots: IndexMap<String, Slot>,
-    /// The interfaces the profiles use, `patch:<name>` ones included.
+    /// The interfaces the profiles use, those it exports and `patch:<name>`
+    /// ones included.
     pub interfaces: IndexMap<String, Interface>,
     /// World definitions, by name. A world is a type: of its instances, and
     /// of the slots that take one.
@@ -942,7 +943,10 @@ impl Image {
             .collect();
         Ok(Runtime {
             image,
-            exports: Arc::new(ExportWorld::new(patches, capabilities, agents, runner)),
+            exports: Arc::new(
+                ExportWorld::new(patches, capabilities, agents, runner)
+                    .describing(self.descriptions()),
+            ),
         })
     }
 
@@ -1105,6 +1109,27 @@ impl Image {
             ));
         }
         problems
+    }
+
+    /// Returns what each hook of each exported profile does, by profile and
+    /// hook, for a caller that's no provider's model in particular.
+    fn descriptions(&self) -> IndexMap<String, IndexMap<ivcore::NodeId, String>> {
+        let of = |export: &PatchBinding| {
+            let interface = self
+                .interfaces
+                .get(&format!("{PATCH_INTERFACE}{}", export.patch))?;
+            let described = interface.tools.iter().filter_map(|tool| {
+                let text = tool.description.resolve(&ProviderPath::default())?;
+                // Nothing is known of its caller to fill it in with.
+                let text = text.render(&Value::Null).ok()?;
+                Some((tool.name.as_str().into(), text))
+            });
+            Some(described.collect())
+        };
+        self.exports
+            .iter()
+            .filter_map(|(profile, export)| Some((profile.clone(), of(export)?)))
+            .collect()
     }
 
     /// Returns the patch of exported profile `profile`.

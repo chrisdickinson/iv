@@ -1,6 +1,5 @@
 //! What a harness and its clients say to each other: JSON-RPC 2.0, as MCP
-//! is, so MCP's own methods could be served on the same connection. The
-//! harness's are named `iv/…`.
+//! is. The harness's methods are named `iv/…`.
 //!
 //! A client says [`Hello`] first. Then it creates an export instance, or
 //! attaches to one, and is sent [`Notice`]s of what happens in it until it
@@ -125,6 +124,9 @@ impl Welcome {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Profile {
     pub hooks: IndexMap<NodeId, Schema>,
+    /// What calling each hook does, where the image says.
+    #[serde(default)]
+    pub descriptions: IndexMap<NodeId, String>,
     pub terminals: IndexMap<NodeId, Schema>,
     /// Whether every provider its agents run on takes images.
     pub images: bool,

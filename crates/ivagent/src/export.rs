@@ -26,6 +26,7 @@ use crate::tools::patch::{self, Agents, Frame, HeldFrame};
 pub struct ExportWorld {
     profiles: IndexMap<String, Arc<Patch>>,
     capabilities: IndexMap<String, IndexSet<Capability>>,
+    descriptions: IndexMap<String, IndexMap<NodeId, String>>,
     agents: Arc<Agents>,
     /// The runner's own patches, for the image the runner links. Each
     /// instance of this world gets an instance of them beside it.
@@ -42,9 +43,20 @@ impl ExportWorld {
         Self {
             profiles,
             capabilities,
+            descriptions: IndexMap::new(),
             agents,
             runner,
         }
+    }
+
+    /// Says what calling each hook of each profile does, for those that have
+    /// something to say.
+    pub(crate) fn describing(
+        mut self,
+        descriptions: IndexMap<String, IndexMap<NodeId, String>>,
+    ) -> Self {
+        self.descriptions = descriptions;
+        self
     }
 
     /// The runner's own patches, each a profile by its name, if it declares
@@ -62,6 +74,11 @@ impl ExportWorld {
     /// empty for a patch without agents.
     pub fn capabilities(&self) -> &IndexMap<String, IndexSet<Capability>> {
         &self.capabilities
+    }
+
+    /// What calling each of `profile`'s hooks does, where the image says.
+    pub fn descriptions(&self, profile: &str) -> IndexMap<NodeId, String> {
+        self.descriptions.get(profile).cloned().unwrap_or_default()
     }
 
     pub(crate) fn agents(&self) -> &Arc<Agents> {

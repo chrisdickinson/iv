@@ -961,6 +961,7 @@ pub fn build(config: &Config) -> Result<Image, ConfigError> {
     let used: HashSet<&str> = config
         .worlds
         .values()
+        .chain([&config.exports])
         .flat_map(|world| world.profiles.values())
         .map(|profile| profile.interface.name.as_str())
         .collect();

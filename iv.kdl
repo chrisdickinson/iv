@@ -96,6 +96,8 @@ input code "Code"
 // cycles, themselves included. A conversation belongs to `<patch>/<node>`.
 
 patch assistant {
+    // Tells other harnesses and MCP clients what calling it does.
+    description "Hands a message to a coding agent that can read, change and test this workspace, and returns its reply. Each call starts a new conversation."
     input code "Code"
     hook start {
         param message "string"

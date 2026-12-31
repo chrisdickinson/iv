@@ -14,6 +14,8 @@ still runs a harness of its own, as a server with one client and no port.
 It listens on loopback addresses only, and has no login: anything running on the
 machine can connect, and use the harness as you. It refuses web pages.
 
+Other programs can use it too, as an [MCP server](#from-other-mcp-clients).
+
 ## How long work lasts
 
 A client makes an instance of the image's exported world and calls into it. What
@@ -80,6 +82,47 @@ names.
 - A call that fails, for example because its model isn't running, shows as an
   error. It isn't tried again on the server, which would send your prompt
   there without asking.
+
+## From other MCP clients
+
+What the image exports is served over MCP as well, on the same port at `/mcp`,
+to another harness or any client that speaks streamable HTTP. It's as open as
+the rest of the server: loopback only, with no login, and not to web pages.
+
+```sh
+claude mcp add --transport http iv http://127.0.0.1:4100/mcp
+```
+
+In another harness, with `implement Iv { mcp "http://127.0.0.1:4100/mcp" }` in
+its runner.kdl, `ivcli import Iv` writes the interface.
+
+- **Tools.** Each exported profile is a tool named after it, such as `chat`,
+  or one per hook, `<profile>_<hook>`, if its patch has several. The patch's
+  [`description`](iv-kdl.md#patch) is the tool's. The runner's own patches
+  aren't served.
+- **Results.** A call returns `{terminal, output}`, as a patch's tool does in
+  iv.kdl. One that fails is a tool error.
+- **Lifetime.** Each call gets an instance of its own, which closes once the
+  call is answered. Hanging up cancels the call. Calls don't share a
+  conversation, and aren't in a session.
+
+A call with a `progressToken` is sent `notifications/progress` as models write.
+Each `message` is for showing: the last 1,000 bytes of the reasoning or reply
+being written, with the agent's name first if it's a subagent's. `progress`
+counts the bytes written so far, and there's no `total`. The notification's
+`_meta` has what's new, for a client that wants all of it:
+
+```json
+{"iv/delta": {"agent": "assistant/assistant", "conversation": "…",
+              "part": "content", "at": 12, "text": "and then"}}
+```
+
+`part` is `reasoning` or `content`, and `text` goes `at` bytes into that part of
+the message that conversation is writing. With a provider that doesn't stream,
+each message comes whole.
+
+The server speaks MCP 2025-06-18, which begins with `initialize`, and
+2026-07-28, which doesn't.
 
 ## The protocol
 

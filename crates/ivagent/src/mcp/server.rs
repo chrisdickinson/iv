@@ -5,8 +5,14 @@
 //! sessions, so a request may arrive on any connection. A request that's
 //! cancelled, or whose connection drops, drops the handler's future.
 //!
-//! Over stdio, a call that asks for progress is told what its tool writes as
-//! it's written, so a job's output can be read before it ends.
+//! Over HTTP it speaks two versions: [`PROTOCOL_VERSION`], which begins with
+//! `initialize`, and [`STATELESS_VERSION`], whose requests each say who they're
+//! from. Over stdio it speaks only the first, and a client that asks for the
+//! other falls back.
+//!
+//! A call that asks for progress is told of it: over stdio, what its tool
+//! writes as it's written, so a job's output can be read before it ends; over
+//! HTTP, whatever the handler tells its [`Progress`].
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -20,15 +26,20 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::post;
-use futures::stream;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use futures::{StreamExt, stream};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, mpsc};
 use tokio::task::{AbortHandle, JoinSet};
 
 use crate::jobs::{self, Output};
 
 use super::{PROTOCOL_VERSION, RpcError};
+
+/// The version whose requests carry what `initialize` used to settle.
+pub const STATELESS_VERSION: &str = "2026-07-28";
 
 /// Where [`router`] serves MCP.
 pub const PATH: &str = "/mcp";
@@ -38,7 +49,7 @@ pub const PATH: &str = "/mcp";
 const KEEP_ALIVE: Duration = Duration::from_secs(15);
 
 /// The largest request: `write_file` takes a whole file.
-const BODY_LIMIT: usize = 64 * 1024 * 1024;
+pub(crate) const BODY_LIMIT: usize = 64 * 1024 * 1024;
 
 /// What a server offers. Requests and results are MCP's, as JSON, so one
 /// server can pass on another's untouched.
@@ -58,6 +69,38 @@ pub trait Handler: Send + Sync {
     /// Answers `tools/call`. An error fails the request; a tool's own
     /// failure is a [`tool_result`].
     async fn call(&self, params: Value) -> anyhow::Result<Value>;
+
+    /// Answers a `tools/call` whose client asked for progress, over HTTP. A
+    /// handler with none to tell needn't implement it.
+    async fn call_telling(&self, params: Value, _progress: Progress) -> anyhow::Result<Value> {
+        self.call(params).await
+    }
+}
+
+/// Tells a client how its call is going, until the call is answered.
+pub struct Progress {
+    token: Value,
+    sender: mpsc::UnboundedSender<Value>,
+}
+
+impl Progress {
+    /// Tells the client that `message` is how it's going, for a person to
+    /// read, with `meta` as the notification's `_meta`. `progress` must be more
+    /// than it was the last time.
+    pub fn tell(&self, progress: usize, message: &str, meta: Value) {
+        let params = json!({
+            "progressToken": self.token,
+            "progress": progress,
+            "message": message,
+            "_meta": meta,
+        });
+        // A client that hung up has no use for it.
+        let _ = self.sender.send(progress_notification(params));
+    }
+}
+
+fn progress_notification(params: Value) -> Value {
+    json!({"jsonrpc": "2.0", "method": "notifications/progress", "params": params})
 }
 
 /// Returns what a tool returned, or why it failed, as a `tools/call` result.
@@ -85,34 +128,50 @@ pub fn meta(params: &Value) -> Map<String, Value> {
 
 /// Answers request `id`.
 async fn respond(handler: &dyn Handler, id: Value, method: &str, params: Value) -> Value {
+    response(id, result(handler, method, params, None).await)
+}
+
+/// Returns the result of a request.
+async fn result(
+    handler: &dyn Handler,
+    method: &str,
+    params: Value,
+    progress: Option<Progress>,
+) -> Result<Value, RpcError> {
     let result = match method {
         "initialize" => handler.initialize().await.map(|()| {
             json!({
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": handler.name(), "version": env!("CARGO_PKG_VERSION")},
+                "serverInfo": server_info(handler),
             })
         }),
         "ping" => Ok(json!({})),
         "tools/list" => handler.list(params).await,
-        "tools/call" => handler.call(params).await,
+        "tools/call" => match progress {
+            Some(progress) => handler.call_telling(params, progress).await,
+            None => handler.call(params).await,
+        },
         _ => Err(RpcError {
             code: -32601,
             message: format!("`{method}` isn't supported"),
         }
         .into()),
     };
+    // One passed on from another server keeps its code.
+    result.map_err(|error| match error.downcast::<RpcError>() {
+        Ok(error) => error,
+        Err(error) => RpcError {
+            code: -32603,
+            message: format!("{error:#}"),
+        },
+    })
+}
+
+fn response(id: Value, result: Result<Value, RpcError>) -> Value {
     match result {
         Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
-        Err(error) => {
-            // One passed on from another server keeps its code.
-            let RpcError { code, message } = match error.downcast::<RpcError>() {
-                Ok(error) => error,
-                Err(error) => RpcError {
-                    code: -32603,
-                    message: format!("{error:#}"),
-                },
-            };
+        Err(RpcError { code, message }) => {
             json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
         }
     }
@@ -136,12 +195,7 @@ async fn respond_with_progress(
             return Ok(());
         }
         let params = json!({"progressToken": token, "progress": sent, "message": message});
-        let method = "notifications/progress";
-        write(
-            output,
-            &json!({"jsonrpc": "2.0", "method": method, "params": params}),
-        )
-        .await
+        write(output, &progress_notification(params)).await
     };
     let response = jobs::capture(sink.clone(), respond(handler, id, method, params));
     let mut response = std::pin::pin!(response);
@@ -244,12 +298,12 @@ fn lock<T>(mutex: &SyncMutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// the user's own machine.
 pub fn router(handler: Arc<dyn Handler>) -> Router {
     Router::new()
-        .route(PATH, post(answer))
+        .route(PATH, post(receive))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .with_state(handler)
 }
 
-async fn answer(
+async fn receive(
     State(handler): State<Arc<dyn Handler>>,
     headers: HeaderMap,
     Json(message): Json<Value>,
@@ -257,6 +311,16 @@ async fn answer(
     if headers.contains_key(header::ORIGIN) {
         return (StatusCode::FORBIDDEN, "web pages can't use this server").into_response();
     }
+    answer(handler, &headers, message).await
+}
+
+/// Answers `message`, posted with `headers` by a client that may use
+/// `handler`.
+pub(crate) async fn answer(
+    handler: Arc<dyn Handler>,
+    headers: &HeaderMap,
+    message: Value,
+) -> Response {
     let Some((id, method, params)) = read(message) else {
         return (StatusCode::BAD_REQUEST, "it isn't a JSON-RPC request").into_response();
     };
@@ -265,16 +329,184 @@ async fn answer(
     let Some(id) = id else {
         return StatusCode::ACCEPTED.into_response();
     };
+    let era = match Era::of(headers, &method, &params) {
+        Ok(era) => era,
+        Err(refusal) => return refusal.respond(id),
+    };
     if method != "tools/call" {
-        return Json(respond(handler.as_ref(), id, &method, params).await).into_response();
+        let result = era.result(handler.as_ref(), &method, params).await;
+        // A client of the other version takes any other status than success
+        // for the server's not being there.
+        let status = match (era, &result) {
+            (Era::Stateless, Err(RpcError { code: -32601, .. })) => StatusCode::NOT_FOUND,
+            _ => StatusCode::OK,
+        };
+        return (status, Json(response(id, result))).into_response();
     }
-    let response = stream::once(async move {
-        let response = respond(handler.as_ref(), id, &method, params).await;
-        Ok::<_, Infallible>(Event::default().data(response.to_string()))
+    let (sender, mut told) = mpsc::unbounded_channel();
+    let progress = params
+        .pointer("/_meta/progressToken")
+        .cloned()
+        .map(|token| Progress {
+            token,
+            sender: sender.clone(),
+        });
+    // It answers through the same channel, so the answer comes after all its
+    // progress, and ends the stream.
+    let call = stream::once(async move {
+        let result = result(handler.as_ref(), &method, params, progress).await;
+        let result = result.map(|result| era.mark(handler.as_ref(), &method, result));
+        let _ = sender.send(response(id, result));
     });
-    Sse::new(response)
-        .keep_alive(KeepAlive::new().interval(KEEP_ALIVE))
-        .into_response()
+    let events = stream::select(
+        stream::poll_fn(move |cx| told.poll_recv(cx)).map(Some),
+        call.map(|()| None),
+    )
+    .filter_map(async |message| message)
+    .map(|message| Ok::<_, Infallible>(Event::default().data(message.to_string())));
+    let events = Sse::new(events).keep_alive(KeepAlive::new().interval(KEEP_ALIVE));
+    // Keeps a proxy from holding events back.
+    ([("x-accel-buffering", "no")], events).into_response()
+}
+
+/// Which version of the protocol a request over HTTP is in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Era {
+    /// [`PROTOCOL_VERSION`], or whatever a client asked for in `initialize`.
+    Initialized,
+    /// [`STATELESS_VERSION`].
+    Stateless,
+}
+
+/// Why a request that says its version is refused.
+struct Refusal {
+    error: RpcError,
+    data: Option<Value>,
+}
+
+impl Refusal {
+    fn new(code: i64, message: impl Into<String>) -> Self {
+        let message = message.into();
+        Self {
+            error: RpcError { code, message },
+            data: None,
+        }
+    }
+
+    fn respond(self, id: Value) -> Response {
+        let mut response = response(id, Err(self.error));
+        if let Some(data) = self.data {
+            response["error"]["data"] = data;
+        }
+        (StatusCode::BAD_REQUEST, Json(response)).into_response()
+    }
+}
+
+impl Era {
+    const VERSION: &str = "io.modelcontextprotocol/protocolVersion";
+    const CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
+    const SERVER: &str = "io.modelcontextprotocol/serverInfo";
+
+    /// Says which version a request is in, refusing one that says its version
+    /// but isn't what that version asks for.
+    fn of(headers: &HeaderMap, method: &str, params: &Value) -> Result<Self, Refusal> {
+        let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+        let in_header = header("mcp-protocol-version");
+        let meta = |key: &str| params.get("_meta").and_then(|meta| meta.get(key));
+        let version = meta(Self::VERSION).and_then(Value::as_str);
+        if version.is_none() && in_header != Some(STATELESS_VERSION) {
+            return Ok(Self::Initialized);
+        }
+        // Something between here and the client may have acted on the headers.
+        let agrees = |name: &str, header: Option<&str>, body: Option<&str>| {
+            if header.is_some() && header == body {
+                return Ok(());
+            }
+            let or_none = |value: Option<&str>| value.unwrap_or("nothing").to_owned();
+            let (header, body) = (or_none(header), or_none(body));
+            let message = format!("header `{name}` says `{header}`, and the body `{body}`");
+            Err(Refusal::new(-32020, message))
+        };
+        agrees("MCP-Protocol-Version", in_header, version)?;
+        if version != Some(STATELESS_VERSION) {
+            return Err(Refusal {
+                data: Some(json!({
+                    "supported": [STATELESS_VERSION, PROTOCOL_VERSION],
+                    "requested": version,
+                })),
+                ..Refusal::new(-32022, "the server doesn't speak that version")
+            });
+        }
+        agrees("Mcp-Method", header("mcp-method"), Some(method))?;
+        if method == "tools/call" {
+            let name = header("mcp-name").map(decode);
+            let called = params.get("name").and_then(Value::as_str);
+            agrees("Mcp-Name", name.as_deref(), called)?;
+        }
+        if !meta(Self::CAPABILITIES).is_some_and(Value::is_object) {
+            let message = format!("the request's `_meta` has no `{}`", Self::CAPABILITIES);
+            return Err(Refusal::new(-32602, message));
+        }
+        Ok(Self::Stateless)
+    }
+
+    /// Returns the result of any request but `tools/call`.
+    async fn result(
+        self,
+        handler: &dyn Handler,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        let result = match (self, method) {
+            (Self::Initialized, _) | (_, "tools/list") => {
+                result(handler, method, params, None).await?
+            }
+            (_, "server/discover") => {
+                // For its reason not to serve, if it has one.
+                result(handler, "initialize", params, None).await?;
+                json!({
+                    "supportedVersions": [STATELESS_VERSION, PROTOCOL_VERSION],
+                    "capabilities": {"tools": {}},
+                })
+            }
+            _ => {
+                return Err(RpcError {
+                    code: -32601,
+                    message: format!("`{method}` isn't supported"),
+                });
+            }
+        };
+        Ok(self.mark(handler, method, result))
+    }
+
+    /// Adds what the version has in every result of `method`.
+    fn mark(self, handler: &dyn Handler, method: &str, mut result: Value) -> Value {
+        if self == Self::Initialized {
+            return result;
+        }
+        result["resultType"] = json!("complete");
+        result["_meta"][Self::SERVER] = server_info(handler);
+        if method != "tools/call" {
+            // It may be another image the next time the server starts.
+            result["ttlMs"] = json!(0);
+            result["cacheScope"] = json!("private");
+        }
+        result
+    }
+}
+
+fn server_info(handler: &dyn Handler) -> Value {
+    json!({"name": handler.name(), "version": env!("CARGO_PKG_VERSION")})
+}
+
+/// Reads a header's value, which is in base64 if it wouldn't do as it is.
+fn decode(value: &str) -> String {
+    value
+        .strip_prefix("=?base64?")
+        .and_then(|value| value.strip_suffix("?="))
+        .and_then(|value| STANDARD.decode(value).ok())
+        .and_then(|value| String::from_utf8(value).ok())
+        .unwrap_or_else(|| value.to_owned())
 }
 
 #[cfg(test)]
