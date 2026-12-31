@@ -12,7 +12,7 @@ use ivagent::mcp::{self, McpServer, Transport};
 use ivagent::server::protocol::{
     AttachInstance, Attached, CallInfo, CancelCall, CloseInstance, Closed, CreateInstance,
     CreateSession, Hello, InstanceRef, Lifetime, ListInstances, ListSessions, Notice,
-    ReadConversation, ReadSession, SayToCall, StartCall,
+    ReadConversation, ReadSession, ResumeInstance, SayToCall, StartCall,
 };
 use ivagent::server::{self, Client, Host, Identity, Notices, Options};
 use ivagent::{
@@ -22,6 +22,7 @@ use ivagent::{
 use ivcore::{CallOutcome, SessionId};
 use ivllm::{Delta, Deltas, Message, Part, Provider, ProviderError, Request, Response, ToolCall};
 use serde_json::{Value, json};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, broadcast};
 
 const PATCHES: &str = r#"
@@ -164,6 +165,7 @@ fn host(limit: Duration, replies: impl IntoIterator<Item = Message>) -> (Arc<Hos
         triggers: Vec::new(),
         limit,
         work: None,
+        grace: Duration::from_millis(500),
     });
     (host, provider)
 }
@@ -498,6 +500,31 @@ async fn test_a_detached_instance_closes_at_its_limit() {
     assert_eq!(client.request(ListInstances {}).await.unwrap(), []);
 }
 
+#[tokio::test]
+async fn test_resuming_holds_an_instance_in_the_earlier_connections_place() {
+    let (host, _provider) = host(HOUR, []);
+    // One the harness hasn't noticed is gone yet.
+    let (first, notices) = host.connect(Identity::local(), "test").await.unwrap();
+    let instance = create(&first, Lifetime::Connection).await;
+    let (second, others) = host.connect(Identity::local(), "test").await.unwrap();
+    let resume = ResumeInstance {
+        instance: instance.clone(),
+    };
+    second.request(resume).await.unwrap();
+    let (watcher, mut watching) = host.connect(Identity::local(), "test").await.unwrap();
+    watcher.request(AttachInstance { instance }).await.unwrap();
+
+    drop((first, notices));
+    let closed = |notice| match notice {
+        Notice::Closed { reason, .. } => Some(reason),
+        _ => None,
+    };
+    let early = tokio::time::timeout(Duration::from_millis(100), next(&mut watching, closed));
+    assert!(early.await.is_err());
+    drop((second, others));
+    assert_eq!(next(&mut watching, closed).await, Closed::Disconnected);
+}
+
 // MARK: Calls
 
 #[tokio::test]
@@ -578,6 +605,57 @@ async fn test_a_client_calls_over_a_websocket() {
     })
     .await
     .expect("the instance closes");
+}
+
+/// Passes one connection on to `to`, until it's aborted: then both ends see
+/// it fail, with no goodbye.
+async fn relay(to: std::net::SocketAddr) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let relaying = tokio::spawn(async move {
+        let (mut near, _) = listener.accept().await.unwrap();
+        let mut far = TcpStream::connect(to).await.unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut near, &mut far).await;
+    });
+    (url, relaying)
+}
+
+#[tokio::test]
+async fn test_a_dropped_connection_leaves_time_to_resume() {
+    let (host, provider) = host(HOUR, [Message::assistant("still here")]);
+    let listener = server::listen("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(server::serve(listener, host.clone()));
+    let (url, relaying) = relay(address).await;
+    let link = server::dial(&url).await.unwrap();
+    let (client, mut notices) = Client::connect(link, "test").await.unwrap();
+    let resumed = create(&client, Lifetime::Connection).await;
+    let left = create(&client, Lifetime::Connection).await;
+    let root = client.request(start(&resumed, None)).await.unwrap();
+    relaying.abort();
+    while notices.recv().await.is_some() {}
+    assert!(!client.is_connected());
+
+    let (client, mut notices) = host.connect(Identity::local(), "test").await.unwrap();
+    let resume = ResumeInstance {
+        instance: resumed.clone(),
+    };
+    let calls = client.request(resume).await.unwrap().calls;
+    assert_eq!((calls[0].root, &calls[0].outcome), (root, &None));
+    let attach = AttachInstance {
+        instance: left.clone(),
+    };
+    client.request(attach).await.unwrap();
+    // The one nobody came back for goes, and the other stays.
+    let closed = next(&mut notices, |notice| match notice {
+        Notice::Closed { instance, reason } => Some((instance, reason)),
+        _ => None,
+    });
+    assert_eq!(closed.await, (left, Closed::Disconnected));
+    provider.gate.add_permits(1);
+    assert_eq!(next(&mut notices, ended).await, replied("still here"));
 }
 
 #[tokio::test]

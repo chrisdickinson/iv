@@ -167,7 +167,7 @@ impl App {
                 None => {}
             }
         }
-        if self.running.is_some() && self.watch.is_none() {
+        if self.running.is_some() && self.watch.is_none() && !self.reconnecting {
             right.push(Span::raw("· Esc cancels ").yellow());
         }
         // Triggers' calls, e.g. dictation: what finishes and cancels them.
@@ -193,6 +193,9 @@ impl App {
                 .collect();
             right
                 .push(Span::raw(format!(" {spinner} {} · {finish}{esc}", names.join(", "))).cyan());
+        }
+        if self.reconnecting {
+            right.push(Span::raw(format!(" {spinner} reconnecting ")).red());
         }
         if !self.mouse {
             right.push(Span::raw(" mouse off · F2 ").magenta());

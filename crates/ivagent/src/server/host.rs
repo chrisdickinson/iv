@@ -6,7 +6,7 @@
 //! that any other doesn't exist.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
@@ -37,7 +37,8 @@ use super::Link;
 use super::protocol::{
     AttachInstance, Attached, CallInfo, CancelCall, CloseInstance, Closed, CreateInstance,
     CreateSession, Hello, InstanceInfo, InstanceRef, Lifetime, ListInstances, ListSessions, Method,
-    Notice, Profile, ReadConversation, ReadSession, SayToCall, StartCall, VERSION, Welcome,
+    Notice, Profile, ReadConversation, ReadSession, ResumeInstance, SayToCall, StartCall, VERSION,
+    Welcome,
 };
 use super::work::{KeptInstance, Left, WorkStore};
 
@@ -76,12 +77,20 @@ pub struct Options {
     /// Where detached instances are kept for the harness after this one. With
     /// none, they close with it.
     pub work: Option<Arc<dyn WorkStore>>,
+    /// How long an instance that lasts as long as a connection is kept after
+    /// the connection drops, for its client to come back to.
+    pub grace: Duration,
 }
+
+/// Tells a host's connections apart.
+type ConnectionId = u64;
 
 /// A harness, served to clients.
 pub struct Host {
     options: Options,
     instances: Mutex<IndexMap<InstanceId, Arc<Hosted>>>,
+    /// The next connection's id.
+    next: AtomicU64,
 }
 
 /// An export instance a client made.
@@ -105,6 +114,9 @@ struct Hosted {
 
 #[derive(Default)]
 struct State {
+    /// The connection it lasts as long as, unless it's detached. It changes
+    /// only while the host's instances are locked.
+    holder: Option<ConnectionId>,
     /// The calls clients made, oldest first.
     calls: IndexMap<RecordId, CallInfo>,
     /// Told how each call ends.
@@ -244,6 +256,9 @@ impl Hosted {
     /// Closes the instance, once everything made in it is disposed and clients
     /// have been told how each call ended.
     async fn close(&self, reason: Closed) {
+        if !self.suspended.load(Ordering::SeqCst) {
+            tracing::info!(instance = %self.name, %reason, "closing an instance");
+        }
         self.export.close().await;
         // One that starts from here on is refused.
         let _ = self.running.subscribe().wait_for(|n| *n == 0).await;
@@ -281,6 +296,7 @@ impl Host {
         let host = Arc::new(Self {
             options,
             instances: Mutex::default(),
+            next: AtomicU64::default(),
         });
         if host.options.work.is_some() {
             let keeper = MadeFor(Arc::downgrade(&host));
@@ -312,31 +328,50 @@ impl Host {
     }
 
     /// Answers a client's requests until it hangs up, then closes the
-    /// instances it made that last as long as it.
+    /// instances that last as long as it. If the connection drops instead,
+    /// they're kept for [`Options::grace`], in case the client comes back.
     pub async fn serve(self: Arc<Self>, identity: Identity, link: Link) {
         let Link {
             sender,
             mut receiver,
+            dropped,
         } = link;
+        let holder = self.next.fetch_add(1, Ordering::Relaxed);
         let mut connection = Connection {
+            id: holder,
             host: self.clone(),
             identity,
             sender,
             greeted: false,
-            made: Vec::new(),
+            holds: Vec::new(),
             tasks: JoinSet::new(),
         };
         while let Some(message) = receiver.recv().await {
             while connection.tasks.try_join_next().is_some() {}
-            if !connection.receive(message).await {
-                break;
-            }
+            connection.receive(message).await;
         }
-        let made = std::mem::take(&mut connection.made);
+        let holds = std::mem::take(&mut connection.holds);
         // Ends its notices, and whatever was answering it.
         drop(connection);
-        for id in made {
-            self.close(id, Closed::Disconnected).await;
+        if holds.is_empty() {
+            return;
+        }
+        if dropped.load(Ordering::Acquire) {
+            tracing::info!(grace = ?self.options.grace, "a client's connection dropped");
+            tokio::time::sleep(self.options.grace).await;
+        }
+        for id in holds {
+            let hosted = {
+                let mut instances = lock(&self.instances);
+                // Unless the client took it back on another connection.
+                let held = instances
+                    .get(&id)
+                    .is_some_and(|hosted| lock(&hosted.state).holder == Some(holder));
+                held.then(|| instances.shift_remove(&id)).flatten()
+            };
+            if let Some(hosted) = hosted {
+                hosted.close(Closed::Disconnected).await;
+            }
         }
     }
 
@@ -380,9 +415,6 @@ impl Host {
     async fn close(&self, id: InstanceId, reason: Closed) {
         let hosted = lock(&self.instances).shift_remove(&id);
         if let Some(hosted) = hosted {
-            if !hosted.suspended.load(Ordering::SeqCst) {
-                tracing::info!(instance = %hosted.name, %reason, "closing an instance");
-            }
             // First, so the next harness doesn't go on with what's ending.
             if let Some(work) = hosted.work()
                 && let Err(error) = work.forget_instance(&hosted.name).await
@@ -655,26 +687,28 @@ impl Keeper for MadeFor {
 
 /// A client's connection.
 struct Connection {
+    id: ConnectionId,
     host: Arc<Host>,
     identity: Identity,
     sender: mpsc::Sender<Value>,
     greeted: bool,
-    /// The instances it made that close when it does.
-    made: Vec<InstanceId>,
+    /// The instances that close when it does, unless another connection has
+    /// taken them since.
+    holds: Vec<InstanceId>,
     /// Sends notices, and answers what takes a while. Dropping it ends them.
     tasks: JoinSet<()>,
 }
 
 impl Connection {
-    /// Handles a message, returning whether the client is still there. Requests
-    /// are answered in order, except to close an instance, which can take a
-    /// while.
-    async fn receive(&mut self, mut message: Value) -> bool {
+    /// Handles a message. Requests are answered in order, except to close an
+    /// instance, which can take a while. Whether the client is there to hear
+    /// the answer is for the link to say.
+    async fn receive(&mut self, mut message: Value) {
         let id = message.get_mut("id").map(Value::take);
         let method = message.get("method").and_then(Value::as_str);
         let (Some(id), Some(method)) = (id, method.map(str::to_owned)) else {
             tracing::debug!("ignoring a message that isn't a request");
-            return true;
+            return;
         };
         let params = message
             .get_mut("params")
@@ -692,20 +726,21 @@ impl Connection {
                         host.close(instance, Closed::Asked).await;
                         let _ = sender.send(response(id, Ok(Value::Null))).await;
                     });
-                    return true;
                 }
-                Err(error) => return self.sender.send(response(id, Err(error))).await.is_ok(),
+                Err(error) => {
+                    let _ = self.sender.send(response(id, Err(error))).await;
+                }
             }
+            return;
         }
         // What an answer attaches the client to starts telling it of things
         // once it has the answer.
         let mut notices = None;
         let result = self.answer(&method, params, &mut notices).await;
-        let sent = self.sender.send(response(id, result)).await.is_ok();
+        let _ = self.sender.send(response(id, result)).await;
         if let Some(notices) = notices {
             self.tasks.spawn(notices.run(self.sender.clone()));
         }
-        sent
     }
 
     async fn answer(
@@ -731,7 +766,8 @@ impl Connection {
                 let CreateInstance { lifetime } = read(params)?;
                 let hosted = host.create(owner, lifetime).await.map_err(failed)?;
                 if lifetime == Lifetime::Connection {
-                    self.made.push(hosted.id());
+                    lock(&hosted.state).holder = Some(self.id);
+                    self.holds.push(hosted.id());
                 }
                 reply::<CreateInstance>(self.attach(hosted, notices))
             }
@@ -739,6 +775,11 @@ impl Connection {
                 let AttachInstance { instance } = read(params)?;
                 let hosted = self.hosted(&instance)?;
                 reply::<AttachInstance>(self.attach(hosted, notices))
+            }
+            ResumeInstance::NAME => {
+                let ResumeInstance { instance } = read(params)?;
+                let hosted = self.take(&instance)?;
+                reply::<ResumeInstance>(self.attach(hosted, notices))
             }
             ListInstances::NAME => {
                 let instances = lock(&host.instances);
@@ -834,7 +875,28 @@ impl Connection {
 
     /// Returns the owner's instance `instance`.
     fn hosted(&self, instance: &InstanceRef) -> Result<Arc<Hosted>, RpcError> {
-        lock(&self.host.instances)
+        self.find(&lock(&self.host.instances), instance)
+    }
+
+    /// Returns the owner's instance `instance`, which lasts as long as this
+    /// connection from now on if it lasted as long as another.
+    fn take(&mut self, instance: &InstanceRef) -> Result<Arc<Hosted>, RpcError> {
+        // Locked throughout, so it isn't closed for want of the other.
+        let instances = lock(&self.host.instances);
+        let hosted = self.find(&instances, instance)?;
+        if let Some(holder) = &mut lock(&hosted.state).holder {
+            *holder = self.id;
+            self.holds.push(hosted.id());
+        }
+        Ok(hosted)
+    }
+
+    fn find(
+        &self,
+        instances: &IndexMap<InstanceId, Arc<Hosted>>,
+        instance: &InstanceRef,
+    ) -> Result<Arc<Hosted>, RpcError> {
+        instances
             .values()
             .find(|hosted| hosted.name == *instance)
             .cloned()

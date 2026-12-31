@@ -45,6 +45,7 @@ impl Client {
         let Link {
             sender,
             mut receiver,
+            ..
         } = link;
         let pending: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
         let (notify, notices) = mpsc::unbounded_channel();
@@ -74,6 +75,11 @@ impl Client {
     /// Who the harness takes the client for, and what it can call.
     pub fn welcome(&self) -> &Welcome {
         &self.welcome
+    }
+
+    /// Whether the harness is still there, as far as is known.
+    pub fn is_connected(&self) -> bool {
+        lock(&self.pending).is_some()
     }
 
     /// Makes a request and returns the harness's reply.

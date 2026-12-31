@@ -23,6 +23,7 @@ ratatui.workspace = true
 rmpv.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
 unicode-width.workspace = true

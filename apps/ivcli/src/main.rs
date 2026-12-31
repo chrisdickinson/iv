@@ -242,7 +242,7 @@ async fn main() -> anyhow::Result<()> {
             let connected = host.connect(Identity::local(), "ivtui").await?;
             let using = Using::New(Lifetime::Connection);
             let result = own
-                .with(async |own| remote::run(connected, own, profile, using).await)
+                .with(async |own| remote::run(connected, own, profile, using, None).await)
                 .await;
             if !host.shutdown(CLOSING).await {
                 eprintln!("some instances weren't cleaned up within {CLOSING:?}");

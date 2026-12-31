@@ -21,7 +21,7 @@ Other programs can use it too, as an [MCP server](#from-other-mcp-clients).
 A client makes an instance of the image's exported world and calls into it. What
 happens when it disconnects is its choice:
 
-| | When the client disconnects | Otherwise |
+| | When the client quits | Otherwise |
 | --- | --- | --- |
 | `ivcli tui` | what's running is cancelled, and its instances are disposed | |
 | `ivcli tui --detach <hours>` | it keeps running | it closes after that many hours, or the server's `--limit` (24 by default) if that's less |
@@ -34,6 +34,14 @@ ivcli tui --server <url> --attach <instance>
 ivcli instances --server <url>                     # lists what's left
 ivcli instances --server <url> --close <instance>  # ends it now
 ```
+
+If the connection drops instead, what `ivcli tui` was running is kept for a
+minute. The TUI keeps trying to connect again, takes it back if it's in time,
+and shows what it missed. After that, the TUI gets a new instance, says that
+what was running has stopped, and carries on with the same session. A `--detach`
+instance has no such minute: it's there until its limit, and through a restart
+of the server. A TUI that's killed looks like a dropped connection, so its work
+also lasts the minute.
 
 Several clients can be attached to an instance at once.
 
@@ -170,6 +178,10 @@ The server speaks MCP 2025-06-18, which begins with `initialize`, and
 JSON-RPC 2.0 over a WebSocket at `/iv`, one message per text frame. The first
 request is `iv/hello`. The rest are in
 [`protocol.rs`](../crates/ivagent/src/server/protocol.rs).
+
+A client that hangs up with a close frame is done, and one whose connection ends
+without it has dropped. `iv/instances/resume` attaches a client to the instance
+it made on an earlier connection, which then lasts as long as the new one.
 
 A client is sent notices of what happens in the instances it's attached to:
 each message of a conversation, calls ending, and the tree changing. While a

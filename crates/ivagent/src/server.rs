@@ -9,6 +9,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Context;
 use axum::Router;
@@ -53,6 +54,9 @@ const MESSAGE_LIMIT: usize = 256 * 1024 * 1024;
 pub struct Link {
     pub(crate) sender: mpsc::Sender<Value>,
     pub(crate) receiver: mpsc::Receiver<Value>,
+    /// Whether the connection failed, rather than the other end hanging up.
+    /// It's known once `receiver` ends.
+    pub(crate) dropped: Arc<AtomicBool>,
 }
 
 /// Returns the two ends of a connection within the process.
@@ -62,10 +66,12 @@ pub fn pair() -> (Link, Link) {
     let client = Link {
         sender: to_host,
         receiver: from_host,
+        dropped: Arc::default(),
     };
     let host = Link {
         sender: to_client,
         receiver: from_client,
+        dropped: Arc::default(),
     };
     (client, host)
 }
@@ -152,8 +158,9 @@ async fn upgrade(
                 socket,
                 |text| ws::Message::Text(text.into()),
                 |message| match message {
-                    ws::Message::Text(text) => Some(text.as_str().to_owned()),
-                    _ => None,
+                    ws::Message::Text(text) => Frame::Text(text.as_str().to_owned()),
+                    ws::Message::Close(_) => Frame::Close,
+                    _ => Frame::Other,
                 },
             );
             host.serve(identity, link)
@@ -202,10 +209,20 @@ pub async fn dial(url: &str) -> anyhow::Result<Link> {
         socket,
         |text| tungstenite::Message::Text(text.into()),
         |message| match message {
-            tungstenite::Message::Text(text) => Some(text.as_str().to_owned()),
-            _ => None,
+            tungstenite::Message::Text(text) => Frame::Text(text.as_str().to_owned()),
+            tungstenite::Message::Close(_) => Frame::Close,
+            _ => Frame::Other,
         },
     ))
+}
+
+/// What a socket's message is.
+enum Frame {
+    Text(String),
+    /// The other end is hanging up. A connection that ends without one failed.
+    Close,
+    /// Pings and the like, which are the socket's own.
+    Other,
 }
 
 /// Returns an end of a connection whose messages `socket` carries, each as
@@ -213,7 +230,7 @@ pub async fn dial(url: &str) -> anyhow::Result<Link> {
 fn carry<S, M, E>(
     socket: S,
     write: impl Fn(String) -> M + Send + 'static,
-    read: impl Fn(M) -> Option<String> + Send + 'static,
+    read: impl Fn(M) -> Frame + Send + 'static,
 ) -> Link
 where
     S: Stream<Item = Result<M, E>> + Sink<M> + Send + 'static,
@@ -225,7 +242,9 @@ where
     let Link {
         sender,
         mut receiver,
+        ..
     } = far;
+    let dropped = near.dropped.clone();
     tokio::spawn(async move {
         while let Some(message) = receiver.recv().await {
             if sink.send(write(message.to_string())).await.is_err() {
@@ -241,16 +260,18 @@ where
                 message = stream.next() => message,
                 () = sender.closed() => return,
             };
-            let text = match message {
-                Some(Ok(message)) => read(message),
-                Some(Err(error)) => {
-                    tracing::debug!(%error, "a connection failed");
+            let text = match message.map(|message| message.map(&read)) {
+                Some(Ok(Frame::Text(text))) => text,
+                Some(Ok(Frame::Other)) => continue,
+                Some(Ok(Frame::Close)) => return,
+                failed => {
+                    if let Some(Err(error)) = failed {
+                        tracing::debug!(%error, "a connection failed");
+                    }
+                    dropped.store(true, Ordering::Release);
                     return;
                 }
-                None => return,
             };
-            // Pings and the like are the socket's own.
-            let Some(text) = text else { continue };
             match serde_json::from_str(&text) {
                 Ok(message) => {
                     if sender.send(message).await.is_err() {

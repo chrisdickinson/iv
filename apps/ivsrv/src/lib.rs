@@ -24,6 +24,10 @@ pub const CLOSING: Duration = Duration::from_secs(30);
 /// The most time a detached instance gets, unless the server says otherwise.
 pub const LIMIT: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// How long the server keeps what a client whose connection dropped was
+/// running, for it to connect again.
+pub const GRACE: Duration = Duration::from_secs(60);
+
 /// How many agent events a slow reader may fall behind by.
 const EVENTS: usize = 1024;
 
@@ -216,6 +220,7 @@ impl Harness {
             triggers,
             limit,
             work,
+            grace: GRACE,
         }))
     }
 }
