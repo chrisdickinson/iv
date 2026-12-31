@@ -12,7 +12,7 @@ use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
 use ivcore::{CallOutcome, ImageHash, InstanceId, NodeId, Principal, RecordId, Schema, SessionId};
 use ivcore::{RecordView, TreeSnapshot};
-use ivllm::{ConversationId, ConversationStatus, Message};
+use ivllm::{ConversationId, ConversationStatus, Message, Part};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -262,6 +262,22 @@ pub enum Notice {
         root: RecordId,
         agent: String,
         message: Message,
+    },
+    /// More of a message an agent's model is writing, for showing until the
+    /// [`Notice::Message`] with all of it comes. None does if writing it fails.
+    /// A client may miss some, or attach partway through: `at` says where the
+    /// text goes.
+    #[serde(rename = "iv/delta")]
+    Delta {
+        instance: InstanceRef,
+        conversation: ConversationId,
+        session: Option<SessionId>,
+        root: RecordId,
+        agent: String,
+        part: Part,
+        /// How many bytes of the message's part came before this.
+        at: usize,
+        text: String,
     },
     #[serde(rename = "iv/status")]
     Status {

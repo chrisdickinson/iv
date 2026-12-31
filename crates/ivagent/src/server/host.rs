@@ -14,7 +14,7 @@ use indexmap::IndexMap;
 use ivcore::{
     Authority, CallOptions, CallOutcome, HarnessHandle, InstanceId, Principal, RecordId, SessionId,
 };
-use ivllm::ConversationId;
+use ivllm::{ConversationId, Delta};
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc, watch};
@@ -152,7 +152,9 @@ impl Hosted {
                 let inbox = Arc::downgrade(inbox);
                 state.inboxes.entry(*root).or_insert(inbox);
             }
-            AgentEvent::Message { conversation, .. } | AgentEvent::Status { conversation, .. } => {
+            AgentEvent::Message { conversation, .. }
+            | AgentEvent::Delta { conversation, .. }
+            | AgentEvent::Status { conversation, .. } => {
                 state.conversations.insert(*conversation);
             }
         }
@@ -736,6 +738,24 @@ fn message(instance: &InstanceRef, event: AgentEvent) -> Option<Notice> {
             root,
             agent: agent.to_string(),
             message,
+        }),
+        AgentEvent::Delta {
+            conversation,
+            session,
+            root,
+            agent,
+            at,
+            delta: Delta { part, text },
+            ..
+        } => Some(Notice::Delta {
+            instance,
+            conversation,
+            session,
+            root,
+            agent: agent.to_string(),
+            part,
+            at,
+            text,
         }),
         AgentEvent::Status {
             conversation,

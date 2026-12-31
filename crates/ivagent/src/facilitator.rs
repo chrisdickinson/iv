@@ -1,8 +1,8 @@
 //! The Facilitator: drives a conversation with a provider, handling tool use.
 
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use async_trait::async_trait;
@@ -11,10 +11,11 @@ use ivcore::{
     ActionContext, Authority, Behavior, Emission, Intrinsic, RecordId, Schema, SessionId, Signature,
 };
 use ivllm::{
-    ConversationId, ConversationStatus, FinishReason, Image, Message, Provider, Request, Response,
-    ToolCall, ToolChoice, ToolDefinition,
+    ConversationId, ConversationStatus, Delta, FinishReason, Image, Message, Part, Provider,
+    Request, Response, ToolCall, ToolChoice, ToolDefinition,
 };
 use serde_json::{Value, json};
+use tokio::time::MissedTickBehavior;
 
 use crate::Services;
 use crate::agent::AgentError;
@@ -38,6 +39,10 @@ pub fn image_schema() -> Schema {
         ("data", Schema::string().describe("Standard base64.")),
     ])
 }
+
+/// How often what a model is writing is published. Every token would crowd
+/// other events off the channel they share.
+const DELTAS: Duration = Duration::from_millis(50);
 
 /// How many times the model may fail to satisfy an exit requirement.
 const EXIT_ATTEMPTS: usize = 3;
@@ -339,12 +344,7 @@ impl Facilitator {
                 transcript.push(Message::user(message)).await?;
             }
             let response = self
-                .complete(
-                    &transcript.messages,
-                    &self.spec.tools,
-                    ToolChoice::Auto,
-                    None,
-                )
+                .complete(transcript, &self.spec.tools, ToolChoice::Auto, None)
                 .await?;
             let calls = response.message.tool_calls().to_vec();
             let silent = matches!(
@@ -419,12 +419,7 @@ impl Facilitator {
             )))
             .await?;
         let response = self
-            .complete(
-                &transcript.messages,
-                &self.spec.tools,
-                ToolChoice::None,
-                None,
-            )
+            .complete(transcript, &self.spec.tools, ToolChoice::None, None)
             .await?;
         let calls = response.message.tool_calls().to_vec();
         transcript.push(response.message).await?;
@@ -435,24 +430,40 @@ impl Facilitator {
         Ok(())
     }
 
-    /// Asks the provider for the next message, logging what it cost.
+    /// Asks the provider for the next message, publishing it as it's written
+    /// and logging what it cost.
     async fn complete(
         &self,
-        messages: &[Message],
+        transcript: &Transcript<'_>,
         tools: &[ToolDefinition],
         tool_choice: ToolChoice,
         format: Option<&Schema>,
     ) -> anyhow::Result<Response> {
         let started = Instant::now();
-        let response = self
-            .provider
-            .complete(Request {
-                messages,
-                tools,
-                tool_choice,
-                format,
-            })
-            .await?;
+        let request = Request {
+            messages: &transcript.messages,
+            tools,
+            tool_choice,
+            format,
+        };
+        let writing = Mutex::new(Writing::default());
+        let deltas = |delta| Writing::lock(&writing).push(delta);
+        let mut response = std::pin::pin!(self.provider.stream(request, &deltas));
+        let mut ticks = tokio::time::interval(DELTAS);
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let response = loop {
+            tokio::select! {
+                // What's left is in the message, which follows.
+                biased;
+                response = &mut response => break response?,
+                _ = ticks.tick() => {
+                    let written = Writing::lock(&writing).take();
+                    for (at, delta) in written {
+                        transcript.publish(at, delta);
+                    }
+                }
+            }
+        };
         tracing::info!(
             agent = %self.agent,
             input_tokens = response.usage.input_tokens,
@@ -521,7 +532,7 @@ impl Facilitator {
             // last one and the provider's cache holds.
             let response = self
                 .complete(
-                    &transcript.messages,
+                    transcript,
                     &self.spec.tools,
                     ToolChoice::None,
                     Some(&self.conclusion),
@@ -726,6 +737,51 @@ impl ToolResult {
     }
 }
 
+/// What a model wrote of a message since it was last published.
+#[derive(Default)]
+struct Writing {
+    reasoning: Unpublished,
+    content: Unpublished,
+}
+
+#[derive(Default)]
+struct Unpublished {
+    /// How many bytes were published before.
+    at: usize,
+    text: String,
+}
+
+impl Writing {
+    /// Locks `writing`, which a panic can't leave inconsistent.
+    fn lock(writing: &Mutex<Self>) -> std::sync::MutexGuard<'_, Self> {
+        writing.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn push(&mut self, delta: Delta) {
+        let part = match delta.part {
+            Part::Reasoning => &mut self.reasoning,
+            Part::Content => &mut self.content,
+        };
+        part.text.push_str(&delta.text);
+    }
+
+    /// Takes what's unpublished, each part with where it goes.
+    fn take(&mut self) -> impl Iterator<Item = (usize, Delta)> + use<> {
+        [
+            (Part::Reasoning, &mut self.reasoning),
+            (Part::Content, &mut self.content),
+        ]
+        .map(|(part, unpublished)| {
+            let at = unpublished.at;
+            let text = std::mem::take(&mut unpublished.text);
+            unpublished.at += text.len();
+            (at, Delta { part, text })
+        })
+        .into_iter()
+        .filter(|(_, delta)| !delta.text.is_empty())
+    }
+}
+
 /// A conversation's messages, mirrored to the store and the event channel.
 struct Transcript<'f> {
     facilitator: &'f Facilitator,
@@ -751,6 +807,20 @@ impl Transcript<'_> {
         });
         self.messages.push(message);
         Ok(())
+    }
+
+    /// Publishes more of the message being written, which goes `at` bytes into
+    /// its part.
+    fn publish(&self, at: usize, delta: Delta) {
+        let _ = self.facilitator.services.events.send(AgentEvent::Delta {
+            conversation: self.id,
+            session: self.session,
+            root: self.root,
+            authority: self.authority.clone(),
+            agent: self.facilitator.agent.clone(),
+            at,
+            delta,
+        });
     }
 
     async fn set_status(&self, status: ConversationStatus) -> anyhow::Result<()> {

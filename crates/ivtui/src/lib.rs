@@ -625,11 +625,34 @@ impl App {
                 conversation,
                 Item::Message { agent, message },
             ),
+            Notice::Delta {
+                conversation,
+                session,
+                root,
+                agent,
+                part,
+                at,
+                text,
+                ..
+            } => {
+                let of = (root, conversation);
+                if session.is_some() && session == self.session {
+                    self.transcript.write(of, &agent, part, at, &text);
+                }
+                let live = self.live(home, of, &agent);
+                live.transcript.write(of, &agent, part, at, &text);
+            }
             Notice::Tree { records, .. } => {
                 self.set_records(home, records);
                 self.prune(home);
             }
-            Notice::Ended { root, outcome, .. } => self.on_outcome(root, outcome).await?,
+            Notice::Ended { root, outcome, .. } => {
+                self.transcript.abandon(Some(root));
+                if let Some(live) = self.live.get_mut(&root) {
+                    live.transcript.abandon(Some(root));
+                }
+                self.on_outcome(root, outcome).await?;
+            }
             Notice::Missed { .. } => self.reload().await?,
             Notice::Closed { reason, .. } => {
                 self.lost(home, &format!("closed the instance: {reason}"));
@@ -655,9 +678,13 @@ impl App {
         self.triggered
             .retain(|_, fired| triggers[fired.index].home != home);
         self.set_records(home, Vec::new());
+        for live in self.live.values_mut().filter(|live| live.home == home) {
+            live.transcript.abandon(None);
+        }
         let who = match home {
             Home::Server => {
                 self.running = None;
+                self.transcript.abandon(None);
                 "the harness"
             }
             Home::Own => "the TUI's own harness",
@@ -676,14 +703,28 @@ impl App {
         let Item::Message { agent, .. } = &item else {
             return;
         };
-        let live = self.live.entry(root).or_insert_with(|| Live::new(home));
-        if !live.conversations.iter().any(|(id, _)| *id == conversation) {
-            live.conversations.push((conversation, agent.clone()));
-        }
         if session.is_some() && session == self.session {
+            self.transcript.wrote(conversation);
             self.transcript.push(item.clone());
         }
+        let live = self.live(home, (root, conversation), agent);
+        live.transcript.wrote(conversation);
         live.transcript.push(item);
+    }
+
+    /// Returns what's kept of the call `root` in `home`, noting that `agent`
+    /// has `conversation` in it.
+    fn live(
+        &mut self,
+        home: Home,
+        (root, conversation): (RecordId, ConversationId),
+        agent: &str,
+    ) -> &mut Live {
+        let live = self.live.entry(root).or_insert_with(|| Live::new(home));
+        if !live.conversations.iter().any(|(id, _)| *id == conversation) {
+            live.conversations.push((conversation, agent.to_owned()));
+        }
+        live
     }
 
     async fn on_outcome(&mut self, root: RecordId, outcome: CallOutcome) -> anyhow::Result<()> {
