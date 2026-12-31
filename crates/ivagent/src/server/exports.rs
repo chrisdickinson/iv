@@ -4,14 +4,16 @@
 //! It's a client of the [`Host`] like any other, so what holds for one holds
 //! here: whose instances and sessions a request can reach is up to its
 //! [`Identity`]. Each `tools/call` makes an export instance and calls into it,
-//! and the instance closes once the call is answered or given up on.
+//! and the instance closes once the call is answered or given up on. What's left
+//! is the session, which the client is given the id of, to continue.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::Context;
 use async_trait::async_trait;
-use ivcore::{NodeId, RecordId, Schema};
+use ivcore::schema::Kind;
+use ivcore::{NodeId, RecordId, Schema, SessionId};
 use ivllm::{ConversationId, Message, Part};
 use serde_json::{Value, json};
 
@@ -20,7 +22,9 @@ use crate::mcp::RpcError;
 use crate::mcp::server::{Handler, Progress, tool_result};
 use crate::tools::patch::returned;
 
-use super::protocol::{CreateInstance, Lifetime, Notice, Profile, StartCall, Welcome};
+use super::protocol::{
+    CreateInstance, CreateSession, Lifetime, Notice, Profile, StartCall, Welcome,
+};
 use super::{Client, Host, Identity, Notices};
 
 /// What the connection to the host, and the calls it makes, are named.
@@ -29,6 +33,13 @@ const NAME: &str = "mcp";
 /// How much of what a model has written a progress notification's `message`
 /// shows, in bytes. It's sent again each time there's more.
 const SHOWN: usize = 1000;
+
+/// The argument that names a session to continue, and what a result names its
+/// session as.
+const SESSION: &str = "session_id";
+
+/// How much of a call's input its session is titled with, in characters.
+const TITLE: usize = 48;
 
 /// The image's exports, for whoever a request is from.
 pub(super) struct Exports {
@@ -61,6 +72,29 @@ fn tools(welcome: &Welcome) -> impl Iterator<Item = Tool<'_>> {
 }
 
 impl Tool<'_> {
+    /// Whether its calls are in sessions, which later ones can continue. A
+    /// patch that takes a `session_id` of its own keeps it.
+    fn continues(&self) -> bool {
+        self.patch.continues
+            && matches!(&self.patch.hooks[self.hook].kind, Kind::Object(object)
+                if !object.properties.contains_key(SESSION))
+    }
+
+    /// Returns what the tool takes: what the hook does, and a session.
+    fn input(&self) -> Schema {
+        let mut input = self.patch.hooks[self.hook].clone();
+        if self.continues()
+            && let Kind::Object(object) = &mut input.kind
+        {
+            let session = Schema::string().describe(
+                "Continues the conversation of an earlier call, which returned this. Leave it out \
+                 to start a new one.",
+            );
+            object.properties.insert(SESSION.to_owned(), session);
+        }
+        input
+    }
+
     /// Returns the tool as `tools/list` has it. It returns what a patch tool
     /// does (see [`crate::agent::returns`]), with the terminals named.
     fn list(&self) -> Value {
@@ -75,17 +109,21 @@ impl Tool<'_> {
             "description": patch.descriptions.get(*hook).cloned().unwrap_or_else(|| {
                 format!("Calls `{profile}` through its `{hook}` hook.")
             }),
-            "inputSchema": patch.hooks[*hook],
+            "inputSchema": self.input(),
         });
         // One without terminals returns nothing.
         if !patch.terminals.is_empty() {
             let terminals = patch.terminals.keys().map(|id| json!(id)).collect();
             let outputs = patch.terminals.values().cloned().collect();
-            let returns = Schema::object([
-                ("terminal", ivcore::schema::Kind::Enum(terminals).into()),
+            let mut returns = vec![
+                ("terminal", Kind::Enum(terminals).into()),
                 ("output", Schema::any_of(outputs)),
-            ]);
-            tool["outputSchema"] = json!(returns);
+            ];
+            if self.continues() {
+                let session = "Continues this conversation, given to another call.";
+                returns.push((SESSION, Schema::string().describe(session)));
+            }
+            tool["outputSchema"] = json!(Schema::object(returns));
         }
         tool
     }
@@ -112,6 +150,19 @@ impl Exports {
                 message: format!("there's no tool `{name}`"),
             })?;
         let (profile, hook) = (tool.profile.to_owned(), tool.hook.clone());
+        let mut input = match params.get_mut("arguments") {
+            Some(arguments) => arguments.take(),
+            None => json!({}),
+        };
+        let session = if tool.continues() {
+            let schema = &tool.patch.hooks[tool.hook];
+            match self.session(&client, &profile, schema, &mut input).await {
+                Ok(session) => session,
+                Err(error) => return Ok(tool_result(Err(error))),
+            }
+        } else {
+            None
+        };
         let lifetime = Lifetime::Connection;
         let instance = client.request(CreateInstance { lifetime }).await?;
         let call = StartCall {
@@ -119,11 +170,8 @@ impl Exports {
             side: Side::Image,
             profile: profile.clone(),
             hook,
-            input: match params.get_mut("arguments") {
-                Some(arguments) => arguments.take(),
-                None => json!({}),
-            },
-            session: None,
+            input,
+            session,
             caller: Some(NAME.to_owned()),
         };
         let root = match client.request(call).await {
@@ -145,7 +193,14 @@ impl Exports {
                     root: ended,
                     outcome,
                     ..
-                } if ended == root => return Ok(tool_result(returned(profile, outcome))),
+                } if ended == root => {
+                    let mut result = returned(profile, outcome);
+                    if let (Ok(result), Some(session)) = (&mut result, session) {
+                        let signed = self.host.sign(session, &self.identity.owner).await?;
+                        result[SESSION] = json!(signed);
+                    }
+                    return Ok(tool_result(result));
+                }
                 notice => {
                     if let Some(telling) = &mut telling {
                         telling.hear(notice);
@@ -153,6 +208,41 @@ impl Exports {
                 }
             }
         }
+    }
+
+    /// Returns the session a call to `profile` is in: the one its `input`
+    /// names, taking that out of it, or else a new one. A call whose input
+    /// doesn't fit `schema` won't start, so it gets none.
+    async fn session(
+        &self,
+        client: &Client,
+        profile: &str,
+        schema: &Schema,
+        input: &mut Value,
+    ) -> anyhow::Result<Option<SessionId>> {
+        let named = input
+            .as_object_mut()
+            .and_then(|input| input.shift_remove(SESSION));
+        if let Some(named) = named {
+            let signed = named
+                .as_str()
+                .with_context(|| format!("`{SESSION}` must be a string"))?;
+            let owner = &self.identity.owner;
+            return self.host.continued(signed, owner, profile).await.map(Some);
+        }
+        if schema.validate(input).is_err() {
+            return Ok(None);
+        }
+        let texts = input
+            .as_object()
+            .into_iter()
+            .flat_map(|input| input.values());
+        let title = texts.filter_map(Value::as_str).next().unwrap_or(profile);
+        let create = CreateSession {
+            profile: profile.to_owned(),
+            title: title.chars().take(TITLE).collect(),
+        };
+        Ok(Some(client.request(create).await?.id))
     }
 }
 

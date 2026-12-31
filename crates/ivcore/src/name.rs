@@ -343,9 +343,117 @@ impl<'de> Deserialize<'de> for ImageHash {
     }
 }
 
+// MARK: Session ids
+
+/// The version of the form [`SessionKey`] writes ids in.
+const SESSION_VERSION: u8 = 1;
+
+/// How many bytes of the MAC a signed session id keeps.
+const SESSION_MAC: usize = 16;
+
+/// Signs the [`SessionId`]s given to clients that should only reach sessions
+/// they were told of, such as another harness's model.
+///
+/// A signed id is written `<version>-<uuid>-<mac>`, as an [`InstanceId`] is.
+/// The MAC covers its session's owner too, so one owner's is no good to
+/// another. Unlike an instance, a session outlives the process, so whoever
+/// stores sessions keeps the key.
+#[derive(Clone)]
+pub struct SessionKey([u8; 32]);
+
+impl SessionKey {
+    pub fn generate() -> Self {
+        let mut key = [0; 32];
+        getrandom::fill(&mut key).expect("the system has randomness");
+        Self(key)
+    }
+
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// Returns `session`'s id as its `owner`'s clients are given it.
+    pub fn sign(&self, session: SessionId, owner: &Principal) -> String {
+        let digest = self.mac(session, owner).finalize().into_bytes();
+        let mut signed = format!("{SESSION_VERSION}-{session}-");
+        for byte in &digest[..SESSION_MAC] {
+            signed.push_str(&format!("{byte:02x}"));
+        }
+        signed
+    }
+
+    /// Returns the session `signed` names, if this key signed it for `owner`.
+    pub fn verify(&self, signed: &str, owner: &Principal) -> Option<SessionId> {
+        let (version, rest) = signed.split_once('-')?;
+        let (uuid, mac) = rest.rsplit_once('-')?;
+        if version != SESSION_VERSION.to_string() || mac.len() != 2 * SESSION_MAC {
+            return None;
+        }
+        let session: SessionId = uuid.parse().ok()?;
+        let mut bytes = [0; SESSION_MAC];
+        for (index, byte) in bytes.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(mac.get(2 * index..2 * index + 2)?, 16).ok()?;
+        }
+        // In constant time, so a wrong one says nothing of the right one.
+        let mac = self.mac(session, owner);
+        mac.verify_truncated_left(&bytes).ok()?;
+        Some(session)
+    }
+
+    fn mac(&self, session: SessionId, owner: &Principal) -> Hmac<Sha256> {
+        let mut mac =
+            Hmac::<Sha256>::new_from_slice(&self.0).expect("HMAC takes a key of any length");
+        mac.update(&[SESSION_VERSION]);
+        mac.update(session.as_uuid().as_bytes());
+        mac.update(owner.as_str().as_bytes());
+        mac
+    }
+}
+
+impl From<[u8; 32]> for SessionKey {
+    fn from(key: [u8; 32]) -> Self {
+        Self(key)
+    }
+}
+
+/// Leaves the key out.
+impl fmt::Debug for SessionKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SessionKey(…)")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_session_key_verifies_only_what_it_signed_for_that_owner() {
+        let key = SessionKey::generate();
+        let (session, other) = (SessionId::generate(), SessionId::generate());
+        let owner = Principal::local();
+        let signed = key.sign(session, &owner);
+        assert_eq!(key.verify(&signed, &owner), Some(session));
+        // The key's kept, not the ids.
+        let kept = SessionKey::from(*key.as_bytes());
+        assert_eq!(kept.verify(&signed, &owner), Some(session));
+
+        assert_eq!(key.verify(&signed, &"ann".into()), None);
+        assert_eq!(SessionKey::generate().verify(&signed, &owner), None);
+        let (_, mac) = signed.rsplit_once('-').unwrap();
+        for forged in [
+            session.to_string(),
+            signed.replace(&session.to_string(), &other.to_string()),
+            signed.replacen('1', "2", 1),
+            format!("1-{session}-"),
+            format!("1-{session}-{}", &mac[..2]),
+            format!("1-{session}-{}", "é".repeat(SESSION_MAC)),
+            String::new(),
+        ] {
+            assert_eq!(key.verify(&forged, &owner), None, "{forged}");
+        }
+    }
 
     #[test]
     fn test_instance_id_round_trips_through_its_text() {

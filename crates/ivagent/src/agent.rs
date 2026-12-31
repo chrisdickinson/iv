@@ -316,6 +316,8 @@ pub struct Embedded {
     pub agent: String,
     pub slot: String,
     pub instance: Option<String>,
+    /// Whether it can be continued: one that concludes with an exit can't.
+    pub continues: bool,
 }
 
 /// Returns the agents `spec` runs, at any depth, in node order.
@@ -330,6 +332,7 @@ pub fn embedded(spec: &PatchSpec) -> Vec<Embedded> {
                         agent: args.agent,
                         slot: args.provider,
                         instance: args.instance,
+                        continues: args.exits.is_empty(),
                     });
                 }
             }

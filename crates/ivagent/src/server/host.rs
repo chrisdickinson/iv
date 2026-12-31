@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
+use anyhow::Context;
 use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
 use ivcore::{
@@ -204,6 +205,7 @@ fn profiles(world: &ExportWorld) -> IndexMap<String, Profile> {
                 descriptions: world.descriptions(name),
                 terminals: patch.terminals().map(own).collect(),
                 images: images(name),
+                continues: world.continues(name),
             };
             (name.clone(), profile)
         })
@@ -273,6 +275,42 @@ impl Host {
     }
 
     /// Closes instance `id`, unless something else is already.
+    /// Returns `session`'s id as an MCP client of `owner`'s is given it.
+    pub(super) async fn sign(
+        &self,
+        session: SessionId,
+        owner: &Principal,
+    ) -> anyhow::Result<String> {
+        let key = self.options.store.session_key().await?;
+        Ok(key.sign(session, owner))
+    }
+
+    /// Returns the session `signed` names, for `owner` to continue with another
+    /// call to `profile`, or why it can't.
+    pub(super) async fn continued(
+        &self,
+        signed: &str,
+        owner: &Principal,
+        profile: &str,
+    ) -> anyhow::Result<SessionId> {
+        let store = &self.options.store;
+        let session = match store.session_key().await?.verify(signed, owner) {
+            Some(id) => store.session(id).await?,
+            None => None,
+        };
+        let session = session
+            .filter(|session| session.owner == *owner && session.agent == profile)
+            .with_context(|| format!("`{profile}` has no session `{signed}`"))?;
+        // Its conversation is taken, so another call would start a new one.
+        let running = lock(&self.instances).values().any(|hosted| {
+            let state = lock(&hosted.state);
+            let mut calls = state.calls.values();
+            calls.any(|call| call.session == Some(session.id) && call.outcome.is_none())
+        });
+        anyhow::ensure!(!running, "session `{signed}` is still answering a call");
+        Ok(session.id)
+    }
+
     async fn close(&self, id: InstanceId, reason: Closed) {
         let hosted = lock(&self.instances).shift_remove(&id);
         if let Some(hosted) = hosted {

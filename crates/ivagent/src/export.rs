@@ -27,6 +27,7 @@ pub struct ExportWorld {
     profiles: IndexMap<String, Arc<Patch>>,
     capabilities: IndexMap<String, IndexSet<Capability>>,
     descriptions: IndexMap<String, IndexMap<NodeId, String>>,
+    continuing: IndexSet<String>,
     agents: Arc<Agents>,
     /// The runner's own patches, for the image the runner links. Each
     /// instance of this world gets an instance of them beside it.
@@ -44,6 +45,7 @@ impl ExportWorld {
             profiles,
             capabilities,
             descriptions: IndexMap::new(),
+            continuing: IndexSet::new(),
             agents,
             runner,
         }
@@ -56,6 +58,12 @@ impl ExportWorld {
         descriptions: IndexMap<String, IndexMap<NodeId, String>>,
     ) -> Self {
         self.descriptions = descriptions;
+        self
+    }
+
+    /// Names the profiles whose conversations a session can continue.
+    pub(crate) fn continuing(mut self, profiles: IndexSet<String>) -> Self {
+        self.continuing = profiles;
         self
     }
 
@@ -79,6 +87,11 @@ impl ExportWorld {
     /// What calling each of `profile`'s hooks does, where the image says.
     pub fn descriptions(&self, profile: &str) -> IndexMap<NodeId, String> {
         self.descriptions.get(profile).cloned().unwrap_or_default()
+    }
+
+    /// Whether a session can continue `profile`'s conversations.
+    pub fn continues(&self, profile: &str) -> bool {
+        self.continuing.contains(profile)
     }
 
     pub(crate) fn agents(&self) -> &Arc<Agents> {

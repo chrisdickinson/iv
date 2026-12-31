@@ -695,15 +695,16 @@ async fn test_exports_are_mcp_tools_another_harness_can_call() {
             ("echo_again", &again),
         ]
     );
-    let returned = json!({"terminal": "reply", "output": {"text": "hello"}});
-    let returns = offers[0].returns.as_ref().unwrap();
-    returns.validate(&returned).unwrap();
-    let elsewhere = json!({"terminal": "said", "output": {"text": "hello"}});
-    returns.validate(&elsewhere).unwrap_err();
-
     provider.gate.add_permits(1);
-    let result = client.call("chat", json!({"message": "hi"})).await;
-    assert_eq!(result.unwrap(), returned);
+    let result = client.call("chat", json!({"message": "hi"})).await.unwrap();
+    assert_eq!(result["terminal"], "reply");
+    assert_eq!(result["output"], json!({"text": "hello"}));
+    let returns = offers[0].returns.as_ref().unwrap();
+    returns.validate(&result).unwrap();
+    let mut elsewhere = result;
+    elsewhere["terminal"] = json!("said");
+    returns.validate(&elsewhere).unwrap_err();
+    // One that runs no agent has no session.
     let result = client.call("echo_again", json!({"text": "hi"})).await;
     let returned = json!({"terminal": "said", "output": {"text": "hi"}});
     assert_eq!(result.unwrap(), returned);
@@ -718,6 +719,84 @@ async fn test_exports_are_mcp_tools_another_harness_can_call() {
     // Each call's instance closes once it's answered.
     let (watching, _notices) = host.connect(Identity::local(), "test").await.unwrap();
     until_no_instances(&watching).await;
+}
+
+#[tokio::test]
+async fn test_an_mcp_call_continues_the_session_it_names() {
+    let replies = ["one", "two", "three"].map(Message::assistant);
+    let (host, provider) = host(HOUR, replies);
+    let url = serve_mcp(host.clone()).await;
+    let auth = mcp::Auth::None;
+    let client = McpServer::new(Transport::Http { url, auth })
+        .open(&Scope::Runner)
+        .await
+        .unwrap();
+    let (watching, _notices) = host.connect(Identity::local(), "test").await.unwrap();
+    let call = async |arguments: Value| client.call("chat", arguments).await;
+    let refused = async |session: &str| {
+        let arguments = json!({"message": "hi", "session_id": session});
+        call(arguments).await.unwrap_err().to_string()
+    };
+
+    // A call that can't start leaves no session behind.
+    call(json!({"text": "hi"})).await.unwrap_err();
+    assert_eq!(watching.request(ListSessions {}).await.unwrap(), []);
+
+    provider.gate.add_permits(1);
+    let first = call(json!({"message": "first"})).await.unwrap();
+    let session = first["session_id"].as_str().unwrap();
+
+    let again = json!({"message": "second", "session_id": session});
+    let (second, ()) = tokio::join!(call(again), async {
+        let running = async {
+            loop {
+                let instances = watching.request(ListInstances {}).await.unwrap();
+                if instances.iter().any(|instance| instance.running > 0) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let running = tokio::time::timeout(Duration::from_secs(10), running);
+        running.await.expect("the second call starts");
+        // It has the conversation, so a third would be in another.
+        let error = refused(session).await;
+        assert!(error.contains("still answering"), "{error}");
+        provider.gate.add_permits(1);
+    });
+    let second = second.unwrap();
+    assert_eq!(second["output"], json!({"text": "two"}));
+    assert_eq!(second["session_id"], session);
+
+    // Without one, a call is in a session of its own.
+    provider.gate.add_permits(1);
+    let third = call(json!({"message": "third"})).await.unwrap();
+    assert_ne!(third["session_id"], session);
+
+    let sessions = watching.request(ListSessions {}).await.unwrap();
+    let titles: Vec<_> = sessions.iter().map(|s| s.title.as_str()).collect();
+    assert_eq!(titles, ["third", "first"]);
+    let id = sessions[1].id;
+    let said = watching.request(ReadSession { session: id }).await.unwrap();
+    assert!(said.iter().all(|e| e.conversation == said[0].conversation));
+    let said: Vec<_> = said
+        .iter()
+        .filter_map(|entry| match &entry.message {
+            Message::User { content, .. } | Message::Assistant { content, .. } => {
+                Some(content.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(said, ["first", "one", "second", "two"]);
+
+    // Knowing which session it is doesn't do: only an id that was given does.
+    let other = sessions[0].id.to_string();
+    let forged = session.replace(&id.to_string(), &other);
+    for session in [&id.to_string(), &forged, "", "nonsense"] {
+        let error = refused(session).await;
+        assert!(error.contains("no session"), "{error}");
+    }
 }
 
 #[tokio::test]
@@ -767,8 +846,8 @@ async fn test_an_mcp_client_is_told_what_models_write() {
     let result = &answer["result"];
     assert_eq!(answer["id"], 1);
     assert_eq!(result["resultType"], "complete");
-    let returned = json!({"terminal": "reply", "output": {"text": "héllo"}});
-    assert_eq!(result["structuredContent"], returned);
+    let output = json!({"text": "héllo"});
+    assert_eq!(result["structuredContent"]["output"], output);
     let of = |agent: &str, part: &str| written[&(agent.to_owned(), part.to_owned())].as_str();
     assert_eq!(of("chat/agent", "reasoning"), "A greeting.");
     assert_eq!(of("chat/agent", "content"), "héllo");
