@@ -9,6 +9,7 @@
 
 pub mod oauth;
 pub mod server;
+pub mod stateless;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -399,6 +400,39 @@ impl Connection for Client {
 pub struct RpcError {
     pub code: i64,
     pub message: String,
+    /// What the code calls for, for a program to read.
+    pub data: Option<Value>,
+}
+
+impl RpcError {
+    pub fn new(code: i64, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            data: None,
+        }
+    }
+
+    /// Returns the error, with `data`.
+    #[must_use]
+    pub fn with(mut self, data: Value) -> Self {
+        self.data = Some(data);
+        self
+    }
+}
+
+/// Reads the error of a JSON-RPC response.
+impl From<&Value> for RpcError {
+    fn from(error: &Value) -> Self {
+        Self {
+            code: error["code"].as_i64().unwrap_or_default(),
+            message: error["message"]
+                .as_str()
+                .unwrap_or("unknown error")
+                .to_owned(),
+            data: error.get("data").cloned(),
+        }
+    }
 }
 
 type Response = Result<Value, RpcError>;
@@ -453,17 +487,7 @@ impl From<Value> for Incoming {
                     return Incoming::Unknown;
                 };
                 let response = match message.get_mut("error") {
-                    Some(error) => Err(RpcError {
-                        code: error
-                            .get("code")
-                            .and_then(Value::as_i64)
-                            .unwrap_or_default(),
-                        message: error
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("unknown error")
-                            .to_owned(),
-                    }),
+                    Some(error) => Err(RpcError::from(&*error)),
                     None => Ok(message
                         .get_mut("result")
                         .map(Value::take)

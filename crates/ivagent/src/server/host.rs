@@ -1,13 +1,11 @@
-//! The harness's end: answers clients' requests, and runs the export instances
-//! they make.
+//! The harness's end: runs the export instances that clients make, and tells
+//! them what happens there.
 //!
 //! What a client asks for goes to the [`WorkStore`], and a [`Host`] does what's
 //! there for the instances it claims. So a client needn't be connected to the
 //! server that runs its instance, and doesn't notice when another takes over.
 //!
-//! A connection's [`Identity`] is the server's word for who the client is.
-//! A client can use the instances and sessions its owner has, and is told
-//! that any other doesn't exist.
+//! What a client may ask of it is up to its [`Access`](super::access::Access).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,9 +21,9 @@ use ivcore::{
     SessionId, StoredRecord,
 };
 use ivllm::{ConversationId, Delta};
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::{Notify, broadcast, mpsc, watch};
-use tokio::task::{AbortHandle, JoinSet};
+use tokio::task::AbortHandle;
 use tokio::time::MissedTickBehavior;
 use uuid::Uuid;
 
@@ -35,21 +33,16 @@ use crate::image::{Capability, Runtime};
 use crate::inbox::{Inbox, SaidId};
 use crate::mcp::RpcError;
 use crate::mint::Keeper;
-use crate::store::{AgentEvent, ConversationStore};
+use crate::store::{AgentEvent, ConversationStore, Session};
 use crate::trigger::Trigger;
 
-use super::Link;
-use super::protocol::{
-    AttachInstance, Attached, CallInfo, CancelCall, CloseInstance, Closed, CreateInstance,
-    CreateSession, Hello, InstanceInfo, InstanceRef, Lifetime, ListInstances, ListSessions, Method,
-    Notice, Profile, ReadConversation, ReadSession, ResumeInstance, SayToCall, StartCall, VERSION,
-    Welcome,
-};
+use super::protocol::{CallInfo, Closed, InstanceRef, Lifetime, Notice, Profile};
 use super::work::{
     AskedCall, Due, FOLLOWING, KeptInstance, LeftCall, Lost, WorkStore, notification,
 };
 
-/// Who a connection acts for, and who is connected.
+/// Who a request acts for, and who makes it. It's the server's word for who the
+/// client is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Identity {
     pub owner: Principal,
@@ -90,22 +83,26 @@ pub const BEAT: Duration = Duration::from_secs(2);
 
 /// How often what another server publishes is read, and how much of it goes
 /// together.
-const FOLLOW: Duration = Duration::from_millis(100);
+pub(super) const FOLLOW: Duration = Duration::from_millis(100);
 
 /// How long to wait for the last of what another server published of an
 /// instance that's closed.
 const LAST: Duration = Duration::from_secs(2);
 
+/// How many notices wait for a client to take them before whoever sends the next
+/// waits too.
+const QUEUE: usize = 256;
+
 /// A harness, served to clients.
 pub struct Host {
-    options: Options,
+    pub(super) options: Options,
     held: Mutex<Held>,
     /// Told that there's something to do.
-    poke: Arc<Notify>,
+    pub(super) poke: Arc<Notify>,
     /// Held while doing it.
     pass: tokio::sync::Mutex<()>,
     /// Whether it's stopping, and starts nothing more.
-    stopping: AtomicBool,
+    pub(super) stopping: AtomicBool,
     /// Whether other servers have taken its place.
     lost: watch::Sender<bool>,
 }
@@ -125,7 +122,7 @@ impl Held {
 }
 
 /// An export instance a client made, which this harness runs.
-struct Hosted {
+pub(super) struct Hosted {
     export: Arc<ExportInstance>,
     /// What clients call it: its id, in the harness that made it.
     name: InstanceRef,
@@ -139,11 +136,11 @@ struct Hosted {
     /// The names of what calls made in it that ended with another harness. A
     /// call that harness left may have been using them.
     gone: Vec<String>,
-    state: Mutex<State>,
+    pub(super) state: Mutex<State>,
 }
 
 #[derive(Default)]
-struct State {
+pub(super) struct State {
     /// Every call it was asked for that this harness has seen to.
     seen: HashSet<RecordId>,
     /// Told how each call ends.
@@ -154,13 +151,13 @@ struct State {
     /// What's gone to those.
     said: HashSet<SaidId>,
     /// Every conversation that ran in the instance here.
-    conversations: HashSet<ConversationId>,
+    pub(super) conversations: HashSet<ConversationId>,
     /// Publishes it for other servers' clients, since when one last started to
     /// follow it.
     publishing: Option<(DateTime<Utc>, AbortHandle)>,
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -168,18 +165,12 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// A request's params aren't what its method takes, or name something the
 /// client has no such thing as.
-fn invalid(message: impl Into<String>) -> RpcError {
-    RpcError {
-        code: -32602,
-        message: message.into(),
-    }
+pub(super) fn invalid(message: impl Into<String>) -> RpcError {
+    RpcError::new(-32602, message)
 }
 
-fn failed(error: impl Into<anyhow::Error>) -> RpcError {
-    RpcError {
-        code: -32603,
-        message: format!("{:#}", error.into()),
-    }
+pub(super) fn failed(error: impl Into<anyhow::Error>) -> RpcError {
+    RpcError::new(-32603, format!("{:#}", error.into()))
 }
 
 impl Hosted {
@@ -221,7 +212,7 @@ impl Hosted {
             .then_some(*conversation)
     }
 
-    fn inbox(&self, root: RecordId) -> Option<Arc<Inbox>> {
+    pub(super) fn inbox(&self, root: RecordId) -> Option<Arc<Inbox>> {
         lock(&self.state).inboxes.get(&root)?.upgrade()
     }
 
@@ -271,7 +262,7 @@ impl Hosted {
     }
 }
 
-fn profiles(world: &ExportWorld) -> IndexMap<String, Profile> {
+pub(super) fn profiles(world: &ExportWorld) -> IndexMap<String, Profile> {
     let images = |name: &str| {
         let declared = world.capabilities().get(name);
         declared.is_some_and(|declared| declared.contains(&Capability::Image))
@@ -458,7 +449,7 @@ impl Host {
             drop(state);
             let Some(since) = since else { continue };
             // As a client that starts again, so it's told what's running.
-            let (sender, mut receiver) = mpsc::channel(256);
+            let (sender, mut receiver) = mpsc::channel(QUEUE);
             let notices = Notices::of(self, hosted.clone());
             tokio::spawn(notices.run(self.clone(), sender));
             let (work, name) = (self.options.work.clone(), hosted.name.clone());
@@ -496,52 +487,8 @@ impl Host {
         }
     }
 
-    fn named(&self, name: &InstanceRef) -> Option<Arc<Hosted>> {
+    pub(super) fn named(&self, name: &InstanceRef) -> Option<Arc<Hosted>> {
         lock(&self.held).named(name).cloned()
-    }
-
-    /// Answers a client's requests until it hangs up, then closes the
-    /// instances that last as long as it. If the connection drops instead,
-    /// they're kept a while, in case the client comes back.
-    pub async fn serve(self: Arc<Self>, identity: Identity, link: Link) {
-        let Link {
-            sender,
-            mut receiver,
-            dropped,
-        } = link;
-        let id = Uuid::now_v7();
-        let mut connection = Connection {
-            id,
-            host: self.clone(),
-            identity,
-            sender,
-            greeted: false,
-            holds: false,
-            tasks: JoinSet::new(),
-        };
-        while let Some(message) = receiver.recv().await {
-            while connection.tasks.try_join_next().is_some() {}
-            connection.receive(message).await;
-        }
-        let holds = connection.holds;
-        // Ends its notices, and whatever was answering it.
-        drop(connection);
-        if !holds {
-            return;
-        }
-        let dropped = dropped.load(Ordering::Acquire);
-        if dropped {
-            tracing::info!("a client's connection dropped");
-        }
-        // Once this server is gone, the others see that the client is too.
-        while !self.stopping.load(Ordering::SeqCst) {
-            match self.options.work.release(id, dropped).await {
-                Ok(()) => break,
-                Err(error) => tracing::warn!("couldn't let go of instances: {error:#}"),
-            }
-            tokio::time::sleep(BEAT).await;
-        }
-        self.poke.notify_one();
     }
 
     /// Returns `session`'s id as an MCP client of `owner`'s is given it.
@@ -554,6 +501,20 @@ impl Host {
         Ok(key.sign(session, owner))
     }
 
+    /// Returns `owner`'s session that `signed` names, if there is one.
+    pub(super) async fn session(
+        &self,
+        signed: &str,
+        owner: &Principal,
+    ) -> anyhow::Result<Option<Session>> {
+        let store = &self.options.store;
+        let session = match store.session_key().await?.verify(signed, owner) {
+            Some(id) => store.session(id).await?,
+            None => None,
+        };
+        Ok(session.filter(|session| session.owner == *owner))
+    }
+
     /// Returns the session `signed` names, for `owner` to continue with another
     /// call to `profile`, or why it can't.
     pub(super) async fn continued(
@@ -562,13 +523,9 @@ impl Host {
         owner: &Principal,
         profile: &str,
     ) -> anyhow::Result<SessionId> {
-        let store = &self.options.store;
-        let session = match store.session_key().await?.verify(signed, owner) {
-            Some(id) => store.session(id).await?,
-            None => None,
-        };
+        let session = self.session(signed, owner).await?;
         let session = session
-            .filter(|session| session.owner == *owner && session.agent == profile)
+            .filter(|session| session.agent == profile)
             .with_context(|| format!("`{profile}` has no session `{signed}`"))?;
         // Its conversation is taken, so another call would start a new one.
         let running = self.options.work.answering(session.id).await?;
@@ -804,11 +761,13 @@ impl Host {
         clean
     }
 
-    /// Makes an instance for a client on the connection `holder`.
-    async fn create(
-        self: &Arc<Self>,
+    /// Makes an instance for `owner`'s client, which is to last as long as
+    /// `holder` if that's its `lifetime`.
+    pub(super) async fn create(
+        &self,
         owner: Principal,
         lifetime: Lifetime,
+        single: bool,
         holder: Uuid,
     ) -> Result<KeptInstance, RpcError> {
         if self.stopping.load(Ordering::SeqCst) {
@@ -831,6 +790,7 @@ impl Host {
             owner: hosted.export.owner().clone(),
             created_at,
             expires_at,
+            single,
             running: 0,
             closing: None,
         };
@@ -869,9 +829,9 @@ impl Host {
     }
 }
 
-const NO_PATCHES: &str = "the runner declares no patches";
+pub(super) const NO_PATCHES: &str = "the runner declares no patches";
 
-const STOPPING: &str = "the harness is shutting down";
+pub(super) const STOPPING: &str = "the harness is shutting down";
 
 /// What became of a call a host took up.
 enum TakenUp {
@@ -923,357 +883,52 @@ impl Keeper for MadeFor {
     }
 }
 
-/// A client's connection.
-struct Connection {
-    id: Uuid,
-    host: Arc<Host>,
-    identity: Identity,
-    sender: mpsc::Sender<Value>,
-    greeted: bool,
-    /// Whether an instance may last as long as it.
-    holds: bool,
-    /// Sends notices, and answers what takes a while. Dropping it ends them.
-    tasks: JoinSet<()>,
-}
-
-impl Connection {
-    /// Handles a message. Requests are answered in order, except to close an
-    /// instance, which can take a while. Whether the client is there to hear
-    /// the answer is for the link to say.
-    async fn receive(&mut self, mut message: Value) {
-        let id = message.get_mut("id").map(Value::take);
-        let method = message.get("method").and_then(Value::as_str);
-        let (Some(id), Some(method)) = (id, method.map(str::to_owned)) else {
-            tracing::debug!("ignoring a message that isn't a request");
-            return;
-        };
-        let params = message
-            .get_mut("params")
-            .map(Value::take)
-            .unwrap_or_else(|| json!({}));
-        if method == CloseInstance::NAME && self.greeted {
-            match self.close(params).await {
-                Ok(closing) => {
-                    let sender = self.sender.clone();
-                    self.tasks.spawn(async move {
-                        let result = closing.await.map(|()| Value::Null);
-                        let _ = sender.send(response(id, result)).await;
-                    });
-                }
-                Err(error) => {
-                    let _ = self.sender.send(response(id, Err(error))).await;
-                }
-            }
-            return;
-        }
-        // What an answer attaches the client to starts telling it of things
-        // once it has the answer.
-        let mut notices = None;
-        let result = self.answer(&method, params, &mut notices).await;
-        let _ = self.sender.send(response(id, result)).await;
-        let (host, sender) = (self.host.clone(), self.sender.clone());
-        match notices {
-            Some(Attachment::Here(notices)) => {
-                self.tasks.spawn(notices.run(host, sender));
-            }
-            Some(Attachment::Elsewhere(following)) => {
-                self.tasks.spawn(following.run(host, sender));
-            }
-            None => {}
-        }
-    }
-
-    /// Asks for an instance to be closed, returning what waits until it is.
-    async fn close(
-        &self,
-        params: Value,
-    ) -> Result<impl Future<Output = Result<(), RpcError>> + use<>, RpcError> {
-        let CloseInstance { instance } = read(params)?;
-        self.find(&instance).await?;
-        let work = self.host.options.work.clone();
-        work.close(&instance, Closed::Asked).await.map_err(failed)?;
-        self.host.poke.notify_one();
-        Ok(async move {
-            // There's nothing to read after the end.
-            while !work
-                .published(&instance, i64::MAX)
-                .await
-                .map_err(failed)?
-                .gone
-            {
-                tokio::time::sleep(FOLLOW / 5).await;
-            }
-            Ok(())
-        })
-    }
-
-    async fn answer(
-        &mut self,
-        method: &str,
-        params: Value,
-        notices: &mut Option<Attachment>,
-    ) -> Result<Value, RpcError> {
-        if method == Hello::NAME {
-            return reply::<Hello>(self.hello(read(params)?)?);
-        }
-        if !self.greeted {
-            return Err(RpcError {
-                code: -32600,
-                message: format!("the first request must be `{}`", Hello::NAME),
-            });
-        }
-        let host = self.host.clone();
-        let Options { store, work, .. } = &host.options;
-        let owner = self.identity.owner.clone();
-        match method {
-            CreateInstance::NAME => {
-                let CreateInstance { lifetime } = read(params)?;
-                self.holds |= lifetime == Lifetime::Connection;
-                let kept = host.create(owner, lifetime, self.id).await?;
-                reply::<CreateInstance>(self.attach(kept, notices).await?)
-            }
-            AttachInstance::NAME => {
-                let AttachInstance { instance } = read(params)?;
-                let kept = self.find(&instance).await?;
-                reply::<AttachInstance>(self.attach(kept, notices).await?)
-            }
-            ResumeInstance::NAME => {
-                let ResumeInstance { instance } = read(params)?;
-                let kept = self.find(&instance).await?;
-                self.holds = true;
-                if !work.hold(&instance, self.id).await.map_err(failed)? {
-                    return Err(no_instance(&instance));
-                }
-                reply::<ResumeInstance>(self.attach(kept, notices).await?)
-            }
-            ListInstances::NAME => {
-                let own = work.instances(&owner).await.map_err(failed)?;
-                reply::<ListInstances>(own.into_iter().map(InstanceInfo::from).collect())
-            }
-            StartCall::NAME => {
-                let params: StartCall = read(params)?;
-                self.find(&params.instance).await?;
-                if let Some(session) = params.session {
-                    self.check(session).await?;
-                }
-                reply::<StartCall>(self.call(params).await?)
-            }
-            CancelCall::NAME => {
-                let CancelCall { instance, root } = read(params)?;
-                self.find(&instance).await?;
-                if !work.cancel(&instance, root).await.map_err(failed)? {
-                    return Err(invalid(format!("no call `{root}`")));
-                }
-                host.poke.notify_one();
-                reply::<CancelCall>(())
-            }
-            SayToCall::NAME => {
-                let SayToCall {
-                    instance,
-                    root,
-                    text,
-                } = read(params)?;
-                self.find(&instance).await?;
-                // Another server would know whether its agent is listening.
-                let hosted = host.named(&instance);
-                let listening = hosted.is_none_or(|hosted| hosted.inbox(root).is_some());
-                let said = listening && work.say(&instance, root, &text).await.map_err(failed)?;
-                host.poke.notify_one();
-                reply::<SayToCall>(said)
-            }
-            CreateSession::NAME => {
-                let CreateSession { profile, title } = read(params)?;
-                let session = store.create_session(&owner, &profile, &title).await;
-                reply::<CreateSession>(session.map_err(failed)?)
-            }
-            ListSessions::NAME => {
-                reply::<ListSessions>(store.sessions(&owner).await.map_err(failed)?)
-            }
-            ReadSession::NAME => {
-                let ReadSession { session } = read(params)?;
-                self.check(session).await?;
-                reply::<ReadSession>(store.transcript(session).await.map_err(failed)?)
-            }
-            ReadConversation::NAME => {
-                let ReadConversation {
-                    instance,
-                    conversation,
-                } = read(params)?;
-                self.find(&instance).await?;
-                let here = host.named(&instance).is_some_and(|hosted| {
-                    let state = lock(&hosted.state);
-                    state.conversations.contains(&conversation)
-                });
-                let ran = work.has_conversation(&instance, conversation);
-                if !here && !ran.await.map_err(failed)? {
-                    return Err(invalid(format!("no conversation `{conversation}`")));
-                }
-                reply::<ReadConversation>(store.messages(conversation).await.map_err(failed)?)
-            }
-            _ => Err(RpcError {
-                code: -32601,
-                message: format!("`{method}` isn't supported"),
-            }),
-        }
-    }
-
-    fn hello(&mut self, hello: Hello) -> Result<Welcome, RpcError> {
-        if hello.version != VERSION {
-            return Err(invalid(format!(
-                "the harness speaks version {VERSION} of its protocol, and the client {}",
-                hello.version
-            )));
-        }
-        self.greeted = true;
-        let Identity { owner, actor } = &self.identity;
-        tracing::debug!(client = hello.client, %owner, %actor, "a client connected");
-        let Options {
-            runtime, triggers, ..
-        } = &self.host.options;
-        let runner = runtime.world(Side::Runner);
-        Ok(Welcome {
-            version: VERSION,
-            owner: owner.clone(),
-            actor: actor.clone(),
-            image: runtime.image,
-            image_profiles: profiles(&runtime.exports),
-            runner_profiles: runner.map(|runner| profiles(runner)).unwrap_or_default(),
-            triggers: triggers.clone(),
-        })
-    }
-
-    /// Returns the owner's instance `instance`, whichever server runs it.
-    async fn find(&self, instance: &InstanceRef) -> Result<KeptInstance, RpcError> {
-        let kept = self.host.options.work.instance(instance).await;
-        kept.map_err(failed)?
-            .filter(|kept| kept.owner == self.identity.owner)
-            .ok_or_else(|| no_instance(instance))
-    }
-
-    /// Fails unless `session` is the owner's.
-    async fn check(&self, session: SessionId) -> Result<(), RpcError> {
-        let found = self.host.options.store.session(session).await;
-        match found.map_err(failed)? {
-            Some(found) if found.owner == self.identity.owner => Ok(()),
-            _ => Err(invalid(format!("no session `{session}`"))),
-        }
-    }
-
-    /// Attaches the client to an instance, setting `notices` to what sends it
-    /// everything that happens from now on.
-    async fn attach(
-        &self,
-        kept: KeptInstance,
-        notices: &mut Option<Attachment>,
-    ) -> Result<Attached, RpcError> {
-        let host = &self.host;
-        let work = &host.options.work;
-        let name = kept.instance.clone();
-        // Subscribed first, so nothing falls between them and the answer.
-        let mut attachment = match host.named(&name) {
-            Some(hosted) => Attachment::Here(Notices::of(host, hosted)),
-            None => Attachment::Elsewhere(Following {
-                after: work.follow(&name, true).await.map_err(failed)?,
-                instance: name.clone(),
-                told: HashSet::new(),
-            }),
-        };
-        let calls = work.calls(&name).await.map_err(failed)?;
-        let ended = calls.iter().filter(|call| call.outcome.is_some());
-        let told = match &mut attachment {
-            Attachment::Here(notices) => &mut notices.told,
-            Attachment::Elsewhere(following) => &mut following.told,
-        };
-        told.extend(ended.map(|call| call.root));
-        *notices = Some(attachment);
-        let running = calls.iter().filter(|call| call.outcome.is_none()).count();
-        let info = InstanceInfo {
-            running,
-            ..kept.into()
-        };
-        Ok(Attached { info, calls })
-    }
-
-    /// Asks for a call, once it's known that it can start.
-    async fn call(&self, params: StartCall) -> Result<RecordId, RpcError> {
-        let StartCall {
-            instance,
-            side,
-            profile,
-            hook,
-            input,
-            session,
-            caller,
-        } = params;
-        if self.host.stopping.load(Ordering::SeqCst) {
-            return Err(invalid(STOPPING));
-        }
-        let Options { runtime, work, .. } = &self.host.options;
-        let world = runtime.world(side).ok_or_else(|| invalid(NO_PATCHES))?;
-        let checked = world.check(&profile, &hook, &input);
-        checked.map_err(|error| invalid(error.to_string()))?;
-        let root = RecordId::generate();
-        let asked = AskedCall {
-            info: CallInfo {
-                root,
-                side,
-                profile,
-                session,
-                outcome: None,
-            },
-            hook,
-            input,
-            caller,
-            actor: self.identity.actor.clone(),
-        };
-        if !work.ask(&instance, &asked).await.map_err(failed)? {
-            return Err(no_instance(&instance));
-        }
-        self.host.poke.notify_one();
-        Ok(root)
-    }
-}
-
-fn no_instance(instance: &InstanceRef) -> RpcError {
-    invalid(format!("no instance `{instance}`"))
-}
-
-impl From<KeptInstance> for InstanceInfo {
-    fn from(kept: KeptInstance) -> Self {
-        Self {
-            instance: kept.instance,
-            created_at: kept.created_at,
-            expires_at: kept.expires_at,
-            running: kept.running,
-        }
-    }
-}
-
-/// Reads a request's params.
-fn read<M: Method>(params: Value) -> Result<M, RpcError> {
-    serde_json::from_value(params).map_err(|error| invalid(format!("`{}`: {error}", M::NAME)))
-}
-
-/// Writes a request's reply.
-fn reply<M: Method>(reply: M::Reply) -> Result<Value, RpcError> {
-    serde_json::to_value(reply).map_err(failed)
-}
-
-fn response(id: Value, result: Result<Value, RpcError>) -> Value {
-    match result {
-        Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
-        Err(RpcError { code, message }) => {
-            json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
-        }
-    }
-}
-
 // MARK: Notices
 
 /// What a client hears of an instance it's attached to.
 enum Attachment {
     Here(Notices),
     Elsewhere(Following),
+}
+
+impl Host {
+    /// Starts listening to an instance, and returns what tells a client of
+    /// everything that happens in it from now on, with its calls so far.
+    pub(super) async fn listen(
+        self: &Arc<Self>,
+        instance: &InstanceRef,
+    ) -> anyhow::Result<(
+        impl Future<Output = ()> + Send + use<>,
+        mpsc::Receiver<Value>,
+        Vec<CallInfo>,
+    )> {
+        let work = &self.options.work;
+        // Subscribed first, so nothing falls between them and the calls.
+        let mut attachment = match self.named(instance) {
+            Some(hosted) => Attachment::Here(Notices::of(self, hosted)),
+            None => Attachment::Elsewhere(Following {
+                after: work.follow(instance, true).await?,
+                instance: instance.clone(),
+                told: HashSet::new(),
+            }),
+        };
+        let calls = work.calls(instance).await?;
+        let ended = calls.iter().filter(|call| call.outcome.is_some());
+        let told = match &mut attachment {
+            Attachment::Here(notices) => &mut notices.told,
+            Attachment::Elsewhere(following) => &mut following.told,
+        };
+        told.extend(ended.map(|call| call.root));
+        let (sender, receiver) = mpsc::channel(QUEUE);
+        let host = self.clone();
+        let telling = async move {
+            match attachment {
+                Attachment::Here(notices) => notices.run(host, sender).await,
+                Attachment::Elsewhere(following) => following.run(host, sender).await,
+            }
+        };
+        Ok((telling, receiver, calls))
+    }
 }
 
 /// Tells one client what happens in an instance this harness runs.

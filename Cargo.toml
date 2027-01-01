@@ -32,7 +32,7 @@ aws-sdk-lambdamicrovms = { version = "1.28.0", default-features = false, feature
 aws-smithy-types = "1.9.5"
 # Serves MCP over streamable HTTP: routing, server-sent events and keep-alives
 # over the hyper that's already in the tree. `ws` serves the harness to clients.
-axum = { version = "0.8.9", default-features = false, features = ["http1", "http2", "json", "tokio", "ws"] }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "http2", "json", "tokio"] }
 # PKCE challenges and `state` for MCP OAuth, base64url-encoded. Already in the
 # tree through reqwest.
 base64 = "0.23.1"

@@ -11,6 +11,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use indexmap::IndexMap;
 use iv_tests::{ScriptedProvider, scratch, serve};
+use ivagent::mcp::stateless::{Http, Stateless};
 use ivagent::serve::{Copies, Workspace};
 use ivagent::server::protocol::{
     AttachInstance, Attached, CallInfo, CancelCall, CloseInstance, Closed, CreateInstance,
@@ -18,7 +19,7 @@ use ivagent::server::protocol::{
 };
 use ivagent::server::work::{AskedCall, KeptInstance};
 use ivagent::server::{
-    Client, Host, Identity, Lost, MemoryWork, Notices, Options, Resumed, WorkStore,
+    self, Client, Host, Identity, Lost, MemoryWork, Notices, Options, Resumed, WorkStore,
 };
 use ivagent::{
     Capability, ConversationStore, Deployment, FactoryBinding, Makes, MemoryStore, ProviderBinding,
@@ -696,13 +697,16 @@ async fn test_a_call_whose_instance_holds_nothing_goes_on() {
 
 #[tokio::test]
 async fn test_an_instance_past_its_time_isnt_resumed() {
-    let disk = Disk::keeping(Duration::ZERO).await;
+    // Long enough for the client to take it once it's made.
+    let grace = Duration::from_millis(500);
+    let disk = Disk::keeping(grace).await;
     let (host, provider) = disk.start([]).await;
     let (client, mut notices) = connect(&host).await;
     // It lasts as long as the client, which nobody waits for.
     let (instance, root) = call_in(&client, "chat", Lifetime::Connection).await;
     asked(&provider, 1).await;
     stop(host, &mut notices).await;
+    tokio::time::sleep(grace * 2).await;
     let (host, _provider) = disk.start([]).await;
     assert_eq!(host.resume().await.unwrap(), Resumed::default());
     let left = disk.look().await.instance(&instance).await.unwrap();
@@ -814,6 +818,71 @@ async fn test_a_client_uses_an_instance_another_server_runs() {
     assert_eq!(reason.await, Closed::Asked);
 }
 
+/// Asks `host` how the task `id` is going until it isn't `working`.
+async fn finished(host: &Arc<Host>, id: &str) -> Value {
+    let listener = server::listen("127.0.0.1:0".parse().unwrap());
+    let listener = listener.await.unwrap();
+    let url = format!(
+        "http://{}{}",
+        listener.local_addr().unwrap(),
+        server::EXPORTS
+    );
+    tokio::spawn(server::serve(listener, host.clone()));
+    let http = Http {
+        client: reqwest::Client::new(),
+        url: url.parse().unwrap(),
+    };
+    let client = Stateless::new(http, "test");
+    within("the task to end", async {
+        loop {
+            let task = client.request("tasks/get", json!({"taskId": id})).await;
+            let task = task.unwrap();
+            if task["status"] != "working" {
+                return task;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+}
+
+#[tokio::test]
+async fn test_a_task_goes_on_after_a_restart_and_any_server_knows_it() {
+    let disk = Disk::new().await;
+    let (host, provider) = disk.start([]).await;
+    let listener = server::listen("127.0.0.1:0".parse().unwrap());
+    let listener = listener.await.unwrap();
+    let url = format!(
+        "http://{}{}",
+        listener.local_addr().unwrap(),
+        server::EXPORTS
+    );
+    let serving = tokio::spawn(server::serve(listener, host.clone()));
+    let http = Http {
+        client: reqwest::Client::new(),
+        url: url.parse().unwrap(),
+    };
+    let call = json!({"name": "chat", "arguments": {"message": "hi"}});
+    let client = Stateless::new(http, "test");
+    let task = client.request("tools/call", call).await.unwrap();
+    let id = task["taskId"].as_str().unwrap();
+    asked(&provider, 1).await;
+    serving.abort();
+    assert!(host.shutdown(Duration::from_secs(10)).await);
+
+    let (host, provider) = disk.start([Message::assistant("hello")]).await;
+    assert_eq!(host.resume().await.unwrap(), ONE);
+    let (other, _) = disk.start_with("there", PATCHES, []).await;
+    provider.gate.add_permits(1);
+    for server in [&other, &host] {
+        let done = finished(server, id).await;
+        let result = &done["result"]["structuredContent"];
+        assert_eq!(result["output"], json!({"text": "hello"}), "{done}");
+        // It's kept a while, for a client to ask, and no longer.
+        assert!(done["ttlMs"].as_i64().unwrap() < 330_000, "{done}");
+    }
+}
+
 #[tokio::test]
 async fn test_a_client_cancels_a_call_on_another_server() {
     let disk = Disk::new().await;
@@ -893,6 +962,7 @@ async fn test_a_silent_servers_instances_are_taken_over() {
         owner: Identity::local().owner,
         created_at: chrono::Utc::now(),
         expires_at: None,
+        single: false,
         running: 0,
         closing: None,
     };

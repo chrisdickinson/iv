@@ -226,10 +226,17 @@ impl App {
         };
         let title = self
             .session
-            .and_then(|id| self.sessions.iter().find(|session| session.id == id))
+            .and_then(|id| self.sessions.iter().find(|listed| listed.session.id == id))
             .map_or_else(
                 || "new session".to_owned(),
-                |session| session.title.replace(['\n', '\r'], " ").trim().to_owned(),
+                |listed| {
+                    listed
+                        .session
+                        .title
+                        .replace(['\n', '\r'], " ")
+                        .trim()
+                        .to_owned()
+                },
             );
         let max = usize::from(area.width / 2).saturating_sub(6);
         let title = truncate(&title, max);

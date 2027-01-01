@@ -7,22 +7,22 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use indexmap::IndexMap;
-use iv_tests::ScriptedProvider;
+use iv_tests::{ScriptedProvider, relay};
+use ivagent::mcp::stateless::{Http, Message as StatelessMessage, Stateless};
 use ivagent::mcp::{self, McpServer, Transport};
 use ivagent::server::protocol::{
     AttachInstance, Attached, CallInfo, CancelCall, CloseInstance, Closed, CreateInstance,
-    CreateSession, Hello, InstanceRef, Lifetime, ListInstances, ListSessions, Notice,
-    ReadConversation, ReadSession, ResumeInstance, SayToCall, StartCall,
+    CreateSession, InstanceRef, Lifetime, ListInstances, ListSessions, Notice, ReadConversation,
+    ReadSession, ResumeInstance, SayToCall, SessionRef, StartCall,
 };
 use ivagent::server::{self, Client, Host, Identity, MemoryWork, Notices, Options};
 use ivagent::{
     Capability, Connection, Deployment, MemoryStore, ProviderBinding, ProviderPath, REPLY,
     Registry, START, Scope, Services, Side,
 };
-use ivcore::{CallOutcome, SessionId};
+use ivcore::CallOutcome;
 use ivllm::{Delta, Deltas, Message, Part, Provider, ProviderError, Request, Response, ToolCall};
 use serde_json::{Value, json};
-use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, broadcast};
 
 const PATCHES: &str = r#"
@@ -183,7 +183,7 @@ async fn create(client: &Client, lifetime: Lifetime) -> InstanceRef {
     created.info.instance
 }
 
-fn start(instance: &InstanceRef, session: Option<SessionId>) -> StartCall {
+fn start(instance: &InstanceRef, session: Option<SessionRef>) -> StartCall {
     StartCall {
         instance: instance.clone(),
         side: Side::Image,
@@ -305,8 +305,11 @@ async fn test_owners_see_nothing_of_each_other() {
         profile: "chat".to_owned(),
         title: "secret".to_owned(),
     };
-    let session = ada.request(session).await.unwrap().id;
-    let root = ada.request(start(&instance, Some(session))).await.unwrap();
+    let session = ada.request(session).await.unwrap().signed;
+    let root = ada
+        .request(start(&instance, Some(session.clone())))
+        .await
+        .unwrap();
     let conversation = next(&mut hers, |notice| match notice {
         Notice::Message { conversation, .. } => Some(conversation),
         _ => None,
@@ -335,7 +338,10 @@ async fn test_owners_see_nothing_of_each_other() {
     refused(bo.request(say).await, "instance");
     let close = CloseInstance { instance: there() };
     refused(bo.request(close).await, "instance");
-    refused(bo.request(ReadSession { session }).await, "session");
+    let read = ReadSession {
+        session: session.clone(),
+    };
+    refused(bo.request(read).await, "session");
     // Naming another's call, session or conversation in one's own instance.
     let cancel = CancelCall {
         instance: own.clone(),
@@ -576,18 +582,46 @@ async fn test_shutting_down_cancels_whats_running() {
     assert_eq!(next(&mut notices, ended).await, CallOutcome::Cancelled);
 }
 
-// MARK: WebSockets
+#[tokio::test]
+async fn test_a_call_is_only_in_the_session_its_given() {
+    let replies = ["one", "two"].map(Message::assistant);
+    let (host, provider) = host(HOUR, replies);
+    let (client, mut notices) = host.connect(Identity::local(), "test").await.unwrap();
+    let instance = create(&client, Lifetime::Connection).await;
+    provider.gate.add_permits(2);
+    client.request(start(&instance, None)).await.unwrap();
+    next(&mut notices, ended).await;
+    assert_eq!(client.request(ListSessions {}).await.unwrap(), []);
+
+    // One that another profile began.
+    let session = CreateSession {
+        profile: "echo".to_owned(),
+        title: "hi".to_owned(),
+    };
+    let session = client.request(session).await.unwrap().signed;
+    let call = start(&instance, Some(session.clone()));
+    client.request(call).await.unwrap();
+    next(&mut notices, ended).await;
+    let entries = client.request(ReadSession { session }).await.unwrap();
+    assert!(!entries.is_empty());
+}
+
+// MARK: HTTP
+
+/// Serves `host`, returning where.
+async fn listen(host: Arc<Host>) -> std::net::SocketAddr {
+    let listener = server::listen("127.0.0.1:0".parse().unwrap());
+    let listener = listener.await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(server::serve(listener, host));
+    address
+}
 
 #[tokio::test]
-async fn test_a_client_calls_over_a_websocket() {
+async fn test_a_client_calls_over_http() {
     let (host, provider) = host(HOUR, [Message::assistant("hello")]);
-    let listener = server::listen("127.0.0.1:0".parse().unwrap())
-        .await
-        .unwrap();
-    let address = listener.local_addr().unwrap();
-    tokio::spawn(server::serve(listener, host.clone()));
-    let link = server::dial(&format!("ws://{address}")).await.unwrap();
-    let (client, mut notices) = Client::connect(link, "test").await.unwrap();
+    let url = format!("http://{}", listen(host.clone()).await);
+    let (client, mut notices) = server::dial(&url, "test").await.unwrap();
     let instance = create(&client, Lifetime::Connection).await;
     client.request(start(&instance, None)).await.unwrap();
     provider.gate.add_permits(1);
@@ -597,39 +631,15 @@ async fn test_a_client_calls_over_a_websocket() {
     let (other, _notices) = host.connect(Identity::local(), "test").await.unwrap();
     assert_eq!(other.request(ListInstances {}).await.unwrap().len(), 1);
     drop((client, notices));
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !other.request(ListInstances {}).await.unwrap().is_empty() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("the instance closes");
-}
-
-/// Passes one connection on to `to`, until it's aborted: then both ends see
-/// it fail, with no goodbye.
-async fn relay(to: std::net::SocketAddr) -> (String, tokio::task::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("ws://{}", listener.local_addr().unwrap());
-    let relaying = tokio::spawn(async move {
-        let (mut near, _) = listener.accept().await.unwrap();
-        let mut far = TcpStream::connect(to).await.unwrap();
-        let _ = tokio::io::copy_bidirectional(&mut near, &mut far).await;
-    });
-    (url, relaying)
+    until_no_instances(&other).await;
 }
 
 #[tokio::test]
 async fn test_a_dropped_connection_leaves_time_to_resume() {
     let (host, provider) = host(HOUR, [Message::assistant("still here")]);
-    let listener = server::listen("127.0.0.1:0".parse().unwrap())
-        .await
-        .unwrap();
-    let address = listener.local_addr().unwrap();
-    tokio::spawn(server::serve(listener, host.clone()));
-    let (url, relaying) = relay(address).await;
-    let link = server::dial(&url).await.unwrap();
-    let (client, mut notices) = Client::connect(link, "test").await.unwrap();
+    let (address, relaying) = relay(listen(host.clone()).await).await;
+    let url = format!("http://{address}");
+    let (client, mut notices) = server::dial(&url, "test").await.unwrap();
     let resumed = create(&client, Lifetime::Connection).await;
     let left = create(&client, Lifetime::Connection).await;
     let root = client.request(start(&resumed, None)).await.unwrap();
@@ -657,53 +667,11 @@ async fn test_a_dropped_connection_leaves_time_to_resume() {
     assert_eq!(next(&mut notices, ended).await, replied("still here"));
 }
 
-#[tokio::test]
-async fn test_web_pages_cant_connect() {
-    let (host, _provider) = host(HOUR, []);
-    let listener = server::listen("127.0.0.1:0".parse().unwrap())
-        .await
-        .unwrap();
-    let url = format!("http://{}{}", listener.local_addr().unwrap(), server::PATH);
-    tokio::spawn(server::serve(listener, host));
-    let request = || {
-        reqwest::Client::new()
-            .get(&url)
-            .header("connection", "upgrade")
-            .header("upgrade", "websocket")
-            .header("sec-websocket-version", "13")
-            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
-    };
-    let status = async |request: reqwest::RequestBuilder| request.send().await.unwrap().status();
-    assert_eq!(status(request()).await, 101);
-    let page = request().header("origin", "https://example.com");
-    assert_eq!(status(page).await, 403);
-    // One whose own domain resolves to this machine.
-    let rebound = request().header("host", "example.com");
-    assert_eq!(status(rebound).await, 403);
-}
-
-#[tokio::test]
-async fn test_a_client_of_another_version_is_refused() {
-    let (host, _provider) = host(HOUR, []);
-    let (client, _notices) = host.connect(Identity::local(), "test").await.unwrap();
-    let hello = Hello {
-        version: server::protocol::VERSION + 1,
-        client: "newer".to_owned(),
-    };
-    let error = client.request(hello).await.unwrap_err();
-    assert!(error.to_string().contains("version"), "{error}");
-}
-
 // MARK: MCP
 
-/// Serves `host`, returning where MCP is.
+/// Serves `host`, returning where its exports are.
 async fn serve_mcp(host: Arc<Host>) -> String {
-    let listener = server::listen("127.0.0.1:0".parse().unwrap())
-        .await
-        .unwrap();
-    let address = listener.local_addr().unwrap();
-    tokio::spawn(server::serve(listener, host));
-    format!("http://{address}{}", mcp::server::PATH)
+    format!("http://{}{}", listen(host).await, server::EXPORTS)
 }
 
 /// Returns a request in [`mcp::server::STATELESS_VERSION`], as it asks for one.
@@ -852,10 +820,15 @@ async fn test_an_mcp_call_continues_the_session_it_names() {
     assert_ne!(third["session_id"], session);
 
     let sessions = watching.request(ListSessions {}).await.unwrap();
-    let titles: Vec<_> = sessions.iter().map(|s| s.title.as_str()).collect();
+    let titles: Vec<_> = sessions.iter().map(|s| s.session.title.as_str()).collect();
     assert_eq!(titles, ["third", "first"]);
-    let id = sessions[1].id;
-    let said = watching.request(ReadSession { session: id }).await.unwrap();
+    let id = sessions[1].session.id;
+    let said = watching
+        .request(ReadSession {
+            session: sessions[1].signed.clone(),
+        })
+        .await
+        .unwrap();
     assert!(said.iter().all(|e| e.conversation == said[0].conversation));
     let said: Vec<_> = said
         .iter()
@@ -869,7 +842,7 @@ async fn test_an_mcp_call_continues_the_session_it_names() {
     assert_eq!(said, ["first", "one", "second", "two"]);
 
     // Knowing which session it is doesn't do: only an id that was given does.
-    let other = sessions[0].id.to_string();
+    let other = sessions[0].session.id.to_string();
     let forged = session.replace(&id.to_string(), &other);
     for session in [&id.to_string(), &forged, "", "nonsense"] {
         let error = refused(session).await;
@@ -1006,14 +979,220 @@ async fn test_mcp_requests_that_say_their_version_are_held_to_it() {
 }
 
 #[tokio::test]
-async fn test_web_pages_cant_use_mcp() {
+async fn test_web_pages_cant_use_either_address() {
     let (host, _provider) = host(HOUR, []);
-    let url = serve_mcp(host).await;
-    let list = || stateless(&url, "tools/list", json!({}));
+    let address = listen(host).await;
     let status = async |request: reqwest::RequestBuilder| request.send().await.unwrap().status();
-    assert_eq!(status(list()).await, 200);
-    let page = list().header("origin", "https://example.com");
-    assert_eq!(status(page).await, 403);
-    let rebound = list().header("host", "example.com");
-    assert_eq!(status(rebound).await, 403);
+    for path in [server::EXPORTS, server::CONTROL] {
+        let url = format!("http://{address}{path}");
+        let list = || stateless(&url, "tools/list", json!({}));
+        assert_eq!(status(list()).await, 200);
+        let page = list().header("origin", "https://example.com");
+        assert_eq!(status(page).await, 403);
+        // One whose own domain resolves to this machine.
+        let rebound = list().header("host", "example.com");
+        assert_eq!(status(rebound).await, 403);
+    }
+}
+
+// MARK: Tasks
+
+/// Makes a request as a client named `test` that declares Tasks and Events.
+fn declaring(url: &str) -> Stateless {
+    let http = Http {
+        client: reqwest::Client::new(),
+        url: url.parse().unwrap(),
+    };
+    Stateless::new(http, "test")
+}
+
+/// Asks how a task is going until it isn't `working`.
+async fn finished(client: &Stateless, id: &str) -> Value {
+    let waiting = async {
+        loop {
+            let task = client.request("tasks/get", json!({"taskId": id})).await;
+            let task = task.unwrap();
+            if task["status"] != "working" {
+                return task;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let finished = tokio::time::timeout(Duration::from_secs(10), waiting).await;
+    finished.expect("the task ends")
+}
+
+#[tokio::test]
+async fn test_a_call_outlasts_the_connection_that_made_it_as_a_task() {
+    let replies = ["one", "two"].map(Message::assistant);
+    let (host, provider) = host(HOUR, replies);
+    let url = serve_mcp(host.clone()).await;
+    let call = json!({"name": "chat", "arguments": {"message": "hi"}});
+    let task = declaring(&url).request("tools/call", call).await.unwrap();
+    assert_eq!(
+        (&task["resultType"], &task["status"]),
+        (&json!("task"), &json!("working"))
+    );
+    let id = task["taskId"].as_str().unwrap();
+
+    // Another client, with nothing but the id.
+    let client = declaring(&url);
+    let working = client.request("tasks/get", json!({"taskId": id})).await;
+    let working = working.unwrap();
+    assert_eq!(working["resultType"], "complete");
+    assert_eq!(working["status"], "working");
+    provider.gate.add_permits(1);
+    let done = finished(&client, id).await;
+    assert_eq!(done["status"], "completed");
+    let result = &done["result"]["structuredContent"];
+    assert_eq!(result["output"], json!({"text": "one"}));
+    // It's kept for a while after the call, not until its limit.
+    let (before, after) = (
+        task["ttlMs"].as_i64().unwrap(),
+        done["ttlMs"].as_i64().unwrap(),
+    );
+    assert!(before > 3_500_000 && after <= 310_000, "{before} {after}");
+
+    let again = json!({"message": "more", "session_id": result["session_id"]});
+    let call = json!({"name": "chat", "arguments": again});
+    let task = client.request("tools/call", call).await.unwrap();
+    provider.gate.add_permits(1);
+    let done = finished(&client, task["taskId"].as_str().unwrap()).await;
+    assert_eq!(
+        done["result"]["structuredContent"]["session_id"],
+        result["session_id"]
+    );
+
+    // Arguments that don't fit leave nothing behind.
+    let (watching, _notices) = host.connect(Identity::local(), "test").await.unwrap();
+    let call = json!({"name": "chat", "arguments": {"text": "hi"}});
+    let result = client.request("tools/call", call).await.unwrap();
+    assert_eq!(
+        (&result["isError"], &result["taskId"]),
+        (&json!(true), &Value::Null)
+    );
+    assert_eq!(watching.request(ListInstances {}).await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn test_a_task_is_cancelled_by_its_owner_alone() {
+    let (host, _provider) = host(HOUR, []);
+    let url = serve_mcp(host.clone()).await;
+    let client = declaring(&url);
+    let call = json!({"name": "chat", "arguments": {"message": "hi"}});
+    let task = client.request("tools/call", call).await.unwrap();
+    let id = task["taskId"].as_str().unwrap();
+
+    let (instance, root) = id.rsplit_once('.').unwrap();
+    let cancel = CancelCall {
+        instance: instance.to_owned().into(),
+        root: root.parse().unwrap(),
+    };
+    let (bo, _notices) = host.connect(identity("bo", "bo"), "test").await.unwrap();
+    let error = bo.request(cancel).await.unwrap_err().to_string();
+    assert!(error.contains("no instance"), "{error}");
+
+    let params = json!({"taskId": id});
+    client
+        .request("tasks/cancel", params.clone())
+        .await
+        .unwrap();
+    assert_eq!(finished(&client, id).await["status"], "cancelled");
+    for id in ["nonsense", "no.task", &format!("{instance}.{instance}")] {
+        let error = client.request("tasks/get", json!({"taskId": id})).await;
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains("no task"), "{error}");
+    }
+
+    // A client that doesn't say it knows of tasks.
+    let response = stateless(&url, "tasks/get", params).header("mcp-name", id);
+    let response = response.send().await.unwrap();
+    assert_eq!(response.status(), 400);
+    let refused: Value = response.json().await.unwrap();
+    assert_eq!(refused["error"]["code"], -32021);
+    let required = &refused["error"]["data"]["requiredCapabilities"]["extensions"];
+    assert_eq!(*required, json!({mcp::server::TASKS: {}}));
+}
+
+// MARK: Controls
+
+#[tokio::test]
+async fn test_exports_and_controls_are_offered_apart() {
+    let (host, _provider) = host(HOUR, []);
+    let address = listen(host).await;
+    let names = async |path: &str| -> Vec<String> {
+        let client = declaring(&format!("http://{address}{path}"));
+        let listed = client.request("tools/list", json!({})).await.unwrap();
+        let tools = listed["tools"].as_array().unwrap().iter();
+        tools
+            .map(|tool| tool["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(
+        names(server::EXPORTS).await,
+        ["chat", "echo_once", "echo_again"]
+    );
+    let controls = names(server::CONTROL).await;
+    assert!(
+        controls.contains(&"instances.list".to_owned()),
+        "{controls:?}"
+    );
+    assert!(!controls.contains(&"chat".to_owned()), "{controls:?}");
+
+    let exports = declaring(&format!("http://{address}{}", server::EXPORTS));
+    let call = json!({"name": "instances.list", "arguments": {}});
+    let error = exports.request("tools/call", call).await.unwrap_err();
+    assert!(error.to_string().contains("no tool"), "{error}");
+    let subscribe = json!({"name": "instance", "arguments": {"instance": "any"}});
+    let error = exports
+        .request("events/stream", subscribe)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("isn't supported"), "{error}");
+}
+
+#[tokio::test]
+async fn test_an_instances_events_end_with_it() {
+    let (host, _provider) = host(HOUR, []);
+    let control = format!("http://{}{}", listen(host.clone()).await, server::CONTROL);
+    let client = declaring(&control);
+    let (watching, _notices) = host.connect(Identity::local(), "test").await.unwrap();
+    let instance = create(&watching, Lifetime::Detached { seconds: None }).await;
+
+    let subscribe = json!({"name": "instance", "arguments": {"instance": instance}});
+    let mut events = client.open("events/stream", subscribe).await.unwrap();
+    let mut methods = Vec::new();
+    let close = CloseInstance {
+        instance: instance.clone(),
+    };
+    let mut close = Some(watching.request(close));
+    let answer = loop {
+        let message = tokio::time::timeout(Duration::from_secs(10), events.next());
+        match message.await.unwrap().unwrap().expect("an answer") {
+            StatelessMessage::Notification { method, params } => {
+                let id = &params["_meta"]["io.modelcontextprotocol/subscriptionId"];
+                assert!(id.is_u64(), "{params}");
+                if method == "notifications/events/active" {
+                    assert_eq!(
+                        (&params["cursor"], &params["truncated"]),
+                        (&Value::Null, &json!(false))
+                    );
+                }
+                let said = params["data"]["method"].as_str().unwrap_or(&method);
+                methods.push(said.to_owned());
+                if said == "iv/attached" {
+                    close.take().unwrap().await.unwrap();
+                }
+            }
+            StatelessMessage::Response(response) => break response.unwrap(),
+        }
+    };
+    assert_eq!(methods[..2], ["notifications/events/active", "iv/attached"]);
+    assert_eq!(methods.last().unwrap(), "iv/closed");
+    assert_eq!(answer["resultType"], "complete");
+    assert!(events.next().await.unwrap().is_none());
+
+    let missing = json!({"name": "instance", "arguments": {"instance": instance}});
+    let error = client.request("events/stream", missing).await.unwrap_err();
+    assert!(error.to_string().contains("no instance"), "{error}");
 }

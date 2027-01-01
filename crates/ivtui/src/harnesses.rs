@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use ivagent::MemoryStore;
 use ivagent::server::protocol::{AttachInstance, Attached, CreateInstance, Lifetime, Notice};
-use ivagent::server::{self, Client, Host, Identity};
+use ivagent::server::{self, Host, Identity};
 use ivconfig::{Config, RunnerConfig};
 use ivcore::RecordId;
 use ivsrv::Harness;
@@ -297,16 +297,7 @@ trigger slow {{
 #[tokio::test]
 async fn test_losing_the_server_leaves_the_tuis_own_triggers() {
     let (server_host, _) = connect("", true).await;
-    let (link, end) = server::pair();
-    let serving = tokio::spawn(server_host.clone().serve(Identity::local(), end));
-    let (client, notices) = Client::connect(link, "test").await.unwrap();
-    let lifetime = Lifetime::Connection;
-    let attached = client.request(CreateInstance { lifetime }).await.unwrap();
-    let server = Connected {
-        client,
-        notices,
-        attached,
-    };
+    let (server, serving) = dropping(&server_host).await;
     let (_own_host, own) = connect(&tidy("the TUI"), false).await;
     let (mut app, mut heard) = App::open(Options {
         server,
@@ -458,12 +449,25 @@ async fn test_a_reply_shows_as_its_written() {
 
 // MARK: Reconnecting
 
-/// A connection to `host` that drops when it's aborted: the host never learns
-/// that the client is gone.
+/// A connection to `host` that drops when what's returned with it is aborted.
 async fn dropping(host: &Arc<Host>) -> (Connected, tokio::task::JoinHandle<()>) {
-    let (link, end) = server::pair();
-    let serving = tokio::spawn(host.clone().serve(Identity::local(), end));
-    let (client, notices) = Client::connect(link, "test").await.unwrap();
+    let listener = server::listen("127.0.0.1:0".parse().unwrap());
+    let listener = listener.await.unwrap();
+    let to = listener.local_addr().unwrap();
+    tokio::spawn(server::serve(listener, host.clone()));
+    let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", relay.local_addr().unwrap());
+    let serving = tokio::spawn(async move {
+        let mut relays = tokio::task::JoinSet::new();
+        loop {
+            let (mut near, _) = relay.accept().await.unwrap();
+            relays.spawn(async move {
+                let mut far = TcpStream::connect(to).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut near, &mut far).await;
+            });
+        }
+    });
+    let (client, notices) = server::dial(&url, "test").await.unwrap();
     let lifetime = Lifetime::Connection;
     let attached = client.request(CreateInstance { lifetime }).await.unwrap();
     let connected = Connected {

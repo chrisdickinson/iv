@@ -13,6 +13,10 @@
 //! A call that asks for progress is told of it: over stdio, what its tool
 //! writes as it's written, so a job's output can be read before it ends; over
 //! HTTP, whatever the handler tells its [`Progress`].
+//!
+//! Over HTTP, a handler may also offer extensions of [`STATELESS_VERSION`]:
+//! [`TASKS`], so a call outlasts its request, and [`EVENTS`], which a client
+//! subscribes to.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -28,11 +32,14 @@ use axum::response::{IntoResponse, Json, Response};
 use axum::routing::post;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use futures::{StreamExt, stream};
+use chrono::Utc;
+use futures::stream::BoxStream;
+use futures::{Stream, StreamExt, stream};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::{AbortHandle, JoinSet};
+use uuid::Uuid;
 
 use crate::jobs::{self, Output};
 
@@ -47,6 +54,15 @@ pub const PATH: &str = "/mcp";
 /// How often a call still running sends a comment, so nothing between the
 /// client and here takes a long build for an idle connection.
 const KEEP_ALIVE: Duration = Duration::from_secs(15);
+
+/// The extension by which a call can outlast the request that made it.
+pub const TASKS: &str = "io.modelcontextprotocol/tasks";
+
+/// The extension by which a client is told of things as they happen.
+pub const EVENTS: &str = "io.modelcontextprotocol/events";
+
+/// Which `events/stream` request a notification answers, in its `_meta`.
+const SUBSCRIPTION: &str = "io.modelcontextprotocol/subscriptionId";
 
 /// The largest request: `write_file` takes a whole file.
 pub(crate) const BODY_LIMIT: usize = 64 * 1024 * 1024;
@@ -75,6 +91,35 @@ pub trait Handler: Send + Sync {
     async fn call_telling(&self, params: Value, _progress: Progress) -> anyhow::Result<Value> {
         self.call(params).await
     }
+
+    /// Returns the extensions it offers over HTTP, by name, each with its
+    /// settings.
+    fn extensions(&self) -> Value {
+        json!({})
+    }
+
+    /// Answers a request of one of its extensions, except `events/stream`.
+    async fn extended(&self, method: &str, _params: Value) -> anyhow::Result<Value> {
+        Err(unsupported(method).into())
+    }
+
+    /// Answers `events/stream` with what happens from now on. The client is
+    /// told that the subscription is over once that ends. It's dropped when the
+    /// client hangs up.
+    async fn subscribe(&self, _params: Value) -> anyhow::Result<BoxStream<'static, Occurrence>> {
+        Err(unsupported("events/stream").into())
+    }
+}
+
+/// Something that happened, of the event type a client subscribed to.
+#[derive(Clone, Debug)]
+pub struct Occurrence {
+    pub name: &'static str,
+    pub data: Value,
+}
+
+fn unsupported(method: &str) -> RpcError {
+    RpcError::new(-32601, format!("`{method}` isn't supported"))
 }
 
 /// Tells a client how its call is going, until the call is answered.
@@ -126,6 +171,25 @@ pub fn meta(params: &Value) -> Map<String, Value> {
         .unwrap_or_default()
 }
 
+/// Returns whether a request's client understands `extension`, which it says
+/// with each request.
+pub fn declares(params: &Value, extension: &str) -> bool {
+    let capabilities = params
+        .get("_meta")
+        .and_then(|meta| meta.get(Era::CAPABILITIES));
+    capabilities
+        .and_then(|capabilities| capabilities.get("extensions")?.get(extension))
+        .is_some()
+}
+
+/// Returns the error for a request that can't be answered unless its client
+/// understands `extension`.
+pub fn undeclared(extension: &str) -> RpcError {
+    let message = format!("the client has to declare `{extension}` for this");
+    let required = json!({"requiredCapabilities": {"extensions": {extension: {}}}});
+    RpcError::new(-32021, message).with(required)
+}
+
 /// Answers request `id`.
 async fn respond(handler: &dyn Handler, id: Value, method: &str, params: Value) -> Value {
     response(id, result(handler, method, params, None).await)
@@ -152,27 +216,32 @@ async fn result(
             Some(progress) => handler.call_telling(params, progress).await,
             None => handler.call(params).await,
         },
-        _ => Err(RpcError {
-            code: -32601,
-            message: format!("`{method}` isn't supported"),
-        }
-        .into()),
+        _ => Err(unsupported(method).into()),
     };
-    // One passed on from another server keeps its code.
-    result.map_err(|error| match error.downcast::<RpcError>() {
-        Ok(error) => error,
-        Err(error) => RpcError {
-            code: -32603,
-            message: format!("{error:#}"),
-        },
-    })
+    result.map_err(refusal)
+}
+
+/// Returns why a request failed. An error passed on from another server keeps
+/// its code.
+fn refusal(error: anyhow::Error) -> RpcError {
+    error
+        .downcast::<RpcError>()
+        .unwrap_or_else(|error| RpcError::new(-32603, format!("{error:#}")))
 }
 
 fn response(id: Value, result: Result<Value, RpcError>) -> Value {
     match result {
         Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
-        Err(RpcError { code, message }) => {
-            json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+        Err(RpcError {
+            code,
+            message,
+            data,
+        }) => {
+            let mut error = json!({"code": code, "message": message});
+            if let Some(data) = data {
+                error["data"] = data;
+            }
+            json!({"jsonrpc": "2.0", "id": id, "error": error})
         }
     }
 }
@@ -331,14 +400,28 @@ pub(crate) async fn answer(
     };
     let era = match Era::of(headers, &method, &params) {
         Ok(era) => era,
-        Err(refusal) => return refusal.respond(id),
+        Err(refusal) => {
+            let refusal = response(id, Err(refusal));
+            return (StatusCode::BAD_REQUEST, Json(refusal)).into_response();
+        }
     };
+    if era == Era::Stateless && method == "events/stream" {
+        return match handler.subscribe(params).await {
+            Ok(events) => sent(told(
+                era.mark(handler.as_ref(), &method, json!({})),
+                id,
+                events,
+            )),
+            Err(error) => Json(response(id, Err(refusal(error)))).into_response(),
+        };
+    }
     if method != "tools/call" {
         let result = era.result(handler.as_ref(), &method, params).await;
         // A client of the other version takes any other status than success
         // for the server's not being there.
         let status = match (era, &result) {
             (Era::Stateless, Err(RpcError { code: -32601, .. })) => StatusCode::NOT_FOUND,
+            (Era::Stateless, Err(RpcError { code: -32021, .. })) => StatusCode::BAD_REQUEST,
             _ => StatusCode::OK,
         };
         return (status, Json(response(id, result))).into_response();
@@ -358,58 +441,81 @@ pub(crate) async fn answer(
         let result = result.map(|result| era.mark(handler.as_ref(), &method, result));
         let _ = sender.send(response(id, result));
     });
-    let events = stream::select(
+    let messages = stream::select(
         stream::poll_fn(move |cx| told.poll_recv(cx)).map(Some),
         call.map(|()| None),
-    )
-    .filter_map(async |message| message)
-    .map(|message| Ok::<_, Infallible>(Event::default().data(message.to_string())));
+    );
+    sent(messages.filter_map(async |message| message))
+}
+
+/// Returns a response that's a stream of `messages`.
+fn sent(messages: impl Stream<Item = Value> + Send + 'static) -> Response {
+    let events =
+        messages.map(|message| Ok::<_, Infallible>(Event::default().data(message.to_string())));
     let events = Sse::new(events).keep_alive(KeepAlive::new().interval(KEEP_ALIVE));
     // Keeps a proxy from holding events back.
     ([("x-accel-buffering", "no")], events).into_response()
 }
 
+/// Returns what a client that subscribed to `events` with request `id` is told:
+/// that it's subscribed, then each as it happens, with a heartbeat whenever
+/// it's been quiet, and `done` once there are no more.
+fn told(
+    done: Value,
+    id: Value,
+    events: BoxStream<'static, Occurrence>,
+) -> impl Stream<Item = Value> {
+    let notify = |kind: &str, id: &Value, mut params: Value| {
+        params["_meta"] = json!({SUBSCRIPTION: id});
+        let method = format!("notifications/events/{kind}");
+        json!({"jsonrpc": "2.0", "method": method, "params": params})
+    };
+    // There's no going back to what was missed, so nothing has a cursor.
+    let granted = u64::try_from(KEEP_ALIVE.as_millis()).unwrap_or(u64::MAX);
+    let active = json!({"cursor": null, "truncated": false, "heartbeatMs": granted});
+    let active = notify("active", &id, active);
+    let rest = stream::unfold(Some((events, id, done)), move |state| async move {
+        let (mut events, id, mut done) = state?;
+        let message = match tokio::time::timeout(KEEP_ALIVE, events.next()).await {
+            Ok(Some(Occurrence { name, data })) => {
+                let event = json!({
+                    "eventId": Uuid::now_v7(),
+                    "name": name,
+                    "timestamp": Utc::now(),
+                    "data": data,
+                    "cursor": null,
+                });
+                notify("event", &id, event)
+            }
+            Ok(None) => {
+                done["_meta"][SUBSCRIPTION] = id.clone();
+                return Some((response(id, Ok(done)), None));
+            }
+            Err(_) => notify("heartbeat", &id, json!({"cursor": null})),
+        };
+        Some((message, Some((events, id, done))))
+    });
+    stream::once(async { active }).chain(rest)
+}
+
 /// Which version of the protocol a request over HTTP is in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Era {
+pub(super) enum Era {
     /// [`PROTOCOL_VERSION`], or whatever a client asked for in `initialize`.
     Initialized,
     /// [`STATELESS_VERSION`].
     Stateless,
 }
 
-/// Why a request that says its version is refused.
-struct Refusal {
-    error: RpcError,
-    data: Option<Value>,
-}
-
-impl Refusal {
-    fn new(code: i64, message: impl Into<String>) -> Self {
-        let message = message.into();
-        Self {
-            error: RpcError { code, message },
-            data: None,
-        }
-    }
-
-    fn respond(self, id: Value) -> Response {
-        let mut response = response(id, Err(self.error));
-        if let Some(data) = self.data {
-            response["error"]["data"] = data;
-        }
-        (StatusCode::BAD_REQUEST, Json(response)).into_response()
-    }
-}
-
 impl Era {
-    const VERSION: &str = "io.modelcontextprotocol/protocolVersion";
-    const CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
+    pub(super) const VERSION: &str = "io.modelcontextprotocol/protocolVersion";
+    pub(super) const CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
+    pub(super) const CLIENT: &str = "io.modelcontextprotocol/clientInfo";
     const SERVER: &str = "io.modelcontextprotocol/serverInfo";
 
     /// Says which version a request is in, refusing one that says its version
     /// but isn't what that version asks for.
-    fn of(headers: &HeaderMap, method: &str, params: &Value) -> Result<Self, Refusal> {
+    fn of(headers: &HeaderMap, method: &str, params: &Value) -> Result<Self, RpcError> {
         let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
         let in_header = header("mcp-protocol-version");
         let meta = |key: &str| params.get("_meta").and_then(|meta| meta.get(key));
@@ -425,27 +531,26 @@ impl Era {
             let or_none = |value: Option<&str>| value.unwrap_or("nothing").to_owned();
             let (header, body) = (or_none(header), or_none(body));
             let message = format!("header `{name}` says `{header}`, and the body `{body}`");
-            Err(Refusal::new(-32020, message))
+            Err(RpcError::new(-32020, message))
         };
         agrees("MCP-Protocol-Version", in_header, version)?;
         if version != Some(STATELESS_VERSION) {
-            return Err(Refusal {
-                data: Some(json!({
-                    "supported": [STATELESS_VERSION, PROTOCOL_VERSION],
-                    "requested": version,
-                })),
-                ..Refusal::new(-32022, "the server doesn't speak that version")
+            let versions = json!({
+                "supported": [STATELESS_VERSION, PROTOCOL_VERSION],
+                "requested": version,
             });
+            let message = "the server doesn't speak that version";
+            return Err(RpcError::new(-32022, message).with(versions));
         }
         agrees("Mcp-Method", header("mcp-method"), Some(method))?;
-        if method == "tools/call" {
+        if let Some(key) = named_by(method) {
             let name = header("mcp-name").map(decode);
-            let called = params.get("name").and_then(Value::as_str);
-            agrees("Mcp-Name", name.as_deref(), called)?;
+            let named = params.get(key).and_then(Value::as_str);
+            agrees("Mcp-Name", name.as_deref(), named)?;
         }
         if !meta(Self::CAPABILITIES).is_some_and(Value::is_object) {
             let message = format!("the request's `_meta` has no `{}`", Self::CAPABILITIES);
-            return Err(Refusal::new(-32602, message));
+            return Err(RpcError::new(-32602, message));
         }
         Ok(Self::Stateless)
     }
@@ -466,14 +571,15 @@ impl Era {
                 result(handler, "initialize", params, None).await?;
                 json!({
                     "supportedVersions": [STATELESS_VERSION, PROTOCOL_VERSION],
-                    "capabilities": {"tools": {}},
+                    "capabilities": {"tools": {}, "extensions": handler.extensions()},
                 })
             }
             _ => {
-                return Err(RpcError {
-                    code: -32601,
-                    message: format!("`{method}` isn't supported"),
-                });
+                if method.starts_with("tasks/") && !declares(&params, TASKS) {
+                    return Err(undeclared(TASKS));
+                }
+                let result = handler.extended(method, params).await;
+                result.map_err(refusal)?
             }
         };
         Ok(self.mark(handler, method, result))
@@ -484,9 +590,11 @@ impl Era {
         if self == Self::Initialized {
             return result;
         }
-        result["resultType"] = json!("complete");
+        if result.get("resultType").is_none() {
+            result["resultType"] = json!("complete");
+        }
         result["_meta"][Self::SERVER] = server_info(handler);
-        if method != "tools/call" {
+        if matches!(method, "tools/list" | "server/discover") {
             // It may be another image the next time the server starts.
             result["ttlMs"] = json!(0);
             result["cacheScope"] = json!("private");
@@ -497,6 +605,24 @@ impl Era {
 
 fn server_info(handler: &dyn Handler) -> Value {
     json!({"name": handler.name(), "version": env!("CARGO_PKG_VERSION")})
+}
+
+/// The param that a request's `Mcp-Name` header repeats, if it has to have one.
+pub(super) fn named_by(method: &str) -> Option<&'static str> {
+    match method {
+        "tools/call" | "events/stream" => Some("name"),
+        "tasks/get" | "tasks/update" | "tasks/cancel" => Some("taskId"),
+        _ => None,
+    }
+}
+
+/// Writes a header's value, in base64 if it wouldn't do as it is.
+pub(super) fn encode(value: &str) -> String {
+    let plain = value.bytes().all(|byte| (b' '..=b'~').contains(&byte));
+    if plain && value.trim() == value && !value.starts_with("=?base64?") {
+        return value.to_owned();
+    }
+    format!("=?base64?{}?=", STANDARD.encode(value))
 }
 
 /// Reads a header's value, which is in base64 if it wouldn't do as it is.

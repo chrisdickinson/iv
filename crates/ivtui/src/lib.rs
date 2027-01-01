@@ -19,10 +19,10 @@ use futures::future::BoxFuture;
 use indexmap::IndexMap;
 use ivagent::server::protocol::{
     Attached, CancelCall, CreateSession, InstanceRef, ListSessions, Notice, Profile,
-    ReadConversation, ReadSession, SayToCall, StartCall, Welcome,
+    ReadConversation, ReadSession, SayToCall, SessionInfo, SessionRef, StartCall, Welcome,
 };
 use ivagent::server::{Client, Notices};
-use ivagent::{Delivery, IMAGES, Key, Keys, REPLY, Registry, Session, Side, Trigger};
+use ivagent::{Delivery, IMAGES, Key, Keys, REPLY, Registry, Side, Trigger};
 use ivcore::{CallOutcome, NodeId, RecordId, RecordState, RecordView, SessionId, TreeSnapshot};
 use ivllm::{ConversationId, Image, Message};
 use ratatui::DefaultTerminal;
@@ -222,7 +222,7 @@ struct App {
     /// The patch new sessions start with; the sessions list names others.
     default_patch: String,
     patch: String,
-    sessions: Vec<Session>,
+    sessions: Vec<SessionInfo>,
     /// Zero selects a new, unsaved session; `n` selects `sessions[n - 1]`.
     selected: usize,
     session: Option<SessionId>,
@@ -849,7 +849,7 @@ impl App {
         self.sessions = self.server.client.request(ListSessions {}).await?;
         if let Some(session) = self.session {
             let mut sessions = self.sessions.iter();
-            let Some(index) = sessions.position(|candidate| candidate.id == session) else {
+            let Some(index) = sessions.position(|candidate| candidate.session.id == session) else {
                 // Its messages stay up, though no agent has them any more.
                 self.session = None;
                 self.selected = 0;
@@ -1089,7 +1089,7 @@ impl App {
         let sessions = &self.sessions;
         let last = attached.calls.iter().rev().find_map(|call| {
             let id = call.session?;
-            let index = sessions.iter().position(|session| session.id == id)?;
+            let index = sessions.iter().position(|listed| listed.session.id == id)?;
             Some((call, index))
         });
         if let Some((call, index)) = last {
@@ -1111,10 +1111,10 @@ impl App {
             .and_then(|index| self.sessions.get(index))
         {
             None => self.session = None,
-            Some(session) => {
-                self.session = Some(session.id);
-                if self.patches.contains_key(&session.agent) {
-                    self.patch = session.agent.clone();
+            Some(listed) => {
+                self.session = Some(listed.session.id);
+                if self.patches.contains_key(&listed.session.agent) {
+                    self.patch = listed.session.agent.clone();
                 }
             }
         }
@@ -1135,13 +1135,23 @@ impl App {
         Ok(())
     }
 
+    /// Returns what the server calls `session`, one of those it listed.
+    fn signed(&self, session: SessionId) -> anyhow::Result<SessionRef> {
+        let mut sessions = self.sessions.iter();
+        let listed = sessions.find(|listed| listed.session.id == session);
+        let listed = listed.context("the harness no longer has this session")?;
+        Ok(listed.signed.clone())
+    }
+
     async fn reload(&mut self) -> anyhow::Result<()> {
         let items = match self.session {
             None => Vec::new(),
             Some(session) => self
                 .server
                 .client
-                .request(ReadSession { session })
+                .request(ReadSession {
+                    session: self.signed(session)?,
+                })
                 .await?
                 .into_iter()
                 .map(|entry| Item::Message {
@@ -1298,12 +1308,12 @@ impl App {
                     profile: self.patch.clone(),
                     title,
                 };
-                let session = self.server.client.request(create).await?.id;
+                let session = self.server.client.request(create).await?.session.id;
                 self.sessions = self.server.client.request(ListSessions {}).await?;
                 self.selected = self
                     .sessions
                     .iter()
-                    .position(|candidate| candidate.id == session)
+                    .position(|candidate| candidate.session.id == session)
                     .map_or(0, |index| index + 1);
                 self.session = Some(session);
                 session
@@ -1315,7 +1325,7 @@ impl App {
             profile: self.patch.clone(),
             hook,
             input: input(message, images),
-            session: Some(session),
+            session: Some(self.signed(session)?),
             caller: Some("tui".to_owned()),
         };
         let root = self.server.client.request(call).await?;
@@ -1453,7 +1463,8 @@ impl App {
             pinned: true,
         };
         std::iter::once(new)
-            .chain(self.sessions.iter().enumerate().map(|(index, session)| {
+            .chain(self.sessions.iter().enumerate().map(|(index, listed)| {
+                let session = &listed.session;
                 let mut left = vec![Span::raw(session.title.replace(['\n', '\r'], " "))];
                 if session.agent != self.default_patch {
                     left.push(Span::raw(format!(" · {}", session.agent)).dark_gray());
