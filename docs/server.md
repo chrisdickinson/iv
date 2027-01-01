@@ -98,7 +98,11 @@ ivsrv serve --pool iv --listen 127.0.0.1:4101
   don't move.
 - A server that was silent for that long, say because its machine slept, can
   store nothing more once the others have given up on it. It exits with an
-  error.
+  error, so run servers under something that restarts them.
+- If no server can reach the database, nothing moves, then or once it's back: a
+  server only gives up on another while its own heartbeat gets through.
+- Nothing limits how many instances one server takes. Leave each enough room for
+  the others' share, or a crash under load may overload the next.
 - They should run the same image. A server with another can take over an
   instance, but not go on with the calls running in it. The pool prefers one
   with the same image if there is any.

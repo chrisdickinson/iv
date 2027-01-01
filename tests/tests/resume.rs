@@ -926,3 +926,32 @@ async fn test_a_silent_servers_instances_are_taken_over() {
     let error = tree.apply(&[]).await.unwrap_err();
     assert!(error.is::<Lost>(), "{error:#}");
 }
+
+#[tokio::test]
+async fn test_servers_take_over_after_an_outage() {
+    let disk = Disk::new().await;
+    let Shared::Postgres(database) = &disk.work else {
+        return;
+    };
+    let (host, _) = disk.start([]).await;
+    let (silent, tree, _) = disk.join("silent", String::new()).await;
+    let name = &database.name;
+    let allow = |allowed| format!("alter database {name} allow_connections {allowed}");
+    run(&database.from, allow(false)).await;
+    let cut =
+        format!("select pg_terminate_backend(pid) from pg_stat_activity where datname = '{name}'");
+    run(&database.from, cut).await;
+    // Long enough for what does the jobs to give up.
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    run(&database.from, allow(true)).await;
+    drop(silent);
+    let taken = tokio::time::timeout(Duration::from_secs(40), async {
+        while tree.apply(&[]).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    taken.await.expect("the silent server is removed");
+    let error = tree.apply(&[]).await.unwrap_err();
+    assert!(error.is::<Lost>(), "{error:#}");
+    assert!(host.shutdown(Duration::from_secs(10)).await);
+}
