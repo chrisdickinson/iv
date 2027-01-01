@@ -11,7 +11,7 @@ use ivcore::{Principal, RecordId, SessionId, SessionKey, TreeChange, TreeStore};
 use ivllm::{ConversationId, ConversationStatus, Message};
 use serde_json::json;
 use sqlx::postgres::PgPoolOptions;
-use sqlx::{AssertSqlSafe, PgConnection, PgPool};
+use sqlx::{AssertSqlSafe, Executor, PgConnection, PgPool};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
@@ -34,6 +34,11 @@ pub struct PgStore {
 /// for itself to clean up after those that are gone.
 const PRESENCE: i64 = 0x6976_0001;
 
+/// How long a transaction may sit idle. A server that's frozen or cut off in
+/// the middle of one holds its row (see [`PgStore::begin`]), which would keep
+/// the others from taking over.
+const IDLE: &str = "set idle_in_transaction_session_timeout = '10s'";
+
 /// What [`PgStore::settle`] cleaned up.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Settled {
@@ -46,6 +51,9 @@ impl PgStore {
         let pool = PgPoolOptions::new()
             .max_connections(8)
             .acquire_timeout(std::time::Duration::from_secs(5))
+            .after_connect(|connection, _| {
+                Box::pin(async move { connection.execute(IDLE).await.map(drop) })
+            })
             .connect(url)
             .await?;
         Ok(Self {

@@ -30,10 +30,11 @@ use ivllm::{ConversationId, ConversationStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::types::Json;
-use sqlx::{AssertSqlSafe, PgConnection, Postgres, Transaction};
+use sqlx::{AssertSqlSafe, Connection, Executor, PgConnection, Postgres, Transaction};
+use tokio::sync::{Mutex, watch};
 use uuid::Uuid;
 
-use crate::PgStore;
+use crate::{IDLE, PgStore};
 
 /// How long a server is silent before the others suspect it's gone.
 const SILENCE: Duration = Duration::from_secs(6);
@@ -41,6 +42,9 @@ const SILENCE: Duration = Duration::from_secs(6);
 /// How long a server that's suspected has to be heard from. A machine that was
 /// asleep wakes with every server on it silent.
 const BENEFIT: Duration = Duration::from_secs(4);
+
+/// How long a heartbeat may take before it's tried again on a new connection.
+const PULSE: Duration = Duration::from_secs(4);
 
 /// How often a server looks for jobs that are due.
 const POLL: Duration = Duration::from_secs(1);
@@ -91,31 +95,11 @@ pub struct PgWork {
     store: PgStore,
     id: Uuid,
     place: Arc<Place>,
-    /// Stops doing jobs once it's dropped, or told to.
-    jobs: Arc<Jobs>,
-}
-
-#[derive(Default)]
-struct Jobs(std::sync::OnceLock<Arc<Worker>>);
-
-impl std::fmt::Debug for Jobs {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Jobs")
-    }
-}
-
-impl Jobs {
-    fn stop(&self) {
-        if let Some(worker) = self.0.get() {
-            worker.request_shutdown();
-        }
-    }
-}
-
-impl Drop for Jobs {
-    fn drop(&mut self) {
-        self.stop();
-    }
+    /// The heartbeat's own connection, so it doesn't wait for one behind
+    /// everything else the server stores.
+    pulse: Arc<Mutex<Option<PgConnection>>>,
+    /// Stops doing jobs once it's true, or dropped.
+    stopped: Arc<watch::Sender<bool>>,
 }
 
 // MARK: Jobs
@@ -536,7 +520,8 @@ impl PgStore {
             id,
             place: place.clone(),
         };
-        let worker = self.worker(doing).await.context("starting its jobs")?;
+        let worker = self.worker(doing.clone()).await;
+        let worker = worker.context("starting its jobs")?;
 
         let mut tx = self.pool.begin().await?;
         // This one has their address, so they're gone.
@@ -564,20 +549,49 @@ impl PgStore {
             "this process is a server already"
         );
 
-        let worker = Arc::new(worker);
-        let jobs = Jobs::default();
-        let _ = jobs.0.set(worker.clone());
-        tokio::spawn(async move {
-            if let Err(error) = worker.run().await {
-                tracing::error!("stopped doing jobs: {error}");
-            }
-        });
+        let stopped = watch::Sender::new(false);
+        tokio::spawn(self.clone().work(worker, doing, stopped.subscribe()));
         Ok(PgWork {
             store: self.clone(),
             id,
             place,
-            jobs: Arc::new(jobs),
+            pulse: Arc::default(),
+            stopped: Arc::new(stopped),
         })
+    }
+
+    /// Does jobs until it's `stopped`. A worker ends when it can't reach the
+    /// database, so this starts another once it can.
+    async fn work(self, worker: Worker, doing: Doing, mut stopped: watch::Receiver<bool>) {
+        let mut worker = Some(worker);
+        while !*stopped.borrow() && stopped.has_changed().is_ok() {
+            let current = match worker.take() {
+                Some(worker) => worker,
+                None => match self.worker(doing.clone()).await {
+                    Ok(worker) => {
+                        tracing::info!("doing jobs again");
+                        worker
+                    }
+                    Err(_) => {
+                        tokio::time::sleep(POLL).await;
+                        continue;
+                    }
+                },
+            };
+            let mut running = std::pin::pin!(current.run());
+            let ended = tokio::select! {
+                ended = &mut running => ended,
+                // Or dropped, which is an error.
+                () = async { drop(stopped.wait_for(|stopped| *stopped).await) } => {
+                    current.request_shutdown();
+                    running.await
+                }
+            };
+            if let Err(error) = ended {
+                tracing::warn!("couldn't go on doing jobs: {error}");
+                tokio::time::sleep(POLL).await;
+            }
+        }
     }
 
     /// Returns what does the jobs that are due. It polls for them: they're
@@ -604,7 +618,7 @@ impl PgStore {
             .define_job::<RemoveServer>()
             .init()
             .await?;
-        sqlx::Connection::close(alone).await?;
+        alone.close().await?;
         Ok(worker)
     }
 
@@ -684,22 +698,39 @@ impl WorkStore for PgWork {
     }
 
     async fn beat(&self) -> anyhow::Result<()> {
-        let mut tx = self.store.pool.begin().await?;
-        let there = sqlx::query("update servers set beat_at = now() where id = $1")
-            .bind(self.id)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-        if there == 0 {
-            return Err(Lost.into());
-        }
-        schedule_removal(&mut tx, self.id, SILENCE).await?;
-        tx.commit().await?;
+        let mut pulse = self.pulse.lock().await;
+        // Dropped unless it works, since it may be to a database that's gone.
+        let connection = pulse.take();
+        let beating = async {
+            let mut connection = match connection {
+                Some(connection) => connection,
+                None => {
+                    let options = self.store.pool.connect_options();
+                    let mut connection = PgConnection::connect_with(&options).await?;
+                    connection.execute(IDLE).await?;
+                    connection
+                }
+            };
+            let mut tx = connection.begin().await?;
+            let there = sqlx::query("update servers set beat_at = now() where id = $1")
+                .bind(self.id)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+            if there == 0 {
+                return Err(Lost.into());
+            }
+            schedule_removal(&mut tx, self.id, SILENCE).await?;
+            tx.commit().await?;
+            anyhow::Ok(connection)
+        };
+        let beaten = tokio::time::timeout(PULSE, beating).await;
+        *pulse = Some(beaten.context("the database is slow to answer")??);
         Ok(())
     }
 
     async fn leave(&self) -> anyhow::Result<()> {
-        self.jobs.stop();
+        self.stopped.send_replace(true);
         let mut tx = self.store.pool.begin().await?;
         let there: Option<Uuid> =
             sqlx::query_scalar("select id from servers where id = $1 for update")

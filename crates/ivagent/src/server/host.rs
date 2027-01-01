@@ -329,37 +329,34 @@ impl Host {
             }
         });
         tokio::spawn(Self::run(Arc::downgrade(&host), host.poke.clone()));
+        tokio::spawn(Self::beat(Arc::downgrade(&host)));
         host
     }
 
     /// Does what there is to do, for as long as there's a host.
     async fn run(host: Weak<Self>, poke: Arc<Notify>) {
         let start = tokio::time::Instant::now();
-        let mut beats = tokio::time::interval_at(start + BEAT, BEAT);
-        beats.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut claims = tokio::time::interval_at(start + BEAT, BEAT);
+        claims.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut ticks = tokio::time::interval(TICK);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut failing = false;
         loop {
-            let beat = tokio::select! {
-                _ = beats.tick() => true,
+            let claim = tokio::select! {
+                _ = claims.tick() => true,
                 _ = ticks.tick() => false,
                 () = poke.notified() => false,
             };
             let Some(host) = host.upgrade() else { return };
-            let done = if beat {
-                host.beat().await
+            let done = if claim {
+                host.resume().await.map(drop)
             } else {
                 host.work().await
             };
             match done {
                 Ok(()) => failing = false,
                 Err(error) if error.is::<Lost>() => {
-                    if !host.stopping.load(Ordering::SeqCst) {
-                        tracing::error!("{error}");
-                        host.suspend();
-                    }
-                    host.lost.send_replace(true);
+                    host.lose();
                     return;
                 }
                 // Said once, however long it goes on.
@@ -379,9 +376,27 @@ impl Host {
         let _ = self.lost.subscribe().wait_for(|lost| *lost).await;
     }
 
-    async fn beat(self: &Arc<Self>) -> anyhow::Result<()> {
-        self.options.work.beat().await?;
-        self.resume().await.map(drop)
+    /// Says it's running, for as long as there's a host. It does this apart
+    /// from its work, which may take longer than the others would wait.
+    async fn beat(host: Weak<Self>) {
+        loop {
+            tokio::time::sleep(BEAT).await;
+            let Some(host) = host.upgrade() else { return };
+            match host.options.work.beat().await {
+                Err(error) if error.is::<Lost>() => return host.lose(),
+                Err(error) => tracing::warn!("couldn't say it's running: {error:#}"),
+                Ok(()) => {}
+            }
+        }
+    }
+
+    /// Stops what it runs, as others have taken its place.
+    fn lose(&self) {
+        if !self.stopping.swap(true, Ordering::SeqCst) {
+            tracing::error!("{Lost}");
+            self.suspend();
+        }
+        self.lost.send_replace(true);
     }
 
     /// Does what clients have asked of the instances this harness runs.
