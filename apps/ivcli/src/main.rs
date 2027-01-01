@@ -173,7 +173,7 @@ async fn main() -> anyhow::Result<()> {
     if matches!(command, Command::Tui { server: None, .. }) && !cli.no_nvim {
         nvim::exec();
     }
-    let own = own::Source::new(cli.tui, &cli.source.deployed.runner);
+    let own = own::Source::new(cli.tui, &cli.source.deployed.runner, cli.source.memory);
     let command = match command {
         Command::Tui {
             profile,

@@ -11,8 +11,15 @@ use ivconfig::RunnerConfig;
 use ivsrv::{CLOSING, Harness, LIMIT};
 use ivtui::Connected;
 
+/// What to run.
+pub struct Source {
+    described: Described,
+    /// Whether it forgets what it did when it ends.
+    memory: bool,
+}
+
 /// Where it's described.
-pub enum Source {
+enum Described {
     /// Where the user said.
     Given(PathBuf),
     /// Beside the runner, if there.
@@ -21,11 +28,12 @@ pub enum Source {
 
 impl Source {
     /// Returns `given`, or else `tui.kdl` beside `runner`.
-    pub fn new(given: Option<PathBuf>, runner: &Path) -> Self {
-        match given {
-            Some(path) => Self::Given(path),
-            None => Self::Beside(runner.with_file_name("tui.kdl")),
-        }
+    pub fn new(given: Option<PathBuf>, runner: &Path, memory: bool) -> Self {
+        let described = match given {
+            Some(path) => Described::Given(path),
+            None => Described::Beside(runner.with_file_name("tui.kdl")),
+        };
+        Self { described, memory }
     }
 
     /// Runs `tui` with the harness, or with why there isn't one, then closes
@@ -49,13 +57,13 @@ impl Source {
     }
 
     async fn start(&self) -> anyhow::Result<Option<(Arc<Host>, Connected)>> {
-        let path = match self {
-            Self::Beside(path) if !path.exists() => return Ok(None),
-            Self::Given(path) | Self::Beside(path) => path,
+        let path = match &self.described {
+            Described::Beside(path) if !path.exists() => return Ok(None),
+            Described::Given(path) | Described::Beside(path) => path,
         };
         let runner = RunnerConfig::load_for(path, ivtui::INTERFACES)?;
         let starting = async {
-            let host = Harness::own(runner)?.host(LIMIT).await?;
+            let host = Harness::own(runner, self.memory)?.host(LIMIT).await?;
             let (client, notices) = host.connect(Identity::local(), "ivtui").await?;
             let lifetime = Lifetime::Connection;
             let attached = client.request(CreateInstance { lifetime }).await?;

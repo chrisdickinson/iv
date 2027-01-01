@@ -8,7 +8,8 @@ ivsrv serve -c iv.kdl -r runner.kdl     # serves on http://127.0.0.1:4100
 ivcli tui --server http://127.0.0.1:4100  # or set IV_SERVER
 ```
 
-It takes the harness, runner and database options `ivcli` does. Plain `ivcli`
+It takes the harness, runner and database options `ivcli` does, but its database
+has to be Postgres, which servers can share, unless it's given `--memory`. Plain `ivcli`
 still runs a harness of its own, as a server with one client and no port.
 
 By default it listens on loopback addresses only, and has no login: anything
@@ -211,8 +212,7 @@ names.
   a patch returns to the harness you're talking to, use `into "send"`: the TUI
   sends it as your message.
 - What it's running ends when the TUI quits, detached or not.
-- It keeps nothing after that, unless `database_url` names a
-  [SQLite file](#keeping-what-it-does).
+- [What it did](#what-it-keeps) is kept, unless ivcli has `--memory`.
 - Where a trigger of the server's has the same command or keys as one here, this
   one wins, for just that command or those keys. F1 lists whose each is.
 - With no `tui.kdl`, the TUI has only the server's triggers. If there's one that
@@ -222,30 +222,22 @@ names.
   error. It isn't tried again on the server, which would send your prompt
   there without asking.
 
-### Keeping what it does
+### What it keeps
 
-```kdl
-database_url "sqlite:tui.db"
-```
-
-With this in `tui.kdl`, its agents' conversations and its
-[**Activation Log**](../taxonomy.md#activation-log) go in that file, made if it
-isn't there. There's nothing to install or run. A relative path is relative to
-`tui.kdl`, or to its `root`. The TUI doesn't show any of it yet, but `sqlite3`
+Its agents' conversations and its
+[**Activation Log**](../taxonomy.md#activation-log) go where ivcli keeps its own
+by default, [a SQLite file](runner-kdl.md#database_url), whichever server the
+TUI is connected to. `database_url "sqlite:<path>"` in `tui.kdl` names another,
+and `--memory` keeps nothing. The TUI doesn't show any of it yet, but `sqlite3`
 does:
 
 ```sh
-sqlite3 tui.db "select at, detail ->> 'patch', detail ->> 'input'
+sqlite3 ~/.local/state/iv/iv.db "select at, detail ->> 'patch', detail ->> 'input'
   from activation_events where detail ->> 'input' is not null"
 ```
 
-- **It has what you typed and said.** The log has what each call was given and
-  returned, so what you dictate is in it. Only you can read the file, but it
-  isn't encrypted, and nothing is removed from it.
-- **Several TUIs can share it**, on one machine. The first to open it after the
-  others have quit logs what they left running, in a crash, as `abandoned`. It
-  tells by a lock on `tui.db-lock`, beside it.
-- Calls aren't picked up again after a restart, as a server's are from Postgres.
+The log has what each call was given and returned, so **what you dictate is in
+it**.
 
 ## From other MCP clients
 

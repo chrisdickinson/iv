@@ -2,13 +2,14 @@
 //! run one: `ivsrv serve`, and `ivcli`.
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
 use clap::Args;
 use indexmap::IndexMap;
+use ivagent::mcp::oauth::state_dir;
 use ivagent::server::{self, Host, Hosted, Login, MemoryWork, Mode, WorkStore};
 use ivagent::{
     AgentEvent, ConversationStore, FactoryBinding, Image, MemoryStore, Registry, Runtime, Services,
@@ -48,19 +49,20 @@ impl Deployed {
         Ok(RunnerConfig::load_for(&self.runner, ivtui::INTERFACES)?)
     }
 
-    /// Connects to where `runner` keeps everything.
+    /// Connects to the Postgres database where `runner`'s servers keep
+    /// everything.
     pub async fn connect(&self, runner: &RunnerConfig) -> anyhow::Result<PgStore> {
         let url = self
             .database_url
             .as_ref()
             .or(runner.database_url.as_ref())
             .context(
-                "no database configured: set `database_url` in the runner, DATABASE_URL, or \
-                 --memory",
+                "no database configured, and servers share a Postgres one: set `database_url` in \
+                 the runner, DATABASE_URL, or --memory",
             )?;
         anyhow::ensure!(
             SqliteStore::path(url).is_none(),
-            "only the TUI's own harness can keep things in SQLite; use a Postgres URL, or --memory"
+            "a server can't keep things in SQLite, only ivcli can; use a Postgres URL, or --memory"
         );
         let store = PgStore::connect(url)
             .await
@@ -68,6 +70,33 @@ impl Deployed {
         store.migrate().await.context("migrating the database")?;
         Ok(store)
     }
+
+    /// Returns the SQLite file ivcli keeps everything in, unless a Postgres
+    /// database is configured.
+    fn file(&self, runner: &RunnerConfig) -> Option<PathBuf> {
+        match &self.database_url {
+            // It's relative to where it was typed.
+            Some(url) => SqliteStore::path(url).map(Path::to_owned),
+            None => file(runner),
+        }
+    }
+}
+
+/// Returns the SQLite file `runner` names, or iv's own if it names no database.
+/// Returns `None` if it names another kind.
+fn file(runner: &RunnerConfig) -> Option<PathBuf> {
+    match &runner.database_url {
+        Some(url) => SqliteStore::path(url).map(|path| runner.root.join(path)),
+        None => Some(state_dir().join("iv.db")),
+    }
+}
+
+/// Opens `file`, in a directory that may not be there yet.
+fn open(file: &Path) -> anyhow::Result<Arc<SqliteStore>> {
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("making `{}`", dir.display()))?;
+    }
+    Ok(Arc::new(SqliteStore::open(file)?))
 }
 
 /// What to run, and where.
@@ -81,7 +110,8 @@ pub struct Source {
     pub image: Option<PathBuf>,
     #[command(flatten)]
     pub deployed: Deployed,
-    /// Keeps conversations in memory instead of Postgres.
+    /// Keeps conversations in memory, for as long as it runs, instead of in a
+    /// database.
     #[arg(long)]
     pub memory: bool,
 }
@@ -107,9 +137,25 @@ impl Source {
         self.deployed.runner()
     }
 
-    /// Connects to where `runner` keeps conversations and links `image` with
-    /// it.
+    /// Links `image` with where `runner` keeps conversations: a SQLite file,
+    /// unless it has a Postgres database.
     pub async fn load(&self, image: &Image, runner: RunnerConfig) -> anyhow::Result<Harness> {
+        match self.deployed.file(&runner) {
+            Some(file) if !self.memory => {
+                let store = open(&file)?;
+                Harness::link(image, runner, store.clone(), Some(store))
+            }
+            _ => self.load_served(image, runner).await,
+        }
+    }
+
+    /// Connects to the Postgres database that `runner`'s servers share, and links
+    /// `image` with it.
+    pub async fn load_served(
+        &self,
+        image: &Image,
+        runner: RunnerConfig,
+    ) -> anyhow::Result<Harness> {
         if self.memory {
             return Harness::link(image, runner, Arc::new(MemoryStore::default()), None);
         }
@@ -181,23 +227,22 @@ impl Harness {
     }
 
     /// Links only the patches `runner` declares, for its triggers to call: a
-    /// frontend's own harness. It keeps what they do in the SQLite file
-    /// `database_url` names, if it does, and otherwise nothing after the
-    /// process ends.
-    pub fn own(runner: RunnerConfig) -> anyhow::Result<Self> {
+    /// frontend's own harness. It keeps what they do in a SQLite file,
+    /// unless it's to do so in `memory`.
+    pub fn own(runner: RunnerConfig, memory: bool) -> anyhow::Result<Self> {
         anyhow::ensure!(
             runner.hosted.is_none(),
             "a frontend's harness is its own; remove `serve`"
         );
-        let Some(url) = &runner.database_url else {
-            let store = Arc::new(MemoryStore::default());
-            return Self::link(&Image::default(), runner, store, None);
-        };
-        let path = SqliteStore::path(url).context(
+        let file = file(&runner).context(
             "a frontend's harness keeps what it does in a file: set `database_url` to \
              \"sqlite:<path>\", or remove it",
         )?;
-        let store = Arc::new(SqliteStore::open(&runner.root.join(path))?);
+        if memory {
+            let store = Arc::new(MemoryStore::default());
+            return Self::link(&Image::default(), runner, store, None);
+        }
+        let store = open(&file)?;
         Self::link(&Image::default(), runner, store.clone(), Some(store))
     }
 
@@ -297,7 +342,7 @@ mod tests {
     async fn test_own_refuses_postgres() {
         let path = Path::new("tui.kdl");
         let runner = RunnerConfig::parse(r#"database_url "postgres://localhost/iv""#, path);
-        let error = Harness::own(runner.unwrap()).err().unwrap();
+        let error = Harness::own(runner.unwrap(), false).err().unwrap();
         assert_eq!(
             error.to_string(),
             "a frontend's harness keeps what it does in a file: set `database_url` to \
@@ -325,7 +370,7 @@ patch tidy {
 }
 "#;
         let runner = RunnerConfig::parse(text, &dir.join("tui.kdl")).unwrap();
-        let harness = Harness::own(runner).unwrap();
+        let harness = Harness::own(runner, false).unwrap();
         let owner = Principal::local();
         let export = harness.runtime.instantiate_minting(&harness.handle, owner);
         let export = export.unwrap();

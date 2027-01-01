@@ -66,7 +66,7 @@ async fn connect(runner: &str, server: bool) -> (Arc<Host>, Connected) {
     }
     let path = Path::new("runner.kdl");
     let runner = RunnerConfig::parse_for(runner, path, crate::INTERFACES).unwrap();
-    connected(Harness::own(runner).unwrap()).await
+    connected(Harness::own(runner, true).unwrap()).await
 }
 
 /// Connects to a harness running `image` as `runner` says.

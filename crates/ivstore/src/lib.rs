@@ -1,5 +1,5 @@
 //! Postgres storage for conversations, the Activation Tree, and instances, and
-//! SQLite storage for the first two, for a harness that only one frontend uses.
+//! SQLite storage for the first two, for a harness that serves no one else.
 
 use std::sync::{Arc, OnceLock};
 

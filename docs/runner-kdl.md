@@ -21,16 +21,28 @@ use, for its triggers and middleware to call.
 
 ## database_url
 
-The Postgres database that persists conversations and the
-[**Activation Log**](../taxonomy.md#activation-log). `DATABASE_URL` or
-`--database-url` overrides it; `--memory` runs without one.
+Where conversations and the
+[**Activation Log**](../taxonomy.md#activation-log) are kept. `DATABASE_URL` or
+`--database-url` overrides it, and `--memory` keeps them only while ivcli runs.
 
 ```kdl
 database_url "postgres://iv:iv@localhost:54329/iv"
+database_url "sqlite:iv.db"    // or this, relative to the runner's root
 ```
 
-In the TUI's `tui.kdl` it's a SQLite file instead, `"sqlite:<path>"`, and
-optional. See [Keeping what it does](server.md#keeping-what-it-does).
+Without one, `ivcli` uses a SQLite file of its own, `$IV_STATE_DIR/iv.db`
+(`~/.local/state/iv/iv.db` by default). There's nothing to install or run.
+`ivsrv` needs Postgres.
+
+- **The SQLite file has everything said**, and each call's input and output. Only
+  you can read it, but it isn't encrypted, and nothing is removed from it.
+- **Several ivclis can share it**, on one machine, and do by default: sessions
+  from every directory are listed together. The first to open it after the
+  others have quit logs what they left running, in a crash, as `abandoned`. It
+  tells by a lock on `iv.db-lock`, beside it.
+
+The TUI's [`tui.kdl`](server.md#what-it-keeps) has one too, which can only be
+SQLite.
 
 ---
 
