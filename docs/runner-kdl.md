@@ -29,6 +29,9 @@ The Postgres database that persists conversations and the
 database_url "postgres://iv:iv@localhost:54329/iv"
 ```
 
+In the TUI's `tui.kdl` it's a SQLite file instead, `"sqlite:<path>"`, and
+optional. See [Keeping what it does](server.md#keeping-what-it-does).
+
 ---
 
 ## factory

@@ -210,8 +210,9 @@ names.
 - It has no iv.kdl, so a trigger's `call` is always `patch:<name>`. To send what
   a patch returns to the harness you're talking to, use `into "send"`: the TUI
   sends it as your message.
-- It keeps nothing: `database_url` is an error, and what it's running ends when
-  the TUI quits, detached or not.
+- What it's running ends when the TUI quits, detached or not.
+- It keeps nothing after that, unless `database_url` names a
+  [SQLite file](#keeping-what-it-does).
 - Where a trigger of the server's has the same command or keys as one here, this
   one wins, for just that command or those keys. F1 lists whose each is.
 - With no `tui.kdl`, the TUI has only the server's triggers. If there's one that
@@ -220,6 +221,31 @@ names.
 - A call that fails, for example because its model isn't running, shows as an
   error. It isn't tried again on the server, which would send your prompt
   there without asking.
+
+### Keeping what it does
+
+```kdl
+database_url "sqlite:tui.db"
+```
+
+With this in `tui.kdl`, its agents' conversations and its
+[**Activation Log**](../taxonomy.md#activation-log) go in that file, made if it
+isn't there. There's nothing to install or run. A relative path is relative to
+`tui.kdl`, or to its `root`. The TUI doesn't show any of it yet, but `sqlite3`
+does:
+
+```sh
+sqlite3 tui.db "select at, detail ->> 'patch', detail ->> 'input'
+  from activation_events where detail ->> 'input' is not null"
+```
+
+- **It has what you typed and said.** The log has what each call was given and
+  returned, so what you dictate is in it. Only you can read the file, but it
+  isn't encrypted, and nothing is removed from it.
+- **Several TUIs can share it**, on one machine. The first to open it after the
+  others have quit logs what they left running, in a crash, as `abandoned`. It
+  tells by a lock on `tui.db-lock`, beside it.
+- Calls aren't picked up again after a restart, as a server's are from Postgres.
 
 ## From other MCP clients
 
