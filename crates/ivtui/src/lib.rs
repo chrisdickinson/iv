@@ -21,7 +21,7 @@ use ivagent::server::protocol::{
     Attached, CancelCall, CreateSession, InstanceRef, ListSessions, Notice, Profile,
     ReadConversation, ReadSession, SayToCall, SessionInfo, SessionRef, StartCall, Welcome,
 };
-use ivagent::server::{Client, Notices};
+use ivagent::server::{Client, LoggedOut, Notices};
 use ivagent::{Delivery, IMAGES, Key, Keys, REPLY, Registry, Side, Trigger};
 use ivcore::{CallOutcome, NodeId, RecordId, RecordState, RecordView, SessionId, TreeSnapshot};
 use ivllm::{ConversationId, Image, Message};
@@ -176,6 +176,8 @@ enum News {
     Notice(Notice),
     /// Its connection dropped, and the TUI is connecting again.
     Reconnecting,
+    /// It won't take the TUI back until the user logs in, as this says.
+    LoggedOut(String),
     Reconnected(Box<Reconnected>),
     /// It's gone for good, and this is why.
     Lost(String),
@@ -326,6 +328,10 @@ impl Heard {
                         *server = Some(notices);
                         *reconnect = Some(back);
                         News::Reconnected(Box::new(reconnected))
+                    }
+                    Err(error) if error.is::<LoggedOut>() => {
+                        *returning = Some(Box::pin(back.run()));
+                        News::LoggedOut(error.to_string())
                     }
                     Err(error) => News::Lost(format!("won't have the TUI back: {error:#}")),
                 };
@@ -697,7 +703,13 @@ impl App {
             News::Notice(notice) => return self.on_notice(home, notice).await,
             News::Reconnecting => {
                 self.reconnecting = true;
-                self.note("the harness disconnected; reconnecting".to_owned(), true);
+                // That's routine, and over at once.
+                if !self.server.client.lapsed() {
+                    self.note("the harness disconnected; reconnecting".to_owned(), true);
+                }
+            }
+            News::LoggedOut(how) => {
+                self.note(format!("{how}; this carries on once you have"), true);
             }
             News::Reconnected(reconnected) => return self.on_reconnected(*reconnected).await,
             News::Lost(why) => self.lost(home, &why),
@@ -789,6 +801,7 @@ impl App {
             self.prune(Home::Server);
         }
         self.adopt(client.welcome());
+        let lapsed = self.server.client.lapsed();
         self.server.client = client;
         self.server.instance = attached.info.instance;
         let caught_up = self.catch_up().await;
@@ -797,7 +810,7 @@ impl App {
                 "reconnected, but what was running on the harness has stopped".to_owned(),
                 true,
             );
-        } else {
+        } else if !lapsed {
             self.note("reconnected".to_owned(), false);
         }
 

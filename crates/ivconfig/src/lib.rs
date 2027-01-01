@@ -1298,7 +1298,10 @@ provider local {
         assert_eq!(hosted.issuer(), "https://login.example.com/pool");
         for (text, reason) in [
             (r#"serve "https://iv.example.com""#, "needs a `login"),
-            (r#"serve "https://iv.example.com" { login }"#, "takes only"),
+            (
+                r#"serve "https://iv.example.com" { login }"#,
+                "`login` takes",
+            ),
             (
                 r#"serve "http://iv.example.com" { login issuer="https://a.com" }"#,
                 "has to be `https`",

@@ -1,11 +1,15 @@
 //! The TUI as a harness's client, and what clients leave running.
 
+use std::sync::Arc;
+
 use anyhow::Context;
 use chrono::Local;
+use ivagent::mcp::oauth::SystemBrowser;
 use ivagent::server::protocol::{
     AttachInstance, CloseInstance, CreateInstance, InstanceRef, Lifetime, ListInstances,
 };
-use ivagent::server::{Client, Notices, dial};
+use ivagent::server::{Client, Notices, Reach, dial};
+use ivcore::Principal;
 use ivtui::{Connected, Dial, Ended, Redial};
 
 /// The instance the TUI calls into.
@@ -87,6 +91,19 @@ pub async fn tui(
     });
     if let Some(instance) = run(connected, own, patch, using, Some(dial)).await? {
         eprintln!("still running; to return:\n  ivcli tui --server {url} --attach {instance}");
+    }
+    Ok(())
+}
+
+/// Logs in to the harness at `url`, keeping the login for other commands.
+pub async fn login(url: &str, client: Option<String>) -> anyhow::Result<()> {
+    let browser = Arc::new(SystemBrowser { announce: true });
+    let (client, _notices) = Reach::new(url)?.login("ivcli", client, browser).await?;
+    let owner = &client.welcome().owner;
+    if *owner == Principal::local() {
+        eprintln!("{url} has you as `{owner}`, whoever runs it");
+    } else {
+        eprintln!("logged in to {url}, as {owner}");
     }
     Ok(())
 }

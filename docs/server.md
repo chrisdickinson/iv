@@ -141,8 +141,15 @@ server:
 
 ```kdl
 serve "https://iv.example.com" {
-    login issuer="https://login.example.com/pool"
+    login issuer="https://login.example.com/pool" client_id="ivcli"
 }
+```
+
+Then, from any machine:
+
+```sh
+ivcli login --server https://iv.example.com   # opens your browser
+ivcli tui --server https://iv.example.com
 ```
 
 It's an OAuth *resource server*, as MCP's are: it issues no tokens, and takes
@@ -172,11 +179,16 @@ ivsrv users remove <id>
   both. Each address says where to log in, at
   `/.well-known/oauth-protected-resource` and its path (RFC 9728).
 - **When a token expires**, the server stops telling its client what happens in
-  an instance. As with any dropped connection, what was running is kept for a
+  an instance. `ivcli` renews it, and the TUI carries on. If the provider won't
+  renew it, the TUI says to run `ivcli login` again, and goes on once you have.
+  Meanwhile, as with any dropped connection, what was running is kept for a
   minute, and a `--detach` instance until its limit.
+- **Where logins are kept.** `ivcli` keeps one for each server, readable only by
+  you, in `$IV_STATE_DIR/oauth` (`~/.local/state/iv/oauth` by default).
+- **The URL has to match.** Log in with the one in `serve`, since tokens are for
+  that. `http://127.0.0.1:4100` won't do for `http://localhost:4100`.
 
-It needs a database, which has who's allowed. `ivcli` can't log in yet, so
-`ivcli tui --server` reaches only a server without this.
+It needs a database, which has who's allowed.
 
 ## Where tools act
 

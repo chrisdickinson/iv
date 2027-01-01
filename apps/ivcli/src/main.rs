@@ -58,7 +58,8 @@ enum Command {
         #[arg(long, default_value = "chat")]
         profile: String,
         /// Connects to the harness `ivsrv serve` runs at this address rather
-        /// than running one, e.g. `http://127.0.0.1:4100`.
+        /// than running one, e.g. `http://127.0.0.1:4100`, or `https://` if it's
+        /// on another machine.
         #[arg(long, env = "IV_SERVER", value_name = "URL")]
         server: Option<String>,
         /// Leaves work running on the server after quitting, for up to this
@@ -106,11 +107,20 @@ enum Command {
     /// (`patch:<name>`), with their input and output interfaces.
     Patches,
     /// Connects to the runner's MCP servers now, authorizing any that use
-    /// OAuth, rather than when an agent first uses them.
+    /// OAuth, rather than when an agent first uses them. With `--server`, logs
+    /// in to that harness instead.
     Login {
         /// Only servers implementing this interface, or the profile at this
         /// address, `<instance>/<profile>`, or making this world's instances.
         name: Option<String>,
+        /// The address of a harness people log in to, e.g.
+        /// `https://iv.example.com`.
+        #[arg(long, value_name = "URL", conflicts_with = "name")]
+        server: Option<String>,
+        /// What the harness's login provider calls ivcli, if the harness
+        /// doesn't say.
+        #[arg(long, value_name = "ID", requires = "server")]
+        client_id: Option<String>,
     },
     /// Connects to an MCP server the runner names and writes an interface
     /// for its tools into `--config`, or updates the one already there.
@@ -185,6 +195,11 @@ async fn main() -> anyhow::Result<()> {
         Command::Instances { server, close } => {
             return remote::instances(&server, close.map(InstanceRef::from)).await;
         }
+        Command::Login {
+            server: Some(server),
+            client_id,
+            ..
+        } => return remote::login(&server, client_id).await,
         command => command,
     };
     // Before building, since the source may not build until the interface
@@ -224,7 +239,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let mut runner = cli.source.runner()?;
-    if let Command::Login { name } = &command {
+    if let Command::Login { name, .. } = &command {
         runner.browser = Arc::new(SystemBrowser { announce: true });
         return login(&runner, &image, name.as_deref()).await;
     }

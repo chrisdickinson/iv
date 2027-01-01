@@ -9,8 +9,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::Utc;
 use indexmap::IndexMap;
-use iv_tests::login::Issuer;
-use iv_tests::{ScriptedProvider, relay};
+use iv_tests::login::{Approving, CLIENT, Issuer};
+use iv_tests::{ScriptedProvider, relay, scratch};
 use ivagent::mcp::stateless::{Http, Message as StatelessMessage, Stateless};
 use ivagent::mcp::{self, McpServer, Transport};
 use ivagent::server::protocol::{
@@ -19,7 +19,8 @@ use ivagent::server::protocol::{
     ReadSession, ResumeInstance, SayToCall, SessionRef, StartCall,
 };
 use ivagent::server::{
-    self, Client, Host, Hosted, Identities, Identity, Login, MemoryWork, Mode, Notices, Options,
+    self, Client, Host, Hosted, Identities, Identity, LoggedOut, Login, MemoryWork, Mode,
+    NotAllowed, Notices, Options, Reach,
 };
 use ivagent::{
     Capability, Connection, Deployment, MemoryStore, ProviderBinding, ProviderPath, REPLY,
@@ -1026,14 +1027,28 @@ struct Site {
 impl Site {
     /// Serves `host` to Ana and Ben.
     async fn new(host: Arc<Host>) -> Self {
+        Self::known_as(PUBLIC, "127.0.0.1:0".parse().unwrap(), host).await
+    }
+
+    /// Serves `host` where it says it is, so that clients can log in to it.
+    async fn here(host: Arc<Host>) -> Self {
+        // Nothing else takes a port that's just been let go.
+        let free = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = free.local_addr().unwrap();
+        drop(free);
+        Self::known_as(&format!("http://{address}"), address, host).await
+    }
+
+    async fn known_as(url: &str, address: std::net::SocketAddr, host: Arc<Host>) -> Self {
         let issuer = Issuer::start().await;
         let people = [("ana", "owner-a"), ("ben", "owner-b")];
         let people = people.map(|(subject, owner)| (subject.to_owned(), owner.into()));
         let people = Arc::new(People(Mutex::new(people.into())));
-        let hosted = Hosted::new(PUBLIC, &issuer.url).unwrap();
+        let hosted = Hosted::new(url, &issuer.url).unwrap();
+        let hosted = hosted.with_client(Some(CLIENT.to_owned()));
         let login = Login::new(hosted, people.clone()).unwrap();
         let mode = Mode::Hosted(Arc::new(login));
-        let listener = server::listen("127.0.0.1:0".parse().unwrap(), mode);
+        let listener = server::listen(address, mode);
         let listener = listener.await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(server::serve(listener, host));
@@ -1313,6 +1328,96 @@ async fn test_new_signing_keys_are_found_without_asking_each_time() {
     assert_eq!(site.list(server::EXPORTS, &token()).await.status(), 200);
     assert_eq!(site.list(server::EXPORTS, &old).await.status(), 401);
     assert_eq!(site.issuer.asked(), 3);
+}
+
+#[tokio::test]
+async fn test_a_login_is_kept_and_renewed() {
+    let (host, _provider) = host(HOUR, []);
+    let site = Site::here(host).await;
+    let store = scratch("login-kept");
+    let reach = Reach::new(&site.url("")).unwrap().keeping(store);
+    let refused = reach.dial("test").await.err().unwrap();
+    assert!(refused.is::<LoggedOut>(), "{refused:#}");
+    assert!(refused.to_string().contains("ivcli login --server http://"));
+
+    // Each token is due to be renewed as soon as it's made.
+    site.issuer.logins.lock().unwrap().lasts = 5;
+    let login = async || reach.login("test", None, Arc::new(Approving)).await;
+    let (client, _notices) = login().await.unwrap();
+    assert_eq!(client.welcome().owner.as_str(), "owner-a");
+    // Two processes, each renewing what the other may have.
+    let (other, _notices) = reach.dial("test").await.unwrap();
+    for client in [&client, &other, &client] {
+        client.request(ListInstances {}).await.unwrap();
+    }
+    login().await.unwrap();
+    {
+        let logins = site.issuer.logins.lock().unwrap();
+        assert_eq!(logins.made, 1);
+        assert!(logins.refreshes >= 4);
+    }
+
+    // It's asked for again only by logging in.
+    site.issuer.rotate("lost", false);
+    let refused = client.request(ListInstances {}).await.unwrap_err();
+    assert!(refused.is::<LoggedOut>(), "{refused:#}");
+    assert_eq!(site.issuer.logins.lock().unwrap().made, 1);
+}
+
+#[tokio::test]
+async fn test_logging_in_as_someone_who_isnt_allowed_can_be_done_over() {
+    let (host, _provider) = host(HOUR, []);
+    let site = Site::here(host).await;
+    let store = scratch("login-over");
+    let reach = Reach::new(&site.url("")).unwrap().keeping(store);
+    let login = async || reach.login("test", None, Arc::new(Approving)).await;
+    site.issuer.logins.lock().unwrap().subject = "cleo-123".to_owned();
+    let refused = login().await.err().unwrap();
+    assert!(refused.is::<NotAllowed>(), "{refused:#}");
+    assert!(refused.to_string().contains("cleo-123"));
+    site.issuer.logins.lock().unwrap().subject = "ben".to_owned();
+    let (client, _notices) = login().await.unwrap();
+    assert_eq!(client.welcome().owner.as_str(), "owner-b");
+}
+
+#[tokio::test]
+async fn test_logging_in_by_another_name_says_which_to_use() {
+    let (host, _provider) = host(HOUR, []);
+    let site = Site::new(host).await;
+    let store = scratch("login-name");
+    let reach = Reach::new(&site.url("")).unwrap().keeping(store);
+    let refused = reach.login("test", None, Arc::new(Approving)).await;
+    let refused = refused.err().unwrap().to_string();
+    assert!(refused.contains(&format!("--server {PUBLIC}")), "{refused}");
+    assert_eq!(site.issuer.logins.lock().unwrap().made, 0);
+}
+
+#[tokio::test]
+async fn test_what_was_running_is_there_once_a_login_is_renewed() {
+    let (host, provider) = host(HOUR, [Message::assistant("still here")]);
+    let site = Site::here(host).await;
+    let store = scratch("login-lapse");
+    let reach = Reach::new(&site.url("")).unwrap().keeping(store);
+    // The server listens to these for a couple of seconds, as clocks differ.
+    site.issuer.logins.lock().unwrap().lasts = -28;
+    let login = reach.login("test", None, Arc::new(Approving)).await;
+    let (client, mut notices) = login.unwrap();
+    let instance = create(&client, Lifetime::Connection).await;
+    let root = client.request(start(&instance, None)).await.unwrap();
+    while tokio::time::timeout(Duration::from_secs(8), notices.recv())
+        .await
+        .expect("it hangs up")
+        .is_some()
+    {}
+    assert!(client.lapsed() && !client.is_connected());
+
+    site.issuer.logins.lock().unwrap().lasts = 3600;
+    let (client, mut notices) = reach.dial("test").await.unwrap();
+    let calls = client.request(ResumeInstance { instance }).await;
+    assert_eq!(calls.unwrap().calls[0].root, root);
+    provider.gate.add_permits(1);
+    assert_eq!(next(&mut notices, ended).await, replied("still here"));
+    assert!(!client.lapsed());
 }
 
 // MARK: Tasks

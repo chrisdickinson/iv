@@ -1899,12 +1899,18 @@ impl Source<'_> {
                            and only this machine can use the harness";
             self.error(node, message)
         })?;
-        let (args, props) = self.entries(login, &["issuer"])?;
-        let issuer = props.get("issuer").and_then(|issuer| issuer.as_string());
-        let issuer = issuer
-            .filter(|_| args.is_empty() && login.children().is_none())
-            .ok_or_else(|| self.error(login, "`login` takes only `issuer=\"<URL>\"`"))?;
-        Hosted::new(&url, issuer).map_err(|error| self.error(node, format!("`serve`: {error:#}")))
+        let (args, props) = self.entries(login, &["issuer", "client_id"])?;
+        let text = |key| props.get(key).and_then(|value| value.as_string());
+        let clear = args.is_empty() && login.children().is_none();
+        let issuer = text("issuer")
+            .filter(|_| clear && text("client_id").is_some() == props.contains_key("client_id"))
+            .ok_or_else(|| {
+                let message = "`login` takes `issuer=\"<URL>\"`, and maybe `client_id=`";
+                self.error(login, message)
+            })?;
+        let hosted = Hosted::new(&url, issuer);
+        let hosted = hosted.map_err(|error| self.error(node, format!("`serve`: {error:#}")))?;
+        Ok(hosted.with_client(text("client_id").map(str::to_owned)))
     }
 
     /// Parses a runner's `instance` node: `profile <name> { }` configures

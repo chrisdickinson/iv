@@ -465,7 +465,7 @@ ignores it.
 
 ```kdl
 serve "https://iv.example.com" {
-    login issuer="https://login.example.com/pool"
+    login issuer="https://login.example.com/pool" client_id="ivcli"
 }
 ```
 
@@ -474,7 +474,10 @@ serve "https://iv.example.com" {
   exactly what the login provider knows it by, with `/mcp` or `/control` after
   it.
 - `issuer` is the OAuth or OpenID Connect provider's issuer, as it writes it.
-- Each is `https`, unless it's on this machine: `http://localhost:4100` will do
+- `client_id`, if given, is what the provider calls `ivcli`, which the server
+  tells it. Otherwise `ivcli` registers itself, if the provider allows that, or
+  takes `ivcli login --client-id`.
+- Both URLs are `https`, unless it's on this machine: `http://localhost:4100` will do
   for trying it out.
 
 ---
