@@ -157,7 +157,7 @@ the answer follows the arrow.
 - [ ] Logging in, and who may act for an owner; until then the server refuses addresses beyond loopback
 - [ ] Clients lend instances, e.g. a laptop's `Neovim`, called back over their connection
 - [x] ivtui runs a harness of its own (#65): `tui.kdl`, with `voice` and `refine`; see `docs/server.md`
-  - [x] It can keep conversations and the Activation Log in a SQLite file
+  - [x] It keeps conversations and the Activation Log in a SQLite file, as ivcli does by default
   - [ ] Show them in the TUI
 - [ ] The server's exports reach the TUI's harness, or another, over MCP
 - [ ] Harnesses inside harnesses: an inner one asks the outer for completions, so no provider key enters a VM

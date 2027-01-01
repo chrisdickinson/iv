@@ -7,9 +7,9 @@
 // The TUI looks for it beside `--runner`, or where `--tui` says, and does without
 // it if there's none. Relative paths resolve against this file's directory.
 
-// Keeps what they're given and return, including what you dictate, in a file here.
-// Without it, that's forgotten when the TUI quits. See docs/server.md.
-// database_url "sqlite:tui.db"
+// What they're given and return, including what you dictate, is kept in
+// ~/.local/state/iv/iv.db, unless ivcli has `--memory`. `database_url
+// "sqlite:<path>"` keeps it elsewhere. See docs/server.md.
 
 // Runs `refine`. Any provider runner.kdl may have works here; see there.
 provider main {

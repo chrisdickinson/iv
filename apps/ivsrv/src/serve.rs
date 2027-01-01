@@ -45,7 +45,7 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
         fresh,
     } = options;
     let image = source.image()?;
-    let harness = source.load(&image, source.runner()?).await?;
+    let harness = source.load_served(&image, source.runner()?).await?;
     let hosted = harness.hosted().cloned();
     let listener = server::listen(listen, harness.mode().await?).await?;
     let limit = Duration::from_secs(limit * 3600);

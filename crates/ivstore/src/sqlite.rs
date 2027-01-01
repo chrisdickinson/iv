@@ -1,4 +1,4 @@
-//! Storage in a SQLite file, for a frontend's own harness. It has nothing to
+//! Storage in a SQLite file, for the harnesses ivcli runs. It has nothing to
 //! install or run, and no servers to share instances with.
 
 use std::ffi::OsString;
