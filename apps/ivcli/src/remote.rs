@@ -5,7 +5,7 @@ use chrono::Local;
 use ivagent::server::protocol::{
     AttachInstance, CloseInstance, CreateInstance, InstanceRef, Lifetime, ListInstances,
 };
-use ivagent::server::{self, Client, Notices};
+use ivagent::server::{Client, Notices, dial};
 use ivtui::{Connected, Dial, Ended, Redial};
 
 /// The instance the TUI calls into.
@@ -79,11 +79,11 @@ pub async fn tui(
     patch: String,
     using: Using,
 ) -> anyhow::Result<()> {
-    let connected = connect(url, "ivtui").await?;
+    let connected = dial(url, "ivtui").await?;
     let address = url.to_owned();
     let dial: Dial = Box::new(move || {
         let url = address.clone();
-        Box::pin(async move { connect(&url, "ivtui").await })
+        Box::pin(async move { dial(&url, "ivtui").await })
     });
     if let Some(instance) = run(connected, own, patch, using, Some(dial)).await? {
         eprintln!("still running; to return:\n  ivcli tui --server {url} --attach {instance}");
@@ -93,7 +93,7 @@ pub async fn tui(
 
 /// Lists the instances left at `url`, or closes `close`.
 pub async fn instances(url: &str, close: Option<InstanceRef>) -> anyhow::Result<()> {
-    let (client, _notices) = connect(url, "ivcli").await?;
+    let (client, _notices) = dial(url, "ivcli").await?;
     if let Some(instance) = close {
         return client.request(CloseInstance { instance }).await;
     }
@@ -105,11 +105,4 @@ pub async fn instances(url: &str, close: Option<InstanceRef>) -> anyhow::Result<
         println!("{}  {} running, {until}", info.instance, info.running);
     }
     Ok(())
-}
-
-async fn connect(url: &str, name: &str) -> anyhow::Result<(Client, Notices)> {
-    let link = server::dial(url).await?;
-    Client::connect(link, name)
-        .await
-        .with_context(|| format!("greeting the harness at {url}"))
 }

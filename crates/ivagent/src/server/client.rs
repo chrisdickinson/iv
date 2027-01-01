@@ -1,32 +1,48 @@
 //! A client's end of a harness.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use anyhow::Context;
+use ivcore::RecordId;
 use serde_json::{Value, json};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 
+use crate::address::Side;
 use crate::mcp::RpcError;
+use crate::mcp::stateless::{Channel, Message, Messages, Stateless};
 
-use super::Link;
-use super::protocol::{Hello, Method, Notice, VERSION, Welcome};
+use super::controls::RUNNER;
+use super::exports::tool_name;
+use super::protocol::{
+    AttachInstance, Attached, CancelCall, CreateInstance, Describe, INSTANCE_EVENT, InstanceRef,
+    Lifetime, MakeInstance, Method, Notice, ResumeInstance, Snapshot, StartCall, Subscribe,
+    VERSION, Welcome, meta,
+};
+use super::tasks::TaskId;
 
-type Response = Result<Value, RpcError>;
+/// How long the harness may be silent before it's taken to be gone, until it
+/// says how often it will be heard from.
+const SILENCE: Duration = Duration::from_secs(45);
 
-/// The requests waiting for an answer, by id; `None` once the harness hung
-/// up.
-type Pending = Arc<Mutex<Option<HashMap<u64, oneshot::Sender<Response>>>>>;
+/// Where notices go, until the harness hangs up.
+type Notify = Arc<Mutex<Option<mpsc::UnboundedSender<Notice>>>>;
 
-/// A connection to a harness. The harness closes what lasts as long as the
-/// connection once every clone of it is dropped.
+/// A harness, as a client uses it. Instances that last as long as the
+/// connection are let go of once every clone of it is dropped.
 #[derive(Clone)]
-pub struct Client {
-    sender: mpsc::Sender<Value>,
-    pending: Pending,
-    next: Arc<AtomicU64>,
-    welcome: Arc<Welcome>,
+pub struct Client(Arc<Connected>);
+
+struct Connected {
+    /// Where the image's exports are.
+    exports: Stateless,
+    /// Where everything else is.
+    control: Stateless,
+    welcome: Welcome,
+    notify: Notify,
+    /// Reads what happens in each instance the client is attached to.
+    attached: Mutex<JoinSet<()>>,
 }
 
 /// Notices of the instances a client is attached to, until the harness hangs
@@ -39,98 +55,234 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Something a client asks of a harness.
+pub trait Ask: Send {
+    type Reply: Send;
+
+    /// Asks it, and returns the harness's reply.
+    fn ask(self, client: &Client) -> impl Future<Output = anyhow::Result<Self::Reply>> + Send;
+}
+
 impl Client {
-    /// Greets the harness at the other end of `link` as `name`.
-    pub async fn connect(link: Link, name: &str) -> anyhow::Result<(Self, Notices)> {
-        let Link {
-            sender,
-            mut receiver,
-            ..
-        } = link;
-        let pending: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
+    /// Connects to the harness at the other end of `exports` and `control`, as
+    /// `name`.
+    pub(super) async fn connect(
+        exports: impl Channel + 'static,
+        control: impl Channel + 'static,
+        name: &str,
+    ) -> anyhow::Result<(Self, Notices)> {
+        let control = Stateless::new(control, name);
+        let welcome = tool(&control, Describe {}).await?;
+        anyhow::ensure!(
+            welcome.version == VERSION,
+            "the harness speaks version {} of its protocol, and this client {VERSION}",
+            welcome.version
+        );
         let (notify, notices) = mpsc::unbounded_channel();
-        let answered = pending.clone();
-        tokio::spawn(async move {
-            while let Some(message) = receiver.recv().await {
-                receive(message, &answered, &notify);
-            }
-            // Fails what's waiting.
-            lock(&answered).take();
-        });
-        let next = Arc::new(AtomicU64::new(1));
-        let hello = Hello {
-            version: VERSION,
-            client: name.to_owned(),
-        };
-        let welcome = request(&sender, &pending, &next, hello).await?;
-        let client = Self {
-            sender,
-            pending,
-            next,
-            welcome: Arc::new(welcome),
-        };
+        let client = Self(Arc::new(Connected {
+            exports: Stateless::new(exports, name),
+            control,
+            welcome,
+            notify: Arc::new(Mutex::new(Some(notify))),
+            attached: Mutex::default(),
+        }));
         Ok((client, notices))
     }
 
     /// Who the harness takes the client for, and what it can call.
     pub fn welcome(&self) -> &Welcome {
-        &self.welcome
+        &self.0.welcome
     }
 
     /// Whether the harness is still there, as far as is known.
     pub fn is_connected(&self) -> bool {
-        lock(&self.pending).is_some()
+        lock(&self.0.notify).is_some()
     }
 
-    /// Makes a request and returns the harness's reply.
-    pub async fn request<M: Method>(&self, params: M) -> anyhow::Result<M::Reply> {
-        request(&self.sender, &self.pending, &self.next, params).await
+    /// Asks something of the harness, and returns its reply. If it refuses,
+    /// that's an [`RpcError`].
+    pub async fn request<A: Ask>(&self, ask: A) -> anyhow::Result<A::Reply> {
+        ask.ask(self).await
+    }
+
+    /// Attaches to an instance, which is held if it lasts as long as a
+    /// connection and it's to `hold` it.
+    async fn attach(&self, instance: InstanceRef, hold: bool) -> anyhow::Result<Attached> {
+        let arguments = Subscribe { instance, hold };
+        let params = json!({"name": INSTANCE_EVENT, "arguments": arguments});
+        let messages = self.0.control.open("events/stream", params).await?;
+        let mut events = Subscription {
+            messages,
+            silence: SILENCE,
+        };
+        let first = events.next().await?;
+        let first = first.context("the harness hung up instead of attaching")?;
+        let Snapshot::Attached(attached) = serde_json::from_value(first)?;
+        let notify = self.0.notify.clone();
+        let mut attached_to = lock(&self.0.attached);
+        while attached_to.try_join_next().is_some() {}
+        attached_to.spawn(async move {
+            if let Err(error) = events.tell(&notify).await {
+                tracing::debug!("the harness disconnected: {error:#}");
+                // The others will find that it's gone too.
+                lock(&notify).take();
+            }
+        });
+        Ok(attached)
     }
 }
 
-async fn request<M: Method>(
-    sender: &mpsc::Sender<Value>,
-    pending: &Pending,
-    next: &AtomicU64,
-    params: M,
-) -> anyhow::Result<M::Reply> {
-    const GONE: &str = "the harness disconnected";
-    let id = next.fetch_add(1, Ordering::Relaxed);
-    let (answer, answered) = oneshot::channel();
-    lock(pending).as_mut().context(GONE)?.insert(id, answer);
-    let message = json!({"jsonrpc": "2.0", "id": id, "method": M::NAME, "params": params});
-    sender.send(message).await.ok().context(GONE)?;
-    let reply = answered.await.ok().context(GONE)??;
+/// Calls a control tool.
+async fn tool<M: Method>(control: &Stateless, arguments: M) -> anyhow::Result<M::Reply> {
+    let params = json!({"name": M::NAME, "arguments": arguments});
+    let mut result = control.request("tools/call", params).await?;
+    let reply = result["structuredContent"]["reply"].take();
     serde_json::from_value(reply).with_context(|| format!("reading the reply to `{}`", M::NAME))
 }
 
-/// Passes a message on to whoever waits for it.
-fn receive(mut message: Value, pending: &Pending, notify: &mpsc::UnboundedSender<Notice>) {
-    if message.get("method").is_some() {
-        match serde_json::from_value(message) {
-            // The client may only be making requests.
-            Ok(notice) => drop(notify.send(notice)),
-            Err(error) => tracing::warn!(%error, "ignoring a notice"),
+/// The events of an instance.
+struct Subscription {
+    messages: Messages,
+    silence: Duration,
+}
+
+impl Subscription {
+    /// Returns what the next event says, or `None` if the harness is done. Fails
+    /// if it's gone.
+    async fn next(&mut self) -> anyhow::Result<Option<Value>> {
+        loop {
+            let message = tokio::time::timeout(self.silence, self.messages.next());
+            let message = message.await.context("it's been silent for too long")??;
+            let (method, mut params) = match message.context("the connection ended")? {
+                Message::Notification { method, params } => (method, params),
+                Message::Response(response) => return response.map(|_| None).map_err(Into::into),
+            };
+            match method.as_str() {
+                "notifications/events/active" => {
+                    if let Some(heartbeat) = params["heartbeatMs"].as_u64() {
+                        self.silence = Duration::from_millis(heartbeat.saturating_mul(3));
+                    }
+                }
+                "notifications/events/event" => return Ok(Some(params["data"].take())),
+                "notifications/events/terminated" => {
+                    return Err(RpcError::from(&params["error"]).into());
+                }
+                _ => {}
+            }
         }
-        return;
     }
-    let waiting = message.get("id").and_then(Value::as_u64).and_then(|id| {
-        let mut pending = lock(pending);
-        pending.as_mut()?.remove(&id)
-    });
-    let Some(waiting) = waiting else {
-        return;
-    };
-    let response = match message.get("error") {
-        Some(error) => Err(RpcError {
-            code: error["code"].as_i64().unwrap_or(-32603),
-            message: error["message"].as_str().unwrap_or("it failed").to_owned(),
-        }),
-        None => Ok(message
-            .get_mut("result")
-            .map(Value::take)
-            .unwrap_or_default()),
-    };
-    // Whoever asked may have stopped waiting.
-    let _ = waiting.send(response);
+
+    /// Passes on notices until the instance closes. Fails if the harness is gone
+    /// first.
+    async fn tell(mut self, notify: &Notify) -> anyhow::Result<()> {
+        loop {
+            let data = self.next().await?;
+            let data = data.context("it stopped telling of an instance that's still there")?;
+            let notice: Notice = match serde_json::from_value(data) {
+                Ok(notice) => notice,
+                Err(error) => {
+                    tracing::warn!(%error, "ignoring a notice");
+                    continue;
+                }
+            };
+            let last = matches!(notice, Notice::Closed { .. });
+            if let Some(notify) = &*lock(notify) {
+                // The client may only be making requests.
+                let _ = notify.send(notice);
+            }
+            if last {
+                return Ok(());
+            }
+        }
+    }
+}
+
+// MARK: Requests
+
+impl<M: Method> Ask for M {
+    type Reply = M::Reply;
+
+    async fn ask(self, client: &Client) -> anyhow::Result<M::Reply> {
+        tool(&client.0.control, self).await
+    }
+}
+
+impl Ask for CreateInstance {
+    type Reply = Attached;
+
+    async fn ask(self, client: &Client) -> anyhow::Result<Attached> {
+        let Self { lifetime } = self;
+        let made = client.request(MakeInstance { lifetime }).await?;
+        let hold = lifetime == Lifetime::Connection;
+        client.attach(made.instance, hold).await
+    }
+}
+
+impl Ask for AttachInstance {
+    type Reply = Attached;
+
+    async fn ask(self, client: &Client) -> anyhow::Result<Attached> {
+        client.attach(self.instance, false).await
+    }
+}
+
+impl Ask for ResumeInstance {
+    type Reply = Attached;
+
+    async fn ask(self, client: &Client) -> anyhow::Result<Attached> {
+        client.attach(self.instance, true).await
+    }
+}
+
+impl Ask for StartCall {
+    type Reply = RecordId;
+
+    async fn ask(self, client: &Client) -> anyhow::Result<RecordId> {
+        let Self {
+            instance,
+            side,
+            profile,
+            hook,
+            input,
+            session,
+            caller,
+        } = self;
+        let Connected {
+            exports,
+            control,
+            welcome,
+            ..
+        } = &*client.0;
+        // One it doesn't have is for the harness to refuse.
+        let patch = welcome.profiles(side).get(&profile);
+        let name = patch.map_or_else(|| profile.clone(), |p| tool_name(&profile, p, &hook));
+        let (server, name) = match side {
+            Side::Image => (exports, name),
+            Side::Runner => (control, format!("{RUNNER}{name}")),
+        };
+        let mut said = json!({meta::INSTANCE: instance, meta::SESSION: session});
+        if let Some(caller) = caller {
+            said[meta::CALLER] = json!(caller);
+        }
+        let params = json!({"name": name, "arguments": input, "_meta": said});
+        let result = server.request("tools/call", params).await?;
+        if let Some(task) = result["taskId"].as_str() {
+            return Ok(task.parse::<TaskId>()?.root);
+        }
+        let why = result["content"][0]["text"].as_str();
+        let why = why.unwrap_or("the harness didn't start the call");
+        Err(RpcError::new(-32602, why).into())
+    }
+}
+
+impl Ask for CancelCall {
+    type Reply = ();
+
+    async fn ask(self, client: &Client) -> anyhow::Result<()> {
+        let Self { instance, root } = self;
+        let id = TaskId { instance, root };
+        let params = json!({"taskId": id.to_string()});
+        client.0.control.request("tasks/cancel", params).await?;
+        Ok(())
+    }
 }

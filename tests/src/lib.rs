@@ -1,6 +1,7 @@
 //! Shared fixtures for the workspace's integration tests.
 
 use std::collections::VecDeque;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -12,6 +13,7 @@ use ivagent::serve::Workspace;
 use ivagent::{ExportInstance, FactoryBinding, Makes, RemoteFactory, Runtime};
 use ivcore::{HarnessHandle, Principal, Schema};
 use ivllm::{FinishReason, Message, Provider, ProviderError, Request, Response, ToolChoice, Usage};
+use tokio::net::{TcpListener, TcpStream};
 
 pub mod mcp;
 
@@ -53,6 +55,24 @@ pub fn serve(handler: Arc<dyn Handler>) -> McpServer {
         url,
         auth: Auth::None,
     })
+}
+
+/// Passes connections on to `to`, until it's aborted: then both ends see them
+/// fail, and nobody can connect. Returns where it listens.
+pub async fn relay(to: SocketAddr) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let relaying = tokio::spawn(async move {
+        let mut relays = tokio::task::JoinSet::new();
+        loop {
+            let (mut near, _) = listener.accept().await.unwrap();
+            relays.spawn(async move {
+                let mut far = TcpStream::connect(to).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut near, &mut far).await;
+            });
+        }
+    });
+    (address, relaying)
 }
 
 /// What a [`ScriptedProvider`] received in one request.

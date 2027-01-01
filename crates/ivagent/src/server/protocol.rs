@@ -1,9 +1,10 @@
-//! What a harness and its clients say to each other: JSON-RPC 2.0, as MCP
-//! is. The harness's methods are named `iv/…`.
+//! What a harness and its clients say to each other, beyond MCP.
 //!
-//! A client says [`Hello`] first. Then it creates an export instance, or
-//! attaches to one, and is sent [`Notice`]s of what happens in it until it
-//! disconnects.
+//! A client's calls are the tools that `/mcp` serves to everyone, made as tasks.
+//! Everything else it does is at [`CONTROL`](super::CONTROL), an MCP server too:
+//! each [`Method`] is a tool there, and an instance is an event type, whose
+//! events are [`Notice`]s. [`Client`](super::Client) makes all of this one
+//! connection.
 
 use std::fmt;
 
@@ -22,37 +23,95 @@ use crate::trigger::Trigger;
 
 /// The version of the protocol. A client and a harness of different ones
 /// don't talk.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
-/// A request, as its params.
+/// A tool at [`CONTROL`](super::CONTROL), as its arguments.
 pub trait Method: Serialize + DeserializeOwned + Send {
     const NAME: &'static str;
+    const DESCRIPTION: &'static str;
     type Reply: Serialize + DeserializeOwned + Send;
 }
 
 macro_rules! methods {
-    ($($params:ident => $name:literal -> $reply:ty;)*) => {
+    ($($params:ident => $name:literal -> $reply:ty: $description:literal;)*) => {
         $(impl Method for $params {
             const NAME: &'static str = $name;
+            const DESCRIPTION: &'static str = $description;
             type Reply = $reply;
         })*
+
+        /// Every [`Method`]'s name and description.
+        pub(super) const METHODS: &[(&str, &str)] = &[$(($name, $description)),*];
     };
 }
 
 methods! {
-    Hello => "iv/hello" -> Welcome;
-    CreateInstance => "iv/instances/create" -> Attached;
-    AttachInstance => "iv/instances/attach" -> Attached;
-    ResumeInstance => "iv/instances/resume" -> Attached;
-    ListInstances => "iv/instances/list" -> Vec<InstanceInfo>;
-    CloseInstance => "iv/instances/close" -> ();
-    StartCall => "iv/calls/start" -> RecordId;
-    CancelCall => "iv/calls/cancel" -> ();
-    SayToCall => "iv/calls/say" -> bool;
-    CreateSession => "iv/sessions/create" -> Session;
-    ListSessions => "iv/sessions/list" -> Vec<Session>;
-    ReadSession => "iv/sessions/read" -> Vec<Entry>;
-    ReadConversation => "iv/conversations/read" -> Vec<Message>;
+    Describe => "harness.describe" -> Welcome:
+        "Says who the client is taken for, and what it can call.";
+    MakeInstance => "instances.create" -> InstanceInfo:
+        "Makes an instance of the image's exported world.";
+    ListInstances => "instances.list" -> Vec<InstanceInfo>: "Lists your instances.";
+    CloseInstance => "instances.close" -> ():
+        "Closes an instance, cancelling what's running in it.";
+    SayToCall => "calls.say" -> bool: "Tells a running call's agent something.";
+    CreateSession => "sessions.create" -> SessionInfo: "Starts a session.";
+    ListSessions => "sessions.list" -> Vec<SessionInfo>: "Lists your sessions.";
+    ReadSession => "sessions.read" -> Vec<Entry>: "Reads a session's messages.";
+    ReadConversation => "conversations.read" -> Vec<Message>:
+        "Reads a conversation that ran in an instance.";
+}
+
+/// What the `_meta` of a call to an exported tool may say, by key. They need the
+/// call to be a task.
+pub mod meta {
+    /// The instance to call into, rather than one made for the call.
+    pub const INSTANCE: &str = "iv/instance";
+    /// The session the call is in, as a [`SessionRef`](super::SessionRef),
+    /// whichever profile that's with, or `null` for none.
+    pub const SESSION: &str = "iv/session";
+    /// What in the client made the call, e.g. `tui` or `trigger:voice`.
+    pub const CALLER: &str = "iv/caller";
+}
+
+/// The event type of what happens in an instance, which the subscription's
+/// arguments, [`Subscribe`], name.
+pub const INSTANCE_EVENT: &str = "instance";
+
+/// Subscribes to an instance. The first event is a [`Snapshot`], and the rest are
+/// [`Notice`]s.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Subscribe {
+    pub instance: InstanceRef,
+    /// Whether an instance that lasts as long as a connection lasts as long as
+    /// this subscription, in place of any earlier one.
+    #[serde(default)]
+    pub hold: bool,
+}
+
+/// What an instance was like when a client subscribed.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "method", content = "params")]
+pub enum Snapshot {
+    #[serde(rename = "iv/attached")]
+    Attached(Attached),
+}
+
+/// Names a session to its owner, who can't make one up. A call that continues a
+/// session takes one, and returns it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SessionRef(String);
+
+impl SessionRef {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for SessionRef {
+    fn from(signed: String) -> Self {
+        Self(signed)
+    }
 }
 
 /// Names an export instance, whichever server runs it. It's only text: each
@@ -88,11 +147,7 @@ impl fmt::Display for InstanceRef {
 // MARK: Greeting
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Hello {
-    pub version: u32,
-    /// What the client is, for logs, e.g. `ivtui`.
-    pub client: String,
-}
+pub struct Describe {}
 
 /// Who the harness takes the client for, and what it can call.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -142,21 +197,28 @@ pub struct Profile {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Lifetime {
-    /// Until the client that made it hangs up. If its connection drops
-    /// instead, the instance is kept a little while, for the client to
-    /// connect again and take it back with [`ResumeInstance`].
+    /// As long as the client that made it is subscribed to it. If that ends,
+    /// the instance is kept a little while, for the client to connect again and
+    /// take it back with [`ResumeInstance`].
     Connection,
     /// Until its time limit, whoever is connected: `seconds`, or the most the
     /// harness allows, whichever is less.
     Detached { seconds: Option<u64> },
 }
 
+/// Makes an instance, without attaching to it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MakeInstance {
+    pub lifetime: Lifetime,
+}
+
+/// Makes an instance and attaches to it.
+#[derive(Clone, Debug)]
 pub struct CreateInstance {
     pub lifetime: Lifetime,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct AttachInstance {
     pub instance: InstanceRef,
 }
@@ -165,7 +227,7 @@ pub struct AttachInstance {
 /// one on an earlier connection. One that lasts as long as a connection lasts
 /// as long as this one instead, even if the harness hasn't noticed yet that
 /// the earlier one dropped.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct ResumeInstance {
     pub instance: InstanceRef,
 }
@@ -214,19 +276,19 @@ pub struct CallInfo {
 
 /// Calls a patch, answering with its Root Frame once it's started. How it
 /// ends comes as [`Notice::Ended`].
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct StartCall {
     pub instance: InstanceRef,
     pub side: Side,
     pub profile: String,
     pub hook: NodeId,
     pub input: Value,
-    pub session: Option<SessionId>,
+    pub session: Option<SessionRef>,
     /// What in the client made the call, e.g. `tui` or `trigger:voice`.
     pub caller: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct CancelCall {
     pub instance: InstanceRef,
     pub root: RecordId,
@@ -243,6 +305,13 @@ pub struct SayToCall {
 
 // MARK: Sessions
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SessionInfo {
+    #[serde(flatten)]
+    pub session: Session,
+    pub signed: SessionRef,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CreateSession {
     pub profile: String,
@@ -254,7 +323,7 @@ pub struct ListSessions {}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReadSession {
-    pub session: SessionId,
+    pub session: SessionRef,
 }
 
 /// Reads a conversation that ran in an instance, e.g. a subagent's, which

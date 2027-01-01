@@ -21,8 +21,8 @@ use graphile_worker::{IntoTaskHandlerResult, TaskHandler, Worker, WorkerContext,
 use ivagent::Side;
 use ivagent::server::protocol::{CallInfo, Closed, InstanceRef};
 use ivagent::server::work::{
-    AskedCall, Due, ENDED, FOLLOWING, KeptInstance, LeftCall, PUBLISHED, Published, Said, closed,
-    place,
+    ANSWERED, AskedCall, Due, ENDED, FOLLOWING, KeptInstance, LeftCall, PUBLISHED, Published, Said,
+    closed, place,
 };
 use ivagent::server::{Lost, WorkStore};
 use ivcore::{CallOutcome, InstanceId, Principal, RecordId, RecordState, SessionId, StoredRecord};
@@ -71,7 +71,7 @@ pub(crate) const KEPT: &str = "with recursive kept as ( \
        select r.id from activation_records r join kept on r.parent_id = kept.id \
      )";
 
-const INSTANCE: &str = "select i.name, i.owner, i.created_at, i.expires_at, i.closing, \
+const INSTANCE: &str = "select i.name, i.owner, i.created_at, i.expires_at, i.single, i.closing, \
        (select count(*) from instance_calls c \
         where c.instance = i.name and c.outcome is null) as running \
      from instances i";
@@ -390,8 +390,25 @@ pub(crate) async fn end_call(
     if ended > 0 {
         sqlx::query("delete from instance_messages where root = $1")
             .bind(root)
-            .execute(connection)
+            .execute(&mut *connection)
             .await?;
+        // One made for the call goes soon after it.
+        let single: Option<(String, DateTime<Utc>)> = sqlx::query_as(
+            "update instances set expires_at = soon, close_at = soon \
+             from (select i.name as made, \
+                     least(i.expires_at, now() + make_interval(secs => $2)) as soon \
+                   from instances i join instance_calls c on c.instance = i.name \
+                   where c.root = $1 and i.single) as ending \
+             where name = made returning name, expires_at",
+        )
+        .bind(root)
+        .bind(ANSWERED.as_secs_f64())
+        .fetch_optional(&mut *connection)
+        .await?;
+        if let Some((instance, until)) = single {
+            let wait = (until - Utc::now()).to_std().unwrap_or_default();
+            schedule_close(connection, &instance, wait).await?;
+        }
     }
     Ok(())
 }
@@ -409,6 +426,7 @@ struct InstanceRow {
     owner: String,
     created_at: DateTime<Utc>,
     expires_at: Option<DateTime<Utc>>,
+    single: bool,
     closing: Option<String>,
     running: i64,
 }
@@ -425,6 +443,7 @@ impl TryFrom<InstanceRow> for KeptInstance {
             owner: row.owner.into(),
             created_at: row.created_at,
             expires_at: row.expires_at,
+            single: row.single,
             running: row.running.try_into()?,
             closing: closing.transpose()?,
         })
@@ -750,8 +769,8 @@ impl WorkStore for PgWork {
         sqlx::query(
             "insert into instances \
                (name, pool, image, server, owner, created_at, expires_at, close_at, \
-                holder, holder_server) \
-             values ($1, $2, $3, $4, $5, $6, $7, $7, $8, $9)",
+                holder, holder_server, single) \
+             values ($1, $2, $3, $4, $5, $6, $7, $7, $8, $9, $10)",
         )
         .bind(instance.instance.as_str())
         .bind(&self.place.pool)
@@ -762,6 +781,7 @@ impl WorkStore for PgWork {
         .bind(instance.expires_at)
         .bind(held.then_some(holder))
         .bind(held.then_some(self.id))
+        .bind(instance.single)
         .execute(&mut *tx)
         .await?;
         if let Some(expires_at) = instance.expires_at {

@@ -69,7 +69,7 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
             eprintln!("{failed} calls couldn't go on; attach to their instances to see why");
         }
     }
-    eprintln!("serving {} on ws://{address}", image.hash());
+    eprintln!("serving {} on http://{address}", image.hash());
     eprintln!(
         "its exports are MCP tools at http://{address}{}",
         mcp::server::PATH

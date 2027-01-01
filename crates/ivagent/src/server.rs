@@ -1,79 +1,105 @@
-//! A harness as a server: clients make export instances of the image it runs
-//! and call into them, over a connection that needn't last as long as they
-//! do.
+//! A harness served to clients, which may come and go while it runs.
 //!
-//! [`Host`] is the harness's end, and [`Client`] a client's. They're joined by
-//! a [`Link`]: in one process, a [`pair`] of them, or a WebSocket ([`listen`]
-//! and [`dial`]). To other MCP clients, a harness is an MCP server, whose tools
-//! are the image's exports.
+//! A [`Host`] runs a linked harness and answers its clients over MCP: what the
+//! image exports at [`EXPORTS`], for anyone, and the rest of what ivtui does at
+//! [`CONTROL`]. No connection lasts from one request to the next, except that an
+//! instance tells each client attached to it what happens there for as long as
+//! the client listens. A [`Client`] makes those one connection, whether it's in
+//! the same process or reaches the harness over HTTP.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Context;
+use async_trait::async_trait;
 use axum::Router;
-use axum::extract::ws::{self, WebSocketUpgrade};
-use axum::extract::{DefaultBodyLimit, FromRequestParts, Json, State};
+use axum::extract::{DefaultBodyLimit, FromRequestParts, State};
 use axum::http::uri::Authority;
 use axum::http::{HeaderMap, StatusCode, header, request};
-use axum::response::Response;
-use axum::routing::{any, post};
-use futures::{Sink, SinkExt, Stream, StreamExt};
+use axum::response::{Json, Response};
+use axum::routing::post;
+use futures::{StreamExt, TryStreamExt};
 use serde_json::Value;
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
-use tokio_tungstenite::tungstenite;
-use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio::net::TcpListener;
 use url::Url;
 
+mod access;
 pub mod client;
+mod controls;
 mod exports;
 pub mod host;
 pub mod protocol;
+mod tasks;
 pub mod work;
 
+use crate::address::Side;
 use crate::mcp;
+use crate::mcp::stateless::{Answer, Channel, Http};
+use access::Access;
+use controls::Controls;
 use exports::Exports;
 
 pub use client::{Client, Notices};
 pub use host::{Host, Identity, Options, Resumed};
 pub use work::{Lost, MemoryWork, WorkStore};
 
-/// Where a harness serves its clients.
-pub const PATH: &str = "/iv";
+/// Where a harness serves what its image exports.
+pub const EXPORTS: &str = mcp::server::PATH;
 
-/// How many messages wait to be sent before whoever sends the next waits too.
-const QUEUE: usize = 256;
+/// Where it serves what ivtui does besides calling those, apart from them so
+/// that a model given the exports isn't given this.
+pub const CONTROL: &str = "/control";
 
-/// The largest message: a session's whole transcript, images and all.
-const MESSAGE_LIMIT: usize = 256 * 1024 * 1024;
-
-/// One end of a connection between a client and a harness, carrying JSON-RPC
-/// messages. Dropping it hangs up.
-pub struct Link {
-    pub(crate) sender: mpsc::Sender<Value>,
-    pub(crate) receiver: mpsc::Receiver<Value>,
-    /// Whether the connection failed, rather than the other end hanging up.
-    /// It's known once `receiver` ends.
-    pub(crate) dropped: Arc<AtomicBool>,
+/// What a harness serves, each at its own address.
+#[derive(Clone, Copy, Debug)]
+enum Served {
+    Exports,
+    Control,
 }
 
-/// Returns the two ends of a connection within the process.
-pub fn pair() -> (Link, Link) {
-    let (to_host, from_client) = mpsc::channel(QUEUE);
-    let (to_client, from_host) = mpsc::channel(QUEUE);
-    let client = Link {
-        sender: to_host,
-        receiver: from_host,
-        dropped: Arc::default(),
-    };
-    let host = Link {
-        sender: to_client,
-        receiver: from_client,
-        dropped: Arc::default(),
-    };
-    (client, host)
+impl Served {
+    /// Answers `message`, which `identity` posted with `headers`.
+    async fn answer(
+        self,
+        host: Arc<Host>,
+        identity: Identity,
+        headers: &HeaderMap,
+        message: Value,
+    ) -> Response {
+        let access = Access { host, identity };
+        let handler: Arc<dyn mcp::server::Handler> = match self {
+            Self::Exports => Arc::new(Exports::new(access, Side::Image)),
+            Self::Control => Arc::new(Controls::new(access)),
+        };
+        mcp::server::answer(handler, headers, message).await
+    }
+}
+
+// MARK: In the same process
+
+/// Reaches a host in this process, as `identity`.
+struct Here {
+    host: Arc<Host>,
+    identity: Identity,
+    served: Served,
+}
+
+#[async_trait]
+impl Channel for Here {
+    async fn post(&self, headers: HeaderMap, message: Value) -> anyhow::Result<Answer> {
+        let (host, identity) = (self.host.clone(), self.identity.clone());
+        let response = self.served.answer(host, identity, &headers, message).await;
+        let (parts, body) = response.into_parts();
+        let body = body.into_data_stream();
+        Ok(Answer {
+            status: parts.status,
+            headers: parts.headers,
+            body: body
+                .map_ok(|part| part.to_vec())
+                .map_err(Into::into)
+                .boxed(),
+        })
+    }
 }
 
 impl Host {
@@ -83,13 +109,16 @@ impl Host {
         identity: Identity,
         name: &str,
     ) -> anyhow::Result<(Client, Notices)> {
-        let (client, host) = pair();
-        tokio::spawn(self.clone().serve(identity, host));
-        Client::connect(client, name).await
+        let here = |served| Here {
+            host: self.clone(),
+            identity: identity.clone(),
+            served,
+        };
+        Client::connect(here(Served::Exports), here(Served::Control), name).await
     }
 }
 
-// MARK: WebSockets
+// MARK: HTTP
 
 /// Binds `address` for [`serve`]. It has to be this machine's own: the
 /// harness authenticates no one, and takes every client for the local user.
@@ -105,13 +134,21 @@ pub async fn listen(address: SocketAddr) -> anyhow::Result<TcpListener> {
         .with_context(|| format!("listening on {address}"))
 }
 
-/// Serves `host` to clients that connect to `listener`, from [`listen`]: its
-/// own at [`PATH`], and MCP's at [`mcp::server::PATH`].
+/// Serves `host` to clients that connect to `listener`, from [`listen`], at
+/// [`EXPORTS`] and [`CONTROL`].
 pub async fn serve(listener: TcpListener, host: Arc<Host>) -> std::io::Result<()> {
-    let mcp = post(answer).layer(DefaultBodyLimit::max(mcp::server::BODY_LIMIT));
+    let at = |served: Served| {
+        let answer = async move |identity: Identity,
+                                 State(host): State<Arc<Host>>,
+                                 headers: HeaderMap,
+                                 Json(message): Json<Value>| {
+            served.answer(host, identity, &headers, message).await
+        };
+        post(answer).layer(DefaultBodyLimit::max(mcp::server::BODY_LIMIT))
+    };
     let router = Router::new()
-        .route(PATH, any(upgrade))
-        .route(mcp::server::PATH, mcp)
+        .route(EXPORTS, at(Served::Exports))
+        .route(CONTROL, at(Served::Control))
         .with_state(host);
     axum::serve(listener, router).await
 }
@@ -136,37 +173,6 @@ impl<S: Sync> FromRequestParts<S> for Identity {
     }
 }
 
-async fn answer(
-    identity: Identity,
-    State(host): State<Arc<Host>>,
-    headers: HeaderMap,
-    Json(message): Json<Value>,
-) -> Response {
-    mcp::server::answer(Arc::new(Exports::new(host, identity)), &headers, message).await
-}
-
-async fn upgrade(
-    identity: Identity,
-    State(host): State<Arc<Host>>,
-    socket: WebSocketUpgrade,
-) -> Response {
-    socket
-        .max_message_size(MESSAGE_LIMIT)
-        .max_frame_size(MESSAGE_LIMIT)
-        .on_upgrade(move |socket| {
-            let link = carry(
-                socket,
-                |text| ws::Message::Text(text.into()),
-                |message| match message {
-                    ws::Message::Text(text) => Frame::Text(text.as_str().to_owned()),
-                    ws::Message::Close(_) => Frame::Close,
-                    _ => Frame::Other,
-                },
-            );
-            host.serve(identity, link)
-        })
-}
-
 /// Whether a `Host` header names this machine as only it can.
 fn loopback(host: &header::HeaderValue) -> bool {
     let Some(authority) = host.to_str().ok().and_then(|h| h.parse::<Authority>().ok()) else {
@@ -180,112 +186,40 @@ fn loopback(host: &header::HeaderValue) -> bool {
             .is_ok_and(|address| address.is_loopback())
 }
 
-/// Connects to the harness served at `url`, e.g. `ws://127.0.0.1:4100`.
-pub async fn dial(url: &str) -> anyhow::Result<Link> {
-    let mut url = Url::parse(url).with_context(|| format!("`{url}` isn't a URL"))?;
-    anyhow::ensure!(url.scheme() == "ws", "`{url}` isn't a `ws://` URL");
-    if url.path() == "/" {
-        url.set_path(PATH);
-    }
-    let addresses = url.socket_addrs(|| None)?;
+/// Connects a client named `name` to the harness served at `url`, e.g.
+/// `http://127.0.0.1:4100`.
+pub async fn dial(url: &str, name: &str) -> anyhow::Result<(Client, Notices)> {
+    let base = Url::parse(url).with_context(|| format!("`{url}` isn't a URL"))?;
+    anyhow::ensure!(
+        base.scheme() != "ws",
+        "harnesses are served over HTTP now, so use `http{}`",
+        url.trim_start_matches("ws")
+    );
+    anyhow::ensure!(base.scheme() == "http", "`{url}` isn't an `http://` URL");
+    let host = base
+        .host_str()
+        .with_context(|| format!("`{url}` names no host"))?;
+    let addresses = base.socket_addrs(|| None)?;
     // Nothing on the way is encrypted, and the harness serves only its own
     // machine.
     anyhow::ensure!(
         addresses.iter().all(|address| address.ip().is_loopback()),
         "`{url}` isn't on this machine"
     );
-    let stream = TcpStream::connect(&*addresses)
-        .await
-        .with_context(|| format!("connecting to {url} (is `ivsrv serve` running?)"))?;
-    stream.set_nodelay(true)?;
-    let config = WebSocketConfig::default()
-        .max_message_size(Some(MESSAGE_LIMIT))
-        .max_frame_size(Some(MESSAGE_LIMIT));
-    let (socket, _) =
-        tokio_tungstenite::client_async_with_config(url.as_str(), stream, Some(config))
-            .await
-            .with_context(|| format!("connecting to {url}"))?;
-    Ok(carry(
-        socket,
-        |text| tungstenite::Message::Text(text.into()),
-        |message| match message {
-            tungstenite::Message::Text(text) => Frame::Text(text.as_str().to_owned()),
-            tungstenite::Message::Close(_) => Frame::Close,
-            _ => Frame::Other,
-        },
-    ))
-}
-
-/// What a socket's message is.
-enum Frame {
-    Text(String),
-    /// The other end is hanging up. A connection that ends without one failed.
-    Close,
-    /// Pings and the like, which are the socket's own.
-    Other,
-}
-
-/// Returns an end of a connection whose messages `socket` carries, each as
-/// text, until either side hangs up.
-fn carry<S, M, E>(
-    socket: S,
-    write: impl Fn(String) -> M + Send + 'static,
-    read: impl Fn(M) -> Frame + Send + 'static,
-) -> Link
-where
-    S: Stream<Item = Result<M, E>> + Sink<M> + Send + 'static,
-    M: Send + 'static,
-    E: std::fmt::Display + Send + 'static,
-{
-    let (near, far) = pair();
-    let (mut sink, mut stream) = socket.split();
-    let Link {
-        sender,
-        mut receiver,
-        ..
-    } = far;
-    let dropped = near.dropped.clone();
-    tokio::spawn(async move {
-        while let Some(message) = receiver.recv().await {
-            if sink.send(write(message.to_string())).await.is_err() {
-                return;
-            }
-        }
-        let _ = sink.close().await;
-    });
-    tokio::spawn(async move {
-        loop {
-            // The socket may be quiet when this side hangs up.
-            let message = tokio::select! {
-                message = stream.next() => message,
-                () = sender.closed() => return,
-            };
-            let text = match message.map(|message| message.map(&read)) {
-                Some(Ok(Frame::Text(text))) => text,
-                Some(Ok(Frame::Other)) => continue,
-                Some(Ok(Frame::Close)) => return,
-                failed => {
-                    if let Some(Err(error)) = failed {
-                        tracing::debug!(%error, "a connection failed");
-                    }
-                    dropped.store(true, Ordering::Release);
-                    return;
-                }
-            };
-            match serde_json::from_str(&text) {
-                Ok(message) => {
-                    if sender.send(message).await.is_err() {
-                        return;
-                    }
-                }
-                Err(error) => {
-                    tracing::debug!(%error, "hanging up on a message that isn't JSON");
-                    return;
-                }
-            }
-        }
-    });
-    near
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        // To those, whatever the name comes to mean.
+        .resolve_to_addrs(host, &addresses)
+        .build()?;
+    let at = |path| {
+        let url = base.join(path)?;
+        anyhow::Ok(Http {
+            client: client.clone(),
+            url,
+        })
+    };
+    let connected = Client::connect(at(EXPORTS)?, at(CONTROL)?, name).await;
+    connected.with_context(|| format!("reaching the harness at {url} (is `ivsrv serve` running?)"))
 }
 
 #[cfg(test)]

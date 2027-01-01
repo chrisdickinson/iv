@@ -58,7 +58,7 @@ enum Command {
         #[arg(long, default_value = "chat")]
         profile: String,
         /// Connects to the harness `ivsrv serve` runs at this address rather
-        /// than running one, e.g. `ws://127.0.0.1:4100`.
+        /// than running one, e.g. `http://127.0.0.1:4100`.
         #[arg(long, env = "IV_SERVER", value_name = "URL")]
         server: Option<String>,
         /// Leaves work running on the server after quitting, for up to this

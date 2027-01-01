@@ -42,6 +42,10 @@ pub const PUBLISHED: Duration = Duration::from_secs(60);
 /// later.
 pub const ENDED: usize = 32;
 
+/// How long an instance made for a [`KeptInstance::single`] call is there once
+/// that's over, for its client to ask how it went.
+pub const ANSWERED: Duration = Duration::from_secs(5 * 60);
+
 /// Another server took this one's place: it was silent for so long that it
 /// seemed to be gone. It can store nothing more, and has to stop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -190,6 +194,9 @@ pub struct KeptInstance {
     pub created_at: DateTime<Utc>,
     /// Its time limit, unless it lasts as long as a connection.
     pub expires_at: Option<DateTime<Utc>>,
+    /// Whether it was made for one call. Its time limit is then no later than
+    /// [`ANSWERED`] after that ends.
+    pub single: bool,
     /// How many of its calls haven't ended.
     pub running: usize,
     /// Why it's closing, if it is.
@@ -387,8 +394,15 @@ impl Tables {
     }
 
     fn end(&mut self, root: RecordId, outcome: &CallOutcome) {
-        if let Some(call) = self.call(root) {
-            let ended = &mut call.asked.info.outcome;
+        let mut rows = self.instances.values_mut();
+        if let Some(row) = rows.find(|row| row.calls.contains_key(&root)) {
+            let ended = &mut row.calls[&root].asked.info.outcome;
+            if ended.is_none() && row.kept.single {
+                let until = Utc::now() + ANSWERED;
+                let until = row.kept.expires_at.map_or(until, |limit| limit.min(until));
+                row.kept.expires_at = Some(until);
+                row.close_at = Some(until);
+            }
             ended.get_or_insert_with(|| outcome.clone());
         }
         self.said.retain(|said| said.root != root);

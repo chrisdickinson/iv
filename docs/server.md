@@ -4,8 +4,8 @@
 any one of them.
 
 ```sh
-ivsrv serve -c iv.kdl -r runner.kdl     # serves on ws://127.0.0.1:4100
-ivcli tui --server ws://127.0.0.1:4100  # or set IV_SERVER
+ivsrv serve -c iv.kdl -r runner.kdl     # serves on http://127.0.0.1:4100
+ivcli tui --server http://127.0.0.1:4100  # or set IV_SERVER
 ```
 
 It takes the harness, runner and database options `ivcli` does. Plain `ivcli`
@@ -179,7 +179,7 @@ its runner.kdl, `ivcli import Iv` writes the interface.
 - **Tools.** Each exported profile is a tool named after it, such as `chat`,
   or one per hook, `<profile>_<hook>`, if its patch has several. The patch's
   [`description`](iv-kdl.md#patch) is the tool's. The runner's own patches
-  aren't served.
+  aren't among them.
 - **Results.** A call returns `{terminal, output}`, as a patch's tool does in
   iv.kdl. One that fails is a tool error.
 - **Sessions.** A call that runs an agent also returns a `session_id`, and
@@ -191,8 +191,9 @@ its runner.kdl, `ivcli import Iv` writes the interface.
   their owner with a key kept in the database, so one that's made up or altered
   is refused, and one that was given still works after the server restarts.
 - **Lifetime.** Each call gets an instance of its own, which closes once the
-  call is answered. Hanging up cancels the call. Only what was said
-  carries over to a call that continues its session, not what the instance held.
+  call is answered. Hanging up cancels the call, unless the client takes calls
+  as [tasks](#the-protocol). Only what was said carries over to a call that
+  continues its session, not what the instance held.
 
 A call with a `progressToken` is sent `notifications/progress` as models write.
 Each `message` is for showing: the last 1,000 bytes of the reasoning or reply
@@ -214,18 +215,41 @@ The server speaks MCP 2025-06-18, which begins with `initialize`, and
 
 ## The protocol
 
-JSON-RPC 2.0 over a WebSocket at `/iv`, one message per text frame. The first
-request is `iv/hello`. The rest are in
-[`protocol.rs`](../crates/ivagent/src/server/protocol.rs).
+Everything is MCP 2026-07-28, which ivtui uses as any client does. What the
+image exports is at `/mcp`. What else ivtui does is an MCP server of its own, at
+`/control`, so a model that's given the exports can't see or use it.
 
-A client that hangs up with a close frame is done, and one whose connection ends
-without it has dropped. `iv/instances/resume` attaches a client to the instance
-it made on an earlier connection, which then lasts as long as the new one.
+**Calls are tasks.** To a client that declares the
+[Tasks](https://github.com/modelcontextprotocol/ext-tasks) extension, every call
+at `/mcp` returns a task at once, and goes on when the client disconnects or the
+server restarts. `tasks/get` says how it went, on any server of the pool, and
+`tasks/cancel` stops it. A task isn't sent progress. Its instance lasts five
+minutes after the call ends, or until the server's `--limit` if that's sooner,
+and the task can't be read after that.
 
-A client is sent notices of what happens in the instances it's attached to:
-each message of a conversation, calls ending, and the tree changing. While a
-model writes a message, `iv/delta` carries what it has written of its reasoning
-and its reply, at most every 50ms. That's only for showing meanwhile. The whole
-message always follows in an `iv/message`, unless writing it fails, so a client
-can ignore deltas or miss some. `openai`, `anthropic` and `bedrock` providers
-stream. With `mistral` and `apple`, a message shows when it's whole.
+The `_meta` of a call made as a task may have:
+
+| | |
+| --- | --- |
+| `iv/instance` | An instance to call into, in place of one made for the call |
+| `iv/session` | The `session_id` of a session to make the call in, whichever profile it's with, or `null` for none |
+| `iv/caller` | What in the client made the call, for its record |
+
+**Instances are events.** At `/control`, `events/stream` subscribes to the
+`instance` event, of the Events extension, whose arguments name the instance.
+The first event has its calls so far. The rest are what happens in it: each
+message of a conversation, calls ending, and the tree changing. With `hold`, an
+instance made to last as long as its client lasts as long as the subscription,
+and for a minute after it, however it ended. A client that's done says so with
+`instances.close`.
+
+While a model writes a message, `iv/delta` carries what it has written of its
+reasoning and its reply, at most every 50ms. That's only for showing meanwhile.
+The whole message always follows in an `iv/message`, unless writing it fails, so
+a client can ignore deltas or miss some. `openai`, `anthropic` and `bedrock`
+providers stream. With `mistral` and `apple`, a message shows when it's whole.
+
+**The rest are tools** at `/control`: `instances.create`, `sessions.list` and so
+on. The runner's own patches are there too, as `runner.<name>`, for its
+triggers. [`protocol.rs`](../crates/ivagent/src/server/protocol.rs) has what
+each takes and returns, which changes along with ivtui.
