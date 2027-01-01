@@ -101,13 +101,16 @@ impl Access {
     }
 
     async fn task(&self, id: &TaskId) -> Result<Value, RpcError> {
+        // A call that ends brings its instance's limit closer, so they're read in
+        // this order: one that's ended comes with the limit it has now.
+        let work = &self.host.options.work;
+        let calls = work.calls(&id.instance).await.map_err(failed)?;
+        // It's only told to the owner.
         let kept = self.find(&id.instance).await;
         let kept = kept.map_err(|error| match error.code {
             -32602 => no_task(id),
             _ => error,
         })?;
-        let work = &self.host.options.work;
-        let calls = work.calls(&id.instance).await.map_err(failed)?;
         let call = calls.into_iter().find(|call| call.root == id.root);
         let CallInfo {
             side,
