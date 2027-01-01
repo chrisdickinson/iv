@@ -108,7 +108,7 @@ impl Browser for SystemBrowser {
 
 /// The `Bearer` challenge of a `WWW-Authenticate` header.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct Challenge {
+pub(crate) struct Challenge {
     pub error: Option<String>,
     pub scope: Option<String>,
     pub resource_metadata: Option<String>,
@@ -183,6 +183,9 @@ struct ResourceMetadata {
     #[serde(default)]
     authorization_servers: Vec<String>,
     scopes_supported: Option<Vec<String>>,
+    /// What its login provider calls iv, which a harness says of itself.
+    #[serde(rename = "iv_client_id")]
+    client_id: Option<String>,
 }
 
 /// RFC 8414 (or OpenID) authorization server metadata.
@@ -261,7 +264,7 @@ struct Registration {
 // MARK: Credentials
 
 /// One server's OAuth credential, shared by a session's requests.
-pub(super) struct Credential {
+pub(crate) struct Credential {
     http: reqwest::Client,
     /// The server's canonical URI, sent as the RFC 8707 `resource`.
     resource: String,
@@ -314,6 +317,9 @@ impl Credential {
     /// starts over.
     pub async fn token(&self) -> Option<String> {
         let mut grant = self.grant.lock().await;
+        if grant.as_ref().is_none_or(|grant| grant.tokens.expiring()) {
+            self.reload(&mut grant);
+        }
         let tokens = &grant.as_ref()?.tokens;
         if !tokens.expiring() {
             return Some(tokens.access_token.clone());
@@ -325,6 +331,40 @@ impl Credential {
                 None
             }
         }
+    }
+
+    /// Takes up what's saved, if anything. Another process may have refreshed
+    /// it, and then the refresh token this one has may be spent.
+    fn reload(&self, grant: &mut Option<Grant>) {
+        if let Some(saved) = load(&self.path, &self.resource) {
+            *grant = Some(saved);
+        }
+    }
+
+    /// Returns another token to try once `sent` is refused, if there's one to be
+    /// had without asking the user.
+    pub async fn renewed(&self, sent: &str) -> Option<String> {
+        let mut grant = self.grant.lock().await;
+        self.reload(&mut grant);
+        let token = &grant.as_ref()?.tokens.access_token;
+        if token != sent {
+            return Some(token.clone());
+        }
+        match self.refresh(&mut grant).await {
+            Ok(token) => Some(token),
+            Err(error) => {
+                tracing::debug!(%error, resource = %self.resource, "refreshing failed");
+                None
+            }
+        }
+    }
+
+    /// Has the user authorize, whatever is saved.
+    pub async fn log_in(&self) -> anyhow::Result<()> {
+        let mut grant = self.grant.lock().await;
+        let authorized = self.authorize(&mut grant, &Challenge::default()).await;
+        authorized.with_context(|| format!("logging in to {}", self.resource))?;
+        Ok(())
     }
 
     /// Answers a challenge to a request that sent `sent`, returning the
@@ -429,11 +469,13 @@ impl Credential {
             }
         }
 
+        let named = resource.as_ref().and_then(|found| found.client_id.as_ref());
+        let client_id = self.config.client_id.as_ref().or(named);
         // A client iv registered with this issuer is kept, along with the
         // port its redirect URI names.
         let registered = grant
             .as_ref()
-            .filter(|grant| grant.issuer == server.issuer && self.config.client_id.is_none())
+            .filter(|grant| grant.issuer == server.issuer && client_id.is_none())
             .and_then(|grant| {
                 let uri = grant.client.registered.as_ref()?;
                 Some((grant.client.clone(), Url::parse(uri).ok()?.port()?))
@@ -456,7 +498,7 @@ impl Credential {
             "http://127.0.0.1:{}/callback",
             listener.local_addr()?.port()
         );
-        let client = match (&self.config.client_id, registered) {
+        let client = match (client_id, registered) {
             (Some(id), _) => Client {
                 id: id.clone(),
                 secret: match &self.config.client_secret_env {

@@ -9,7 +9,7 @@ use ivagent::mcp::RpcError;
 use ivagent::server::protocol::{
     AttachInstance, Attached, CreateInstance, InstanceRef, Lifetime, ResumeInstance,
 };
-use ivagent::server::{Client, Notices};
+use ivagent::server::{Client, LoggedOut, NotAllowed, Notices};
 
 /// The first wait between attempts, which doubles up to [`LONGEST_WAIT`].
 const FIRST_WAIT: Duration = Duration::from_millis(250);
@@ -36,6 +36,8 @@ pub(crate) struct Reconnect {
     redial: Redial,
     instance: InstanceRef,
     expires_at: Option<DateTime<Utc>>,
+    /// Whether the user's been told to log in again.
+    told: bool,
 }
 
 /// A connection to a harness that had dropped.
@@ -52,17 +54,26 @@ impl Reconnect {
             redial,
             instance: attached.info.instance.clone(),
             expires_at: attached.info.expires_at,
+            told: false,
         }
     }
 
     /// Tries until the harness answers, however long that takes. Fails if it
-    /// answers that the TUI can't come back.
+    /// answers that the TUI can't come back, or the first time that it's
+    /// [`LoggedOut`]: that's for the user to see to while this goes on trying.
     pub(crate) async fn run(mut self) -> (Self, anyhow::Result<(Reconnected, Notices)>) {
         let mut wait = FIRST_WAIT;
         loop {
             let attempt = tokio::time::timeout(PATIENCE, self.attempt()).await;
             match attempt {
-                Ok(Ok(connected)) => return (self, Ok(connected)),
+                Ok(Ok(connected)) => {
+                    self.told = false;
+                    return (self, Ok(connected));
+                }
+                Ok(Err(error)) if error.is::<LoggedOut>() && !self.told => {
+                    self.told = true;
+                    return (self, Err(error));
+                }
                 Ok(Err(error)) if refused(&error) || error.is::<Expired>() => {
                     return (self, Err(error));
                 }
@@ -128,5 +139,8 @@ struct Expired;
 /// Whether the harness answered with `error`, rather than the connection
 /// failing.
 pub(crate) fn refused(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| cause.is::<RpcError>())
+    let answers = |cause: &(dyn std::error::Error + 'static)| {
+        cause.is::<RpcError>() || cause.is::<NotAllowed>()
+    };
+    error.chain().any(answers)
 }

@@ -24,7 +24,6 @@ use axum::routing::{get, post};
 use futures::{StreamExt, TryStreamExt};
 use serde_json::Value;
 use tokio::net::TcpListener;
-use url::Url;
 
 mod access;
 pub mod client;
@@ -33,12 +32,13 @@ mod exports;
 pub mod host;
 mod login;
 pub mod protocol;
+mod reach;
 mod tasks;
 pub mod work;
 
 use crate::address::Side;
 use crate::mcp;
-use crate::mcp::stateless::{Answer, Channel, Http};
+use crate::mcp::stateless::{Answer, Channel};
 use access::Access;
 use controls::Controls;
 use exports::Exports;
@@ -46,6 +46,7 @@ use exports::Exports;
 pub use client::{Client, Notices};
 pub use host::{Host, Identity, Options, Resumed};
 pub use login::{Hosted, Identities, Login};
+pub use reach::{LoggedOut, NotAllowed, Reach};
 pub use work::{Lost, MemoryWork, WorkStore};
 
 /// Where a harness serves what its image exports.
@@ -258,40 +259,10 @@ fn loopback(host: &header::HeaderValue) -> bool {
             .is_ok_and(|address| address.is_loopback())
 }
 
-/// Connects a client named `name` to the harness served at `url`, e.g.
-/// `http://127.0.0.1:4100`.
+/// Connects a client named `name` to the harness served at `url`, as
+/// [`Reach::dial`] does.
 pub async fn dial(url: &str, name: &str) -> anyhow::Result<(Client, Notices)> {
-    let base = Url::parse(url).with_context(|| format!("`{url}` isn't a URL"))?;
-    anyhow::ensure!(
-        base.scheme() != "ws",
-        "harnesses are served over HTTP now, so use `http{}`",
-        url.trim_start_matches("ws")
-    );
-    anyhow::ensure!(base.scheme() == "http", "`{url}` isn't an `http://` URL");
-    let host = base
-        .host_str()
-        .with_context(|| format!("`{url}` names no host"))?;
-    let addresses = base.socket_addrs(|| None)?;
-    // Nothing on the way is encrypted, and the harness serves only its own
-    // machine.
-    anyhow::ensure!(
-        addresses.iter().all(|address| address.ip().is_loopback()),
-        "`{url}` isn't on this machine"
-    );
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        // To those, whatever the name comes to mean.
-        .resolve_to_addrs(host, &addresses)
-        .build()?;
-    let at = |path| {
-        let url = base.join(path)?;
-        anyhow::Ok(Http {
-            client: client.clone(),
-            url,
-        })
-    };
-    let connected = Client::connect(at(EXPORTS)?, at(CONTROL)?, name).await;
-    connected.with_context(|| format!("reaching the harness at {url} (is `ivsrv serve` running?)"))
+    Reach::new(url)?.dial(name).await
 }
 
 #[cfg(test)]

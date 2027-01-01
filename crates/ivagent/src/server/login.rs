@@ -45,6 +45,7 @@ pub(super) const METADATA: &str = "/.well-known/oauth-protected-resource";
 pub struct Hosted {
     url: Url,
     issuer: String,
+    client_id: Option<String>,
 }
 
 impl Hosted {
@@ -69,7 +70,14 @@ impl Hosted {
         Ok(Self {
             url,
             issuer: issuer.to_owned(),
+            client_id: None,
         })
+    }
+
+    /// Tells `ivcli` that the issuer calls it `client_id`. Otherwise each one
+    /// registers itself, if the issuer lets it.
+    pub fn with_client(self, client_id: Option<String>) -> Self {
+        Self { client_id, ..self }
     }
 
     pub fn url(&self) -> &Url {
@@ -92,11 +100,16 @@ impl Hosted {
 
     /// Returns what a client needs to know to log in to `served`.
     pub(super) fn metadata(&self, served: Served) -> Value {
-        json!({
+        let mut metadata = json!({
             "resource": self.resource(served),
             "authorization_servers": [self.issuer],
             "bearer_methods_supported": ["header"],
-        })
+        });
+        // It isn't other clients'.
+        if let (Served::Control, Some(client_id)) = (served, &self.client_id) {
+            metadata["iv_client_id"] = json!(client_id);
+        }
+        metadata
     }
 }
 

@@ -1,11 +1,13 @@
 //! A client's end of a harness.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use anyhow::Context;
 use ivcore::RecordId;
 use serde_json::{Value, json};
+use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
@@ -41,6 +43,9 @@ struct Connected {
     control: Stateless,
     welcome: Welcome,
     notify: Notify,
+    /// Whether the harness only stopped telling, as it does once the token it
+    /// was asked with has expired.
+    lapsed: Arc<AtomicBool>,
     /// Reads what happens in each instance the client is attached to.
     attached: Mutex<JoinSet<()>>,
 }
@@ -84,6 +89,7 @@ impl Client {
             control,
             welcome,
             notify: Arc::new(Mutex::new(Some(notify))),
+            lapsed: Arc::default(),
             attached: Mutex::default(),
         }));
         Ok((client, notices))
@@ -97,6 +103,12 @@ impl Client {
     /// Whether the harness is still there, as far as is known.
     pub fn is_connected(&self) -> bool {
         lock(&self.0.notify).is_some()
+    }
+
+    /// Whether it's disconnected only because its login was due to be renewed,
+    /// which connecting again does.
+    pub fn lapsed(&self) -> bool {
+        self.0.lapsed.load(Ordering::SeqCst)
     }
 
     /// Asks something of the harness, and returns its reply. If it refuses,
@@ -118,12 +130,16 @@ impl Client {
         let first = events.next().await?;
         let first = first.context("the harness hung up instead of attaching")?;
         let Snapshot::Attached(attached) = serde_json::from_value(first)?;
-        let notify = self.0.notify.clone();
+        let (notify, lapsed) = (self.0.notify.clone(), self.0.lapsed.clone());
         let mut attached_to = lock(&self.0.attached);
         while attached_to.try_join_next().is_some() {}
         attached_to.spawn(async move {
             if let Err(error) = events.tell(&notify).await {
                 tracing::debug!("the harness disconnected: {error:#}");
+                // Only the first says why: the rest end because of it.
+                if lock(&notify).is_some() {
+                    lapsed.store(error.is::<Lapsed>(), Ordering::SeqCst);
+                }
                 // The others will find that it's gone too.
                 lock(&notify).take();
             }
@@ -139,6 +155,11 @@ async fn tool<M: Method>(control: &Stateless, arguments: M) -> anyhow::Result<M:
     let reply = result["structuredContent"]["reply"].take();
     serde_json::from_value(reply).with_context(|| format!("reading the reply to `{}`", M::NAME))
 }
+
+/// The harness stopped telling of an instance that's still there.
+#[derive(Debug, Error)]
+#[error("the login it was listening with has expired")]
+struct Lapsed;
 
 /// The events of an instance.
 struct Subscription {
@@ -177,7 +198,7 @@ impl Subscription {
     async fn tell(mut self, notify: &Notify) -> anyhow::Result<()> {
         loop {
             let data = self.next().await?;
-            let data = data.context("it stopped telling of an instance that's still there")?;
+            let data = data.ok_or(Lapsed)?;
             let notice: Notice = match serde_json::from_value(data) {
                 Ok(notice) => notice,
                 Err(error) => {
