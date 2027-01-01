@@ -1,5 +1,7 @@
 /target
 /iv.log
+# What the TUI's own harness keeps, if tui.kdl says to.
+/tui.db*
 # Built images; `ivcli build -o harness.ivimg`.
 *.ivimg
 /.env

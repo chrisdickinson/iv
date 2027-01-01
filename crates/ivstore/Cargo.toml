@@ -1,6 +1,6 @@
 [package]
 name = "ivstore"
-description = "Postgres persistence for conversations and the activation tree."
+description = "Postgres and SQLite persistence for conversations and the activation tree."
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
@@ -15,6 +15,7 @@ graphile_worker.workspace = true
 ivagent.workspace = true
 ivcore = { workspace = true, features = ["sqlx"] }
 ivllm = { workspace = true, features = ["sqlx"] }
+rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true

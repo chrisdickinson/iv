@@ -1,11 +1,15 @@
 // tui.kdl: the TUI's own harness, for patches that work on the prompt. The TUI
 // runs it beside itself, wherever the harness it talks to is, so `/voice` hears
 // this machine's microphone and `/refine` uses this machine's model. It's
-// written as runner.kdl is, and has only its own patches: no iv.kdl, and no
-// database. What they do ends when the TUI quits.
+// written as runner.kdl is, and has only its own patches: no iv.kdl. What they do
+// ends when the TUI quits.
 //
 // The TUI looks for it beside `--runner`, or where `--tui` says, and does without
 // it if there's none. Relative paths resolve against this file's directory.
+
+// Keeps what they're given and return, including what you dictate, in a file here.
+// Without it, that's forgotten when the TUI quits. See docs/server.md.
+// database_url "sqlite:tui.db"
 
 // Runs `refine`. Any provider runner.kdl may have works here; see there.
 provider main {

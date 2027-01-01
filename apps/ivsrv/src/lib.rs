@@ -15,7 +15,7 @@ use ivagent::{
 };
 use ivconfig::{Config, RunnerConfig};
 use ivcore::{HarnessHandle, TreeStore};
-use ivstore::{PgStore, Place};
+use ivstore::{PgStore, Place, SqliteStore};
 use tokio::sync::broadcast;
 
 /// How long an exit waits for instances to be cleaned up.
@@ -58,6 +58,10 @@ impl Deployed {
                 "no database configured: set `database_url` in the runner, DATABASE_URL, or \
                  --memory",
             )?;
+        anyhow::ensure!(
+            SqliteStore::path(url).is_none(),
+            "only the TUI's own harness can keep things in SQLite; use a Postgres URL, or --memory"
+        );
         let store = PgStore::connect(url)
             .await
             .context("connecting to postgres (is it running? try `just setup`, or --memory)")?;
@@ -177,18 +181,24 @@ impl Harness {
     }
 
     /// Links only the patches `runner` declares, for its triggers to call: a
-    /// frontend's own harness. It keeps nothing after the process ends.
+    /// frontend's own harness. It keeps what they do in the SQLite file
+    /// `database_url` names, if it does, and otherwise nothing after the
+    /// process ends.
     pub fn own(runner: RunnerConfig) -> anyhow::Result<Self> {
-        anyhow::ensure!(
-            runner.database_url.is_none(),
-            "a frontend's harness keeps nothing; remove `database_url`"
-        );
         anyhow::ensure!(
             runner.hosted.is_none(),
             "a frontend's harness is its own; remove `serve`"
         );
-        let store = Arc::new(MemoryStore::default());
-        Self::link(&Image::default(), runner, store, None)
+        let Some(url) = &runner.database_url else {
+            let store = Arc::new(MemoryStore::default());
+            return Self::link(&Image::default(), runner, store, None);
+        };
+        let path = SqliteStore::path(url).context(
+            "a frontend's harness keeps what it does in a file: set `database_url` to \
+             \"sqlite:<path>\", or remove it",
+        )?;
+        let store = Arc::new(SqliteStore::open(&runner.root.join(path))?);
+        Self::link(&Image::default(), runner, store.clone(), Some(store))
     }
 
     /// Checks each factory, so one that can't make instances is known
@@ -278,16 +288,74 @@ impl Harness {
 mod tests {
     use std::path::Path;
 
+    use ivcore::{CallOptions, Principal};
+    use serde_json::json;
+
     use super::*;
 
     #[tokio::test]
-    async fn test_own_refuses_a_database() {
+    async fn test_own_refuses_postgres() {
         let path = Path::new("tui.kdl");
         let runner = RunnerConfig::parse(r#"database_url "postgres://localhost/iv""#, path);
         let error = Harness::own(runner.unwrap()).err().unwrap();
         assert_eq!(
             error.to_string(),
-            "a frontend's harness keeps nothing; remove `database_url`"
+            "a frontend's harness keeps what it does in a file: set `database_url` to \
+             \"sqlite:<path>\", or remove it"
         );
+    }
+
+    #[tokio::test]
+    async fn test_own_keeps_what_it_does_beside_its_runner() {
+        let dir = std::env::temp_dir().join(format!("iv-own-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let text = r#"
+database_url "sqlite:tui.db"
+patch tidy {
+    hook start {
+        param text "string"
+        out "say"
+    }
+    render say {
+        field text "tidied {{text}}"
+        out "reply"
+    }
+    terminal reply { param text "string" }
+}
+"#;
+        let runner = RunnerConfig::parse(text, &dir.join("tui.kdl")).unwrap();
+        let harness = Harness::own(runner).unwrap();
+        let owner = Principal::local();
+        let export = harness.runtime.instantiate_minting(&harness.handle, owner);
+        let export = export.unwrap();
+        let input = json!({"text": "this"});
+        let call = export
+            .runner()
+            .unwrap()
+            .call("tidy", "start", input, CallOptions::default());
+        let outcome = json!(call.unwrap().outcome().await);
+        harness.handle.flush().await;
+
+        let database = rusqlite::Connection::open(dir.join("tui.db")).unwrap();
+        let logged: (String, String) = database
+            .query_row(
+                "select made.detail ->> '$.input.text', ended.detail ->> 'outcome' \
+                 from activation_events made join activation_events ended using (record_id) \
+                 where made.detail ->> 'hook' = 'start' and ended.kind = 'returned'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(logged.0, "this");
+        let logged: serde_json::Value = serde_json::from_str(&logged.1).unwrap();
+        assert_eq!(logged, outcome);
+        assert_eq!(logged["data"], json!({"text": "tidied this"}));
+        let left: u32 = database
+            .query_row("select count(*) from activation_records", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(left, 0);
     }
 }

@@ -67,6 +67,10 @@ percent-encoding = "2.3.2"
 rmpv = "1.3.1"
 # `form` posts OAuth token and refresh requests.
 reqwest = { version = "0.13.5", features = ["form", "json"] }
+# The TUI's own harness can keep what it does in a file. `bundled` builds SQLite
+# in, so there's none to install. Only one `libsqlite3-sys` may be in the tree, so
+# this can't pass the one sqlx 0.9 allows, though nothing builds sqlx's.
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "chrono"] }
 serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 # Hashes harness images, which name their content by SHA-256, and signs instance

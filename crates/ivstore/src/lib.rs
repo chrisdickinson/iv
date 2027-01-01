@@ -1,4 +1,5 @@
-//! Postgres storage for conversations, the Activation Tree, and instances.
+//! Postgres storage for conversations, the Activation Tree, and instances, and
+//! SQLite storage for the first two, for a harness that only one frontend uses.
 
 use std::sync::{Arc, OnceLock};
 
@@ -18,9 +19,11 @@ use uuid::Uuid;
 use work::{KEPT, end_call};
 
 mod identities;
+mod sqlite;
 mod work;
 
 pub use identities::{AllowError, Allowed, Removed};
+pub use sqlite::SqliteStore;
 pub use work::{PgWork, Place};
 
 #[derive(Clone, Debug)]
@@ -41,7 +44,7 @@ const PRESENCE: i64 = 0x6976_0001;
 /// the others from taking over.
 const IDLE: &str = "set idle_in_transaction_session_timeout = '10s'";
 
-/// What [`PgStore::settle`] cleaned up.
+/// What [`PgStore::settle`], or opening a [`SqliteStore`], cleaned up.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Settled {
     pub abandoned: u64,
