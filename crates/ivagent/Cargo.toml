@@ -20,6 +20,8 @@ ignore.workspace = true
 indexmap.workspace = true
 ivcore.workspace = true
 ivllm.workspace = true
+# Checks the tokens that clients of a hosted harness log in with.
+jsonwebtoken.workspace = true
 regex.workspace = true
 # Streamable HTTP, the MCP transport for remote servers.
 reqwest.workspace = true

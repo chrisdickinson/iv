@@ -1,12 +1,15 @@
 //! A harness served to clients: whose things each can see, and how long work
 //! lasts.
 
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use chrono::Utc;
 use indexmap::IndexMap;
+use iv_tests::login::Issuer;
 use iv_tests::{ScriptedProvider, relay};
 use ivagent::mcp::stateless::{Http, Message as StatelessMessage, Stateless};
 use ivagent::mcp::{self, McpServer, Transport};
@@ -15,12 +18,14 @@ use ivagent::server::protocol::{
     CreateSession, InstanceRef, Lifetime, ListInstances, ListSessions, Notice, ReadConversation,
     ReadSession, ResumeInstance, SayToCall, SessionRef, StartCall,
 };
-use ivagent::server::{self, Client, Host, Identity, MemoryWork, Notices, Options};
+use ivagent::server::{
+    self, Client, Host, Hosted, Identities, Identity, Login, MemoryWork, Mode, Notices, Options,
+};
 use ivagent::{
     Capability, Connection, Deployment, MemoryStore, ProviderBinding, ProviderPath, REPLY,
     Registry, START, Scope, Services, Side,
 };
-use ivcore::CallOutcome;
+use ivcore::{CallOutcome, Principal};
 use ivllm::{Delta, Deltas, Message, Part, Provider, ProviderError, Request, Response, ToolCall};
 use serde_json::{Value, json};
 use tokio::sync::{Semaphore, broadcast};
@@ -610,7 +615,7 @@ async fn test_a_call_is_only_in_the_session_its_given() {
 
 /// Serves `host`, returning where.
 async fn listen(host: Arc<Host>) -> std::net::SocketAddr {
-    let listener = server::listen("127.0.0.1:0".parse().unwrap());
+    let listener = server::listen("127.0.0.1:0".parse().unwrap(), Mode::Local);
     let listener = listener.await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(server::serve(listener, host));
@@ -993,6 +998,321 @@ async fn test_web_pages_cant_use_either_address() {
         let rebound = list().header("host", "example.com");
         assert_eq!(status(rebound).await, 403);
     }
+}
+
+// MARK: Logging in
+
+/// Who's allowed, by the issuer's name for them.
+#[derive(Default)]
+struct People(Mutex<HashMap<String, Principal>>);
+
+#[async_trait]
+impl Identities for People {
+    async fn owner(&self, _issuer: &str, subject: &str) -> anyhow::Result<Option<Principal>> {
+        Ok(self.0.lock().unwrap().get(subject).cloned())
+    }
+}
+
+/// Where the hosted server says it is, which isn't where it listens.
+const PUBLIC: &str = "https://iv.example.com";
+
+/// A server people log in to, and who they log in with.
+struct Site {
+    address: std::net::SocketAddr,
+    issuer: Issuer,
+    people: Arc<People>,
+}
+
+impl Site {
+    /// Serves `host` to Ana and Ben.
+    async fn new(host: Arc<Host>) -> Self {
+        let issuer = Issuer::start().await;
+        let people = [("ana", "owner-a"), ("ben", "owner-b")];
+        let people = people.map(|(subject, owner)| (subject.to_owned(), owner.into()));
+        let people = Arc::new(People(Mutex::new(people.into())));
+        let hosted = Hosted::new(PUBLIC, &issuer.url).unwrap();
+        let login = Login::new(hosted, people.clone()).unwrap();
+        let mode = Mode::Hosted(Arc::new(login));
+        let listener = server::listen("127.0.0.1:0".parse().unwrap(), mode);
+        let listener = listener.await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(server::serve(listener, host));
+        Self {
+            address,
+            issuer,
+            people,
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://{}{path}", self.address)
+    }
+
+    /// Returns what a good token for `path` says of `subject`.
+    fn claims(&self, subject: &str, path: &str) -> Value {
+        json!({
+            "iss": self.issuer.url,
+            "sub": subject,
+            "aud": format!("{PUBLIC}{path}"),
+            "exp": Utc::now().timestamp() + 3600,
+        })
+    }
+
+    /// Lists the tools at `path` with `token`, and returns the answer.
+    async fn list(&self, path: &str, token: &str) -> reqwest::Response {
+        let request = stateless(&self.url(path), "tools/list", json!({}));
+        request.bearer_auth(token).send().await.unwrap()
+    }
+
+    /// Returns a client of what ivtui uses, with a token that says `claims`.
+    fn control(&self, claims: &Value) -> Stateless {
+        let bearer = format!("Bearer {}", self.issuer.sign(claims));
+        let headers = [(reqwest::header::AUTHORIZATION, bearer.parse().unwrap())];
+        let client = reqwest::Client::builder()
+            .default_headers(headers.into_iter().collect())
+            .build()
+            .unwrap();
+        let url = self.url(server::CONTROL).parse().unwrap();
+        Stateless::new(Http { client, url }, "test")
+    }
+}
+
+/// Calls a control tool, returning its reply.
+async fn ask(client: &Stateless, name: &str, arguments: Value) -> anyhow::Result<Value> {
+    let params = json!({"name": name, "arguments": arguments});
+    let mut result = client.request("tools/call", params).await?;
+    Ok(result["structuredContent"]["reply"].take())
+}
+
+#[tokio::test]
+async fn test_a_hosted_server_says_where_to_log_in() {
+    let (host, _provider) = host(HOUR, []);
+    let site = Site::new(host).await;
+    for path in [server::EXPORTS, server::CONTROL] {
+        // Though it's from this machine.
+        let request = stateless(&site.url(path), "tools/list", json!({}));
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), 401);
+        let metadata = format!("/.well-known/oauth-protected-resource{path}");
+        assert_eq!(
+            response.headers()["www-authenticate"],
+            format!(r#"Bearer resource_metadata="{PUBLIC}{metadata}""#)
+        );
+        let metadata = reqwest::get(site.url(&metadata)).await.unwrap();
+        let metadata: Value = metadata.json().await.unwrap();
+        assert_eq!(metadata["resource"], format!("{PUBLIC}{path}"));
+        assert_eq!(metadata["authorization_servers"], json!([site.issuer.url]));
+    }
+}
+
+#[tokio::test]
+async fn test_only_good_tokens_are_let_in() {
+    let (host, _provider) = host(HOUR, []);
+    let site = Site::new(host).await;
+    let good = site.claims("ana", server::EXPORTS);
+    let with = |key: &str, value: Value| {
+        let mut claims = good.clone();
+        claims[key] = value;
+        site.issuer.sign(&claims)
+    };
+    let token = site.issuer.sign(&good);
+    assert_eq!(site.list(server::EXPORTS, &token).await.status(), 200);
+
+    let now = Utc::now().timestamp();
+    let (signed, _) = token.rsplit_once('.').unwrap();
+    let (_, other) = with("sub", json!("ben"))
+        .rsplit_once('.')
+        .map(|(a, b)| (a.to_owned(), b.to_owned()))
+        .unwrap();
+    let mut refused = vec![
+        (
+            "another's issuer",
+            with("iss", json!("https://login.example.com")),
+        ),
+        (
+            "for another server",
+            with("aud", json!("https://example.com/mcp")),
+        ),
+        ("for the whole site", with("aud", json!(PUBLIC))),
+        ("an ID token", with("aud", json!("client-id"))),
+        ("expired", with("exp", json!(now - 60))),
+        ("not good yet", with("nbf", json!(now + 600))),
+        ("another's signature", format!("{signed}.{other}")),
+        ("no signature", format!("{signed}.")),
+        ("nonsense", "nonsense".to_owned()),
+    ];
+    for claim in ["iss", "sub", "aud", "exp"] {
+        let mut claims = good.clone();
+        claims.as_object_mut().unwrap().remove(claim);
+        refused.push((claim, site.issuer.sign(&claims)));
+    }
+    // One that anybody can sign, naming the issuer's key.
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
+    header.kid = Some("first".to_owned());
+    let key = jsonwebtoken::EncodingKey::from_secret(b"guess");
+    let guess = jsonwebtoken::encode(&header, &good, &key.unwrap()).unwrap();
+    refused.push(("a shared key", guess));
+    // And with one of its own, under the issuer's key's name.
+    site.issuer.rotate("first", false);
+    refused.push(("a forged key", site.issuer.sign(&good)));
+    for (what, token) in refused {
+        let response = site.list(server::EXPORTS, &token).await;
+        assert_eq!(response.status(), 401, "{what}");
+        let challenge = response.headers()["www-authenticate"].to_str().unwrap();
+        assert!(challenge.contains(r#"error="invalid_token""#), "{what}");
+    }
+}
+
+#[tokio::test]
+async fn test_a_login_for_the_exports_reaches_nothing_else() {
+    let (host, _provider) = host(HOUR, []);
+    let site = Site::new(host).await;
+    let token = |path| site.issuer.sign(&site.claims("ana", path));
+    let (exports, control) = (token(server::EXPORTS), token(server::CONTROL));
+    assert_eq!(site.list(server::EXPORTS, &exports).await.status(), 200);
+    assert_eq!(site.list(server::CONTROL, &exports).await.status(), 401);
+    assert_eq!(site.list(server::EXPORTS, &control).await.status(), 200);
+    assert_eq!(site.list(server::CONTROL, &control).await.status(), 200);
+}
+
+#[tokio::test]
+async fn test_someone_who_isnt_allowed_is_told_their_id() {
+    let (host, _provider) = host(HOUR, []);
+    let site = Site::new(host).await;
+    let token = site.issuer.sign(&site.claims("cleo-123", server::EXPORTS));
+    let response = site.list(server::EXPORTS, &token).await;
+    assert_eq!(response.status(), 403);
+    // Logging in again wouldn't help.
+    assert!(!response.headers().contains_key("www-authenticate"));
+    assert!(response.text().await.unwrap().contains("cleo-123"));
+}
+
+#[tokio::test]
+async fn test_web_pages_cant_use_a_hosted_server() {
+    let (host, _provider) = host(HOUR, []);
+    let site = Site::new(host).await;
+    let token = site.issuer.sign(&site.claims("ana", server::EXPORTS));
+    let request = stateless(&site.url(server::EXPORTS), "tools/list", json!({}));
+    let request = request.bearer_auth(token).header("origin", PUBLIC);
+    assert_eq!(request.send().await.unwrap().status(), 403);
+}
+
+#[tokio::test]
+async fn test_people_who_log_in_cant_see_each_others_work() {
+    let (host, _provider) = host(HOUR, []);
+    let site = Site::new(host).await;
+    let [ana, ben] = ["ana", "ben"].map(|who| site.control(&site.claims(who, server::CONTROL)));
+    let who = ask(&ana, "harness.describe", json!({})).await.unwrap();
+    assert_eq!(
+        (&who["owner"], &who["actor"]),
+        (&json!("owner-a"), &json!("owner-a"))
+    );
+    let lifetime = json!({"lifetime": {"kind": "detached", "seconds": 60}});
+    let made = ask(&ana, "instances.create", lifetime).await.unwrap();
+    let instance = made["instance"].clone();
+    let list = async |client| ask(client, "instances.list", json!({})).await.unwrap();
+    assert_eq!(list(&ana).await.as_array().unwrap().len(), 1);
+    assert_eq!(list(&ben).await, json!([]));
+    let close = ask(&ben, "instances.close", json!({"instance": instance})).await;
+    assert!(close.unwrap_err().to_string().contains("no instance"));
+    assert_eq!(list(&ana).await.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn test_a_client_listens_for_only_as_long_as_its_token_lasts() {
+    let (host, _provider) = host(HOUR, []);
+    let site = Site::new(host).await;
+    let mut claims = site.claims("ana", server::CONTROL);
+    let ana = site.control(&claims);
+    let lifetime = json!({"lifetime": {"kind": "detached", "seconds": 60}});
+    let made = ask(&ana, "instances.create", lifetime).await.unwrap();
+    let instance = &made["instance"];
+    // It's good for a couple of seconds more, as clocks differ.
+    claims["exp"] = json!(Utc::now().timestamp() - 28);
+    let brief = site.control(&claims);
+    let arguments = json!({"instance": instance, "hold": false});
+    let params = json!({"name": "instance", "arguments": arguments});
+    let mut messages = brief.open("events/stream", params).await.unwrap();
+    let ended = async { while let Ok(Some(_)) = messages.next().await {} };
+    tokio::time::timeout(Duration::from_secs(8), ended)
+        .await
+        .expect("it hangs up");
+    // Tokens are timed in whole seconds.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(ask(&brief, "harness.describe", json!({})).await.is_err());
+    // What it was listening to goes on.
+    let left = ask(&ana, "instances.list", json!({})).await.unwrap();
+    assert_eq!(left.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn test_someone_removed_is_refused_at_once() {
+    let (host, _provider) = host(HOUR, []);
+    let site = Site::new(host).await;
+    let token = site.issuer.sign(&site.claims("ana", server::EXPORTS));
+    assert_eq!(site.list(server::EXPORTS, &token).await.status(), 200);
+    site.people.0.lock().unwrap().remove("ana");
+    assert_eq!(site.list(server::EXPORTS, &token).await.status(), 403);
+}
+
+/// Lets in whoever asks first, just the once.
+#[derive(Default)]
+struct Once(Mutex<bool>);
+
+#[async_trait]
+impl Identities for Once {
+    async fn owner(&self, _issuer: &str, _subject: &str) -> anyhow::Result<Option<Principal>> {
+        let was = std::mem::replace(&mut *self.0.lock().unwrap(), true);
+        Ok((!was).then(|| "owner-a".into()))
+    }
+}
+
+#[tokio::test]
+async fn test_someone_removed_as_they_make_an_instance_has_none() {
+    let (host, _provider) = host(HOUR, []);
+    let mut site = Site::new(host.clone()).await;
+    let hosted = Hosted::new(PUBLIC, &site.issuer.url).unwrap();
+    let login = Login::new(hosted, Arc::new(Once::default())).unwrap();
+    let mode = Mode::Hosted(Arc::new(login));
+    let listener = server::listen("127.0.0.1:0".parse().unwrap(), mode);
+    let listener = listener.await.unwrap();
+    site.address = listener.local_addr().unwrap();
+    tokio::spawn(server::serve(listener, host.clone()));
+    let ana = site.control(&site.claims("ana", server::CONTROL));
+    let lifetime = json!({"lifetime": {"kind": "detached", "seconds": 60}});
+    let refused = ask(&ana, "instances.create", lifetime).await.unwrap_err();
+    assert!(refused.to_string().contains("any more"), "{refused}");
+    let owner = identity("owner-a", "owner-a");
+    let (watching, _notices) = host.connect(owner, "test").await.unwrap();
+    until_no_instances(&watching).await;
+}
+
+#[tokio::test]
+async fn test_new_signing_keys_are_found_without_asking_each_time() {
+    let (host, _provider) = host(HOUR, []);
+    let site = Site::new(host).await;
+    let token = || site.issuer.sign(&site.claims("ana", server::EXPORTS));
+    site.issuer.answer(false);
+    // Whether the token is good isn't known, so it isn't refused as bad.
+    assert_eq!(site.list(server::EXPORTS, &token()).await.status(), 503);
+    site.issuer.answer(true);
+    assert_eq!(site.list(server::EXPORTS, &token()).await.status(), 503);
+    assert_eq!(site.issuer.asked(), 1);
+
+    let again = Duration::from_millis(5100);
+    tokio::time::sleep(again).await;
+    assert_eq!(site.list(server::EXPORTS, &token()).await.status(), 200);
+    // One it's seen will do while the issuer is down.
+    site.issuer.answer(false);
+    assert_eq!(site.list(server::EXPORTS, &token()).await.status(), 200);
+    assert_eq!(site.issuer.asked(), 2);
+    site.issuer.answer(true);
+    let old = token();
+    site.issuer.rotate("second", true);
+    tokio::time::sleep(again).await;
+    assert_eq!(site.list(server::EXPORTS, &token()).await.status(), 200);
+    assert_eq!(site.list(server::EXPORTS, &old).await.status(), 401);
+    assert_eq!(site.issuer.asked(), 3);
 }
 
 // MARK: Tasks

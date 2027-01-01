@@ -11,8 +11,9 @@ ivcli tui --server http://127.0.0.1:4100  # or set IV_SERVER
 It takes the harness, runner and database options `ivcli` does. Plain `ivcli`
 still runs a harness of its own, as a server with one client and no port.
 
-It listens on loopback addresses only, and has no login: anything running on the
-machine can connect, and use the harness as you. It refuses web pages.
+By default it listens on loopback addresses only, and has no login: anything
+running on the machine can connect, and use the harness as you. To reach it from
+elsewhere, have people [log in](#logging-in). Either way it refuses web pages.
 
 Other programs can use it too, as an [MCP server](#from-other-mcp-clients).
 
@@ -121,8 +122,9 @@ for those, and for what clients ask and are told, rather than `LISTEN`.
 ## Whose it is
 
 Each connection has an *owner*, whose authority its work carries, and an
-*actor*, who is connected. The server decides both, and for now they're always
-you. Patches can't set or change them.
+*actor*, who is connected. The server decides both: they're you, `local`, unless
+people [log in](#logging-in), and then they're whoever did. Patches can't set or
+change them.
 
 - An instance keeps the owner of the connection that made it, and so does
   everything it runs. Sessions, and connections and grants for the image's MCP
@@ -131,6 +133,50 @@ you. Patches can't set or change them.
   `activation_records` and `activation_events` record both.
 
 Factories connect as the runner, for every owner.
+
+## Logging in
+
+A [`serve`](runner-kdl.md#serve) in runner.kdl turns login on, for the whole
+server:
+
+```kdl
+serve "https://iv.example.com" {
+    login issuer="https://login.example.com/pool"
+}
+```
+
+It's an OAuth *resource server*, as MCP's are: it issues no tokens, and takes
+those the issuer does. Every request has to have one, including those from this
+machine, and it may then `--listen` at any address. It serves plain HTTP, so put
+something that speaks HTTPS for that URL in front of it. Being allowed is a
+second step. Someone who logs in and isn't is told their ID, to give you:
+
+```sh
+ivsrv users allow <id>               # someone new
+ivsrv users allow <id> --as local    # gives them the sessions of plain ivcli
+ivsrv users list
+ivsrv users remove <id>
+```
+
+- **Who they are.** Each person has an owner ID of iv's own, which their
+  sessions are kept under. With `--as`, a second login, or one from another
+  provider, is the same person.
+- **Removing** someone refuses them from then on, and closes the instances of
+  their owner. Their sessions are kept, and it prints how to give them back.
+  Disabling someone only at the provider lets them in until their token expires.
+- **One person, for now.** `allow` refuses a second. Login keeps people's
+  sessions and instances apart, but not what their agents do to the machine: a
+  shell command could read another person's files, or the server's keys.
+- **What a token is for.** One for `/mcp` can only call the exports, so that's
+  all an MCP client gets. One for `/control`, which the TUI uses, is good for
+  both. Each address says where to log in, at
+  `/.well-known/oauth-protected-resource` and its path (RFC 9728).
+- **When a token expires**, the server stops telling its client what happens in
+  an instance. As with any dropped connection, what was running is kept for a
+  minute, and a `--detach` instance until its limit.
+
+It needs a database, which has who's allowed. `ivcli` can't log in yet, so
+`ivcli tui --server` reaches only a server without this.
 
 ## Where tools act
 
@@ -167,7 +213,8 @@ names.
 
 What the image exports is served over MCP as well, on the same port at `/mcp`,
 to another harness or any client that speaks streamable HTTP. It's as open as
-the rest of the server: loopback only, with no login, and not to web pages.
+the rest of the server: loopback only, unless people [log in](#logging-in), and
+not to web pages.
 
 ```sh
 claude mcp add --transport http iv http://127.0.0.1:4100/mcp

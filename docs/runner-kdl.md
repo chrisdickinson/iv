@@ -5,7 +5,7 @@
 `runner.kdl` says where the harness runs: the providers that fill
 [iv.kdl](iv-kdl.md)'s slots, each instance's profile
 [**Configuration**](../taxonomy.md#configuration), MCP servers, middleware,
-triggers, and the database. A [**Runner**](../taxonomy.md#runner) reads it
+triggers, who can log in, and the database. A [**Runner**](../taxonomy.md#runner) reads it
 and [**Link**](../taxonomy.md#link)s an [**Image**](../taxonomy.md#image)
 against it: `ivcli`, or `ivsrv serve` for [several clients](server.md). The
 TUI has a file like it, [`tui.kdl`](server.md#the-tuis-own-harness), for
@@ -453,6 +453,29 @@ against: relative to this file. This file's directory by default.
 ```kdl
 root ".."
 ```
+
+---
+
+## serve
+
+Where clients reach a hosted harness, and who they
+[log in](server.md#logging-in) with. Without it there's no login, and `ivsrv
+serve` listens only to its own machine. `ivcli`, running a harness of its own,
+ignores it.
+
+```kdl
+serve "https://iv.example.com" {
+    login issuer="https://login.example.com/pool"
+}
+```
+
+- The URL is the one clients use, whatever address the server listens at: a
+  scheme, a host and maybe a port. Tokens are issued for it, so it has to be
+  exactly what the login provider knows it by, with `/mcp` or `/control` after
+  it.
+- `issuer` is the OAuth or OpenID Connect provider's issuer, as it writes it.
+- Each is `https`, unless it's on this machine: `http://localhost:4100` will do
+  for trying it out.
 
 ---
 

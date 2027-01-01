@@ -288,7 +288,7 @@ async fn remove(
 
 /// Asks the server running an instance to close it, or removes one that has
 /// none.
-async fn close(
+pub(crate) async fn close(
     tx: &mut Transaction<'_, Postgres>,
     instance: &str,
     reason: Closed,

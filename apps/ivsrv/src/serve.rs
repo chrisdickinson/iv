@@ -13,8 +13,8 @@ use tokio::signal::unix::{SignalKind, signal};
 pub struct Options {
     #[command(flatten)]
     source: Source,
-    /// Where to listen, which must be a loopback address: whoever can reach it
-    /// can use the harness as you.
+    /// Where to listen. It must be a loopback address, as whoever can reach it
+    /// can use the harness as you, unless the runner has them log in.
     #[arg(long, default_value = "127.0.0.1:4100")]
     listen: SocketAddr,
     /// The most hours an instance keeps running with nobody connected to it.
@@ -44,10 +44,10 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
         pool,
         fresh,
     } = options;
-    // First, so an address that can't be used is known at once.
-    let listener = server::listen(listen).await?;
     let image = source.image()?;
     let harness = source.load(&image, source.runner()?).await?;
+    let hosted = harness.hosted().cloned();
+    let listener = server::listen(listen, harness.mode().await?).await?;
     let limit = Duration::from_secs(limit * 3600);
     let address = listener.local_addr()?;
     let host = harness.host_at(address, pool, limit).await?;
@@ -70,10 +70,14 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
         }
     }
     eprintln!("serving {} on http://{address}", image.hash());
-    eprintln!(
-        "its exports are MCP tools at http://{address}{}",
-        mcp::server::PATH
-    );
+    let url = match &hosted {
+        Some(hosted) => hosted.url().as_str().trim_end_matches('/').to_owned(),
+        None => format!("http://{address}"),
+    };
+    if let Some(hosted) = &hosted {
+        eprintln!("people log in at {url}, with {}", hosted.issuer());
+    }
+    eprintln!("its exports are MCP tools at {url}{}", mcp::server::PATH);
     let served = tokio::select! {
         served = server::serve(listener, host.clone()) => served.map_err(Into::into),
         () = host.lost() => Err(Lost.into()),

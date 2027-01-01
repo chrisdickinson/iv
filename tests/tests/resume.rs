@@ -15,19 +15,21 @@ use ivagent::mcp::stateless::{Http, Stateless};
 use ivagent::serve::{Copies, Workspace};
 use ivagent::server::protocol::{
     AttachInstance, Attached, CallInfo, CancelCall, CloseInstance, Closed, CreateInstance,
-    InstanceRef, Lifetime, ListInstances, Notice, ReadConversation, SayToCall, StartCall,
+    CreateSession, InstanceRef, Lifetime, ListInstances, Notice, ReadConversation, SayToCall,
+    StartCall,
 };
 use ivagent::server::work::{AskedCall, KeptInstance};
 use ivagent::server::{
-    self, Client, Host, Identity, Lost, MemoryWork, Notices, Options, Resumed, WorkStore,
+    self, Client, Host, Identities, Identity, Lost, MemoryWork, Mode, Notices, Options, Resumed,
+    WorkStore,
 };
 use ivagent::{
     Capability, ConversationStore, Deployment, FactoryBinding, Makes, MemoryStore, ProviderBinding,
     ProviderPath, REPLY, Registry, RemoteFactory, Services, Side,
 };
-use ivcore::{CallOutcome, INTERRUPTED, RecordId, StoredRecord, TreeStore};
+use ivcore::{CallOutcome, INTERRUPTED, Principal, RecordId, StoredRecord, TreeStore};
 use ivllm::{Message, Provider, ProviderError, Request, Response, ToolCall};
-use ivstore::{PgStore, Place};
+use ivstore::{AllowError, PgStore, Place, Removed};
 use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
 use tokio::sync::{Semaphore, SemaphorePermit, broadcast};
@@ -820,7 +822,7 @@ async fn test_a_client_uses_an_instance_another_server_runs() {
 
 /// Asks `host` how the task `id` is going until it isn't `working`.
 async fn finished(host: &Arc<Host>, id: &str) -> Value {
-    let listener = server::listen("127.0.0.1:0".parse().unwrap());
+    let listener = server::listen("127.0.0.1:0".parse().unwrap(), Mode::Local);
     let listener = listener.await.unwrap();
     let url = format!(
         "http://{}{}",
@@ -850,7 +852,7 @@ async fn finished(host: &Arc<Host>, id: &str) -> Value {
 async fn test_a_task_goes_on_after_a_restart_and_any_server_knows_it() {
     let disk = Disk::new().await;
     let (host, provider) = disk.start([]).await;
-    let listener = server::listen("127.0.0.1:0".parse().unwrap());
+    let listener = server::listen("127.0.0.1:0".parse().unwrap(), Mode::Local);
     let listener = listener.await.unwrap();
     let url = format!(
         "http://{}{}",
@@ -1024,4 +1026,71 @@ async fn test_servers_take_over_after_an_outage() {
     let error = tree.apply(&[]).await.unwrap_err();
     assert!(error.is::<Lost>(), "{error:#}");
     assert!(host.shutdown(Duration::from_secs(10)).await);
+}
+
+// MARK: Who may log in
+
+#[tokio::test]
+async fn test_only_one_person_can_be_allowed_and_removing_them_closes_their_work() {
+    let disk = Disk::new().await;
+    // Nothing else keeps who's allowed.
+    let Shared::Postgres(database) = &disk.work else {
+        return;
+    };
+    let store = database.store().await;
+    let (host, _provider) = disk.start_with("one", PATCHES, []).await;
+    const ISSUER: &str = "https://login.example.com";
+    let ana = store.allow(ISSUER, "ana", None).await.unwrap();
+    assert_eq!(store.allow(ISSUER, "ana", None).await.unwrap(), ana);
+    assert_eq!(store.owner(ISSUER, "ana").await.unwrap(), Some(ana.clone()));
+    assert_eq!(
+        store.owner("https://example.com", "ana").await.unwrap(),
+        None
+    );
+
+    let ben = store.allow(ISSUER, "ben", None).await.unwrap_err();
+    assert!(matches!(ben, AllowError::Another(owner) if owner == ana));
+    let ben = store.allow(ISSUER, "ben", Some(Principal::local())).await;
+    assert!(matches!(ben, Err(AllowError::Another(_))));
+    let nobody = store.allow(ISSUER, "ben", Some("nobody".into())).await;
+    assert!(matches!(nobody, Err(AllowError::Unknown(_))));
+    // Another login of the same person's.
+    let linked = store.allow(ISSUER, "ana-2", Some(ana.clone())).await;
+    assert_eq!(linked.unwrap(), ana);
+    let changed = store.allow(ISSUER, "ana", Some(Principal::local())).await;
+    assert!(matches!(changed, Err(AllowError::Already(owner)) if owner == ana));
+
+    let identity = |owner: Principal| Identity {
+        actor: owner.clone(),
+        owner,
+    };
+    let (hers, mut notices) = host.connect(identity(ana.clone()), "test").await.unwrap();
+    let (local, _notices) = host.connect(Identity::local(), "test").await.unwrap();
+    let lifetime = Lifetime::Detached { seconds: Some(60) };
+    hers.request(CreateInstance { lifetime }).await.unwrap();
+    local.request(CreateInstance { lifetime }).await.unwrap();
+    hers.request(CreateSession {
+        profile: "chat".to_owned(),
+        title: "kept".to_owned(),
+    })
+    .await
+    .unwrap();
+    let removed = store.remove(ISSUER, "ana").await.unwrap();
+    let expected = Removed {
+        owner: ana.clone(),
+        closed: 1,
+    };
+    assert_eq!(removed, Some(expected));
+    while !matches!(notices.recv().await.unwrap(), Notice::Closed { .. }) {}
+    assert_eq!(hers.request(ListInstances {}).await.unwrap().len(), 0);
+    assert_eq!(local.request(ListInstances {}).await.unwrap().len(), 1);
+    assert_eq!(store.owner(ISSUER, "ana").await.unwrap(), None);
+    assert_eq!(store.remove(ISSUER, "ana").await.unwrap(), None);
+
+    // Her sessions are still hers, if she's let back in.
+    store.remove(ISSUER, "ana-2").await.unwrap();
+    assert_eq!(store.allowed(ISSUER).await.unwrap(), []);
+    let back = store.allow(ISSUER, "ana", Some(ana.clone())).await;
+    assert_eq!(back.unwrap(), ana);
+    assert_eq!(store.sessions(&ana).await.unwrap().len(), 1);
 }
