@@ -33,6 +33,7 @@ use indexmap::{IndexMap, IndexSet};
 use ivagent::interface::ProfileError;
 use ivagent::mcp::oauth::Browser;
 use ivagent::mcp::{McpServer, Transport};
+use ivagent::server::Hosted;
 use ivagent::{
     Address, AddressError, AgentSpec, CALL, CallArgs, Capability, Deployment, Depth,
     FactoryBinding, Image, ImageAttachment, ImageInstance, ImageProfile, ImageWorld, Implementer,
@@ -226,6 +227,8 @@ impl Index<&str> for World {
 #[derive(Clone, Debug)]
 pub struct RunnerConfig {
     pub database_url: Option<String>,
+    /// Where the harness is hosted, if its users log in.
+    pub hosted: Option<Hosted>,
     /// The directory relative paths in profile config resolve against.
     pub root: PathBuf,
     /// Providers by the slot each fills.
@@ -1281,6 +1284,33 @@ provider local {
              parameter `args`: the spec allows string; the implementation accepts only \
              array<string>"
         );
+    }
+
+    #[test]
+    fn test_serve_says_where_the_harness_is_hosted() {
+        let parse = |text: &str| RunnerConfig::parse(text, Path::new("runner.kdl"));
+        assert_eq!(parse("").unwrap().hosted, None);
+        let text = r#"serve "https://iv.example.com" {
+            login issuer="https://login.example.com/pool"
+        }"#;
+        let hosted = parse(text).unwrap().hosted.unwrap();
+        assert_eq!(hosted.url().as_str(), "https://iv.example.com/");
+        assert_eq!(hosted.issuer(), "https://login.example.com/pool");
+        for (text, reason) in [
+            (r#"serve "https://iv.example.com""#, "needs a `login"),
+            (r#"serve "https://iv.example.com" { login }"#, "takes only"),
+            (
+                r#"serve "http://iv.example.com" { login issuer="https://a.com" }"#,
+                "has to be `https`",
+            ),
+            (
+                r#"serve "https://iv.example.com" { login issuer="https://a.com"; open }"#,
+                "has no `open`",
+            ),
+        ] {
+            let error = parse(text).unwrap_err().to_string();
+            assert!(error.contains(reason), "{error}");
+        }
     }
 
     #[test]

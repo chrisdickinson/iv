@@ -187,11 +187,13 @@ struct ResourceMetadata {
 
 /// RFC 8414 (or OpenID) authorization server metadata.
 #[derive(Clone, Debug, Deserialize)]
-struct ServerMetadata {
+pub(crate) struct ServerMetadata {
     issuer: String,
     authorization_endpoint: String,
     token_endpoint: String,
     registration_endpoint: Option<String>,
+    /// Where the keys its tokens are signed with are.
+    pub(crate) jwks_uri: Option<String>,
     code_challenge_methods_supported: Option<Vec<String>>,
     #[serde(default)]
     authorization_response_iss_parameter_supported: bool,
@@ -410,7 +412,7 @@ impl Credential {
                 origin
             }
         };
-        let server = self.discover_server(&issuer).await?;
+        let server = discover_server(&self.http, &issuer).await?;
         let pkce = server
             .code_challenge_methods_supported
             .as_ref()
@@ -572,7 +574,7 @@ impl Credential {
                 tracing::debug!(%candidate, "skipping resource metadata that isn't `https`");
                 continue;
             }
-            let Some(metadata) = self.fetch::<ResourceMetadata>(&candidate).await else {
+            let Some(metadata) = fetch::<ResourceMetadata>(&self.http, &candidate).await else {
                 continue;
             };
             if let Some(resource) = &metadata.resource
@@ -587,63 +589,6 @@ impl Credential {
             return Some(metadata);
         }
         None
-    }
-
-    /// Finds `issuer`'s metadata at the RFC 8414 and OpenID well-known URIs,
-    /// in the order the MCP spec gives.
-    async fn discover_server(&self, issuer: &str) -> anyhow::Result<ServerMetadata> {
-        let url = Url::parse(issuer).with_context(|| format!("issuer `{issuer}` isn't a URL"))?;
-        if !secure(&url) {
-            anyhow::bail!("issuer `{issuer}` isn't `https`");
-        }
-        let origin = url.origin().ascii_serialization();
-        let path = url.path().trim_end_matches('/');
-        let candidates = if path.is_empty() {
-            vec![
-                format!("{origin}/.well-known/oauth-authorization-server"),
-                format!("{origin}/.well-known/openid-configuration"),
-            ]
-        } else {
-            vec![
-                format!("{origin}/.well-known/oauth-authorization-server{path}"),
-                format!("{origin}/.well-known/openid-configuration{path}"),
-                format!("{origin}{path}/.well-known/openid-configuration"),
-            ]
-        };
-        for candidate in &candidates {
-            let Some(metadata) = self.fetch::<ServerMetadata>(candidate).await else {
-                continue;
-            };
-            if metadata.issuer != issuer {
-                tracing::warn!(
-                    %candidate, claimed = %metadata.issuer, %issuer,
-                    "ignoring authorization server metadata for another issuer"
-                );
-                continue;
-            }
-            return Ok(metadata);
-        }
-        anyhow::bail!("found no authorization server metadata for `{issuer}`")
-    }
-
-    async fn fetch<T: serde::de::DeserializeOwned>(&self, url: &str) -> Option<T> {
-        let response = self
-            .http
-            .get(url)
-            .header("Accept", "application/json")
-            .send()
-            .await
-            .ok()?;
-        if !response.status().is_success() {
-            return None;
-        }
-        match response.json().await {
-            Ok(metadata) => Some(metadata),
-            Err(error) => {
-                tracing::debug!(%url, %error, "ignoring unreadable metadata");
-                None
-            }
-        }
     }
 
     /// Registers iv with `server` (RFC 7591) as a native client.
@@ -835,11 +780,73 @@ async fn read_redirect(
     Ok(Some(params))
 }
 
+// MARK: Discovery
+
+/// Finds `issuer`'s metadata at the RFC 8414 and OpenID well-known URIs,
+/// in the order the MCP spec gives.
+pub(crate) async fn discover_server(
+    http: &reqwest::Client,
+    issuer: &str,
+) -> anyhow::Result<ServerMetadata> {
+    let url = Url::parse(issuer).with_context(|| format!("issuer `{issuer}` isn't a URL"))?;
+    if !secure(&url) {
+        anyhow::bail!("issuer `{issuer}` isn't `https`");
+    }
+    let origin = url.origin().ascii_serialization();
+    let path = url.path().trim_end_matches('/');
+    let candidates = if path.is_empty() {
+        vec![
+            format!("{origin}/.well-known/oauth-authorization-server"),
+            format!("{origin}/.well-known/openid-configuration"),
+        ]
+    } else {
+        vec![
+            format!("{origin}/.well-known/oauth-authorization-server{path}"),
+            format!("{origin}/.well-known/openid-configuration{path}"),
+            format!("{origin}{path}/.well-known/openid-configuration"),
+        ]
+    };
+    for candidate in &candidates {
+        let Some(metadata) = fetch::<ServerMetadata>(http, candidate).await else {
+            continue;
+        };
+        if metadata.issuer != issuer {
+            tracing::warn!(
+                %candidate, claimed = %metadata.issuer, %issuer,
+                "ignoring authorization server metadata for another issuer"
+            );
+            continue;
+        }
+        return Ok(metadata);
+    }
+    anyhow::bail!("found no authorization server metadata for `{issuer}`")
+}
+
+/// Returns the metadata at `url`, if it's there and can be read.
+async fn fetch<T: serde::de::DeserializeOwned>(http: &reqwest::Client, url: &str) -> Option<T> {
+    let response = http
+        .get(url)
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    match response.json().await {
+        Ok(metadata) => Some(metadata),
+        Err(error) => {
+            tracing::debug!(%url, %error, "ignoring unreadable metadata");
+            None
+        }
+    }
+}
+
 // MARK: Helpers
 
 /// Returns whether `url` is safe to send credentials to: `https`, or `http`
 /// to a loopback host.
-fn secure(url: &Url) -> bool {
+pub(crate) fn secure(url: &Url) -> bool {
     match url.scheme() {
         "https" => true,
         "http" => match url.host() {

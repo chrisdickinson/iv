@@ -20,6 +20,7 @@ use crate::store::{Entry, Session};
 use super::host::{
     BEAT, FOLLOW, Host, Identity, NO_PATCHES, STOPPING, failed, invalid, lock, profiles,
 };
+use super::login::Pass;
 use super::protocol::{
     Attached, CallInfo, Closed, CreateSession, InstanceInfo, InstanceRef, Lifetime,
     ReadConversation, SayToCall, SessionInfo, SessionRef, VERSION, Welcome,
@@ -31,6 +32,8 @@ use super::work::{AskedCall, KeptInstance};
 pub(super) struct Access {
     pub(super) host: Arc<Host>,
     pub(super) identity: Identity,
+    /// Their login, if they needed one.
+    pub(super) pass: Option<Pass>,
 }
 
 /// Does all of `work`, even if whoever asked for it hangs up partway.
@@ -80,26 +83,41 @@ impl Access {
     pub(super) async fn make(&self, lifetime: Lifetime) -> Result<KeptInstance, RpcError> {
         // It's let go of as this returns.
         let holding = Holding::new(&self.host, true);
-        let owner = self.owner().clone();
-        self.host.create(owner, lifetime, false, holding.id).await
+        self.create(lifetime, false, holding.id).await
     }
 
     /// Makes an instance that's there until what's returned with it is dropped.
     pub(super) async fn borrow(&self) -> Result<(KeptInstance, Holding), RpcError> {
         let holding = Holding::new(&self.host, false);
-        let owner = self.owner().clone();
-        let created = self
-            .host
-            .create(owner, Lifetime::Connection, false, holding.id);
+        let created = self.create(Lifetime::Connection, false, holding.id);
         Ok((created.await?, holding))
     }
 
     /// Makes an instance for one call, which outlasts that for a while.
     pub(super) async fn single(&self) -> Result<KeptInstance, RpcError> {
         let lifetime = Lifetime::Detached { seconds: None };
+        self.create(lifetime, true, Uuid::now_v7()).await
+    }
+
+    async fn create(
+        &self,
+        lifetime: Lifetime,
+        single: bool,
+        holder: Uuid,
+    ) -> Result<KeptInstance, RpcError> {
         let owner = self.owner().clone();
-        let created = self.host.create(owner, lifetime, true, Uuid::now_v7());
-        created.await
+        let created = self.host.create(owner, lifetime, single, holder).await?;
+        // Removing someone closes the instances they have by then. If that was
+        // since this request was let in, it may have missed this one.
+        if let Some(pass) = &self.pass
+            && pass.owner().await.map_err(failed)?.as_ref() != Some(self.owner())
+        {
+            let work = &self.host.options.work;
+            let closing = work.close(&created.instance, Closed::Asked).await;
+            closing.map_err(failed)?;
+            return Err(invalid("you can't use this server any more"));
+        }
+        Ok(created)
     }
 
     pub(super) async fn instances(&self) -> Result<Vec<InstanceInfo>, RpcError> {

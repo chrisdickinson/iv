@@ -10,6 +10,7 @@ use std::time::Duration;
 use indexmap::{IndexMap, IndexSet};
 use ivagent::mcp::oauth::{Browser, OAuth, SystemBrowser};
 use ivagent::mcp::{Auth, McpServer, Transport};
+use ivagent::server::Hosted;
 use ivagent::{
     Address, AgentSpec, CallArgs, Caller, Capability, Depth, ERROR, ExitSpec, Image,
     ImageAttachment, ImageInstance, InstanceConfig, InstanceOwner, Interface, LIFECYCLE, Layer,
@@ -424,6 +425,7 @@ pub(crate) fn runner(text: &str, path: &Path, frontend: &str) -> Result<RunnerCo
     let mut declared = Vec::new();
     let mut own_instances = IndexMap::new();
     let mut database_url = None;
+    let mut hosted = None;
     let mut root = None;
     let mut providers = IndexMap::new();
     let mut implementations = IndexMap::new();
@@ -434,6 +436,12 @@ pub(crate) fn runner(text: &str, path: &Path, frontend: &str) -> Result<RunnerCo
     for node in doc.nodes() {
         match node.name().value() {
             "database_url" => database_url = Some(source.string(node)?),
+            "serve" => {
+                if hosted.is_some() {
+                    return Err(source.error(node, "`serve` appears more than once"));
+                }
+                hosted = Some(source.serve(node)?);
+            }
             "trigger" => {
                 let name = source.name(node)?;
                 let trigger = source.trigger(node, &name)?;
@@ -535,6 +543,7 @@ pub(crate) fn runner(text: &str, path: &Path, frontend: &str) -> Result<RunnerCo
     let own = source.runner_harness(declared, frontend.clone(), providers.keys(), &factories)?;
     Ok(RunnerConfig {
         database_url,
+        hosted,
         root: root.unwrap_or_default(),
         providers,
         implementations,
@@ -1875,6 +1884,27 @@ impl Source<'_> {
                 format!("{owner}: `makes` takes an instance's name, `world=`, or `\"*\"`"),
             )
         })
+    }
+
+    /// Parses a runner's `serve` node: where clients reach the harness, and who
+    /// they log in with.
+    fn serve(&self, node: &KdlNode) -> Result<Hosted, ConfigError> {
+        let url = self.string(node)?;
+        if let Some(other) = node.iter_children().find(|c| c.name().value() != "login") {
+            let message = format!("`serve` has no `{}`", other.name().value());
+            return Err(self.error(other, message));
+        }
+        let login = self.child(node, "login")?.ok_or_else(|| {
+            let message = "`serve` needs a `login issuer=\"…\"`: without `serve`, nobody logs in, \
+                           and only this machine can use the harness";
+            self.error(node, message)
+        })?;
+        let (args, props) = self.entries(login, &["issuer"])?;
+        let issuer = props.get("issuer").and_then(|issuer| issuer.as_string());
+        let issuer = issuer
+            .filter(|_| args.is_empty() && login.children().is_none())
+            .ok_or_else(|| self.error(login, "`login` takes only `issuer=\"<URL>\"`"))?;
+        Hosted::new(&url, issuer).map_err(|error| self.error(node, format!("`serve`: {error:#}")))
     }
 
     /// Parses a runner's `instance` node: `profile <name> { }` configures

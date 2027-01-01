@@ -17,8 +17,10 @@ use uuid::Uuid;
 
 use work::{KEPT, end_call};
 
+mod identities;
 mod work;
 
+pub use identities::{AllowError, Allowed, Removed};
 pub use work::{PgWork, Place};
 
 #[derive(Clone, Debug)]

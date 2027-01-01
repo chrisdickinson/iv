@@ -30,6 +30,8 @@ aws-sdk-bedrockruntime = { version = "1.158.0", default-features = false, featur
 # Runs the MicroVMs `iv-microvm` backs instances with.
 aws-sdk-lambdamicrovms = { version = "1.28.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
 aws-smithy-types = "1.9.5"
+# Makes the keys that tests sign logins with. Already in the tree through rustls.
+aws-lc-rs = { version = "1.19.0", default-features = false }
 # Serves MCP over streamable HTTP: routing, server-sent events and keep-alives
 # over the hyper that's already in the tree. `ws` serves the harness to clients.
 axum = { version = "0.8.9", default-features = false, features = ["http1", "http2", "json", "tokio"] }
@@ -52,6 +54,9 @@ graphile_worker = { version = "0.15.0", default-features = false, features = ["d
 # profile's `search` tool.
 ignore = "0.4.35"
 indexmap = { version = "2.14.2", features = ["serde"] }
+# Checks the tokens people log in to a hosted harness with, by the crypto that
+# TLS already uses.
+jsonwebtoken = { version = "12.0.0", default-features = false, features = ["aws_lc_rs"] }
 # `unstable-rendered-line-info` provides `Paragraph::line_count`, which the
 # transcript view needs to pin scrolling to the bottom of wrapped text.
 ratatui = { version = "0.30.2", features = ["crossterm_0_29", "unstable-rendered-line-info"] }

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use ivagent::MemoryStore;
 use ivagent::server::protocol::{AttachInstance, Attached, CreateInstance, Lifetime, Notice};
-use ivagent::server::{self, Host, Identity};
+use ivagent::server::{self, Host, Identity, Mode};
 use ivconfig::{Config, RunnerConfig};
 use ivcore::RecordId;
 use ivsrv::Harness;
@@ -451,7 +451,7 @@ async fn test_a_reply_shows_as_its_written() {
 
 /// A connection to `host` that drops when what's returned with it is aborted.
 async fn dropping(host: &Arc<Host>) -> (Connected, tokio::task::JoinHandle<()>) {
-    let listener = server::listen("127.0.0.1:0".parse().unwrap());
+    let listener = server::listen("127.0.0.1:0".parse().unwrap(), Mode::Local);
     let listener = listener.await.unwrap();
     let to = listener.local_addr().unwrap();
     tokio::spawn(server::serve(listener, host.clone()));

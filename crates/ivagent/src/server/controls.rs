@@ -172,7 +172,17 @@ impl Handler for Controls {
             }
             notice
         });
-        let data = stream::once(async { first }).chain(notices);
+        // A login lets its client listen only for as long as it lasts.
+        let pass = self.access.pass.clone();
+        let over = async move {
+            match pass {
+                Some(pass) => pass.expired().await,
+                None => std::future::pending().await,
+            }
+        };
+        let data = stream::once(async { first })
+            .chain(notices)
+            .take_until(Box::pin(over));
         Ok(data
             .map(|data| Occurrence {
                 name: INSTANCE_EVENT,

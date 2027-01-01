@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::Context;
 use clap::Args;
 use indexmap::IndexMap;
-use ivagent::server::{self, Host, MemoryWork, WorkStore};
+use ivagent::server::{self, Host, Hosted, Login, MemoryWork, Mode, WorkStore};
 use ivagent::{
     AgentEvent, ConversationStore, FactoryBinding, Image, MemoryStore, Registry, Runtime, Services,
 };
@@ -31,6 +31,41 @@ pub const GRACE: Duration = Duration::from_secs(60);
 /// How many agent events a slow reader may fall behind by.
 const EVENTS: usize = 1024;
 
+/// Where a harness runs.
+#[derive(Args, Clone, Debug)]
+pub struct Deployed {
+    /// Where the harness runs: providers for its slots, and the database.
+    #[arg(long, short, env = "IV_RUNNER", default_value = "runner.kdl")]
+    pub runner: PathBuf,
+    /// Overrides the runner's `database_url`.
+    #[arg(long, env = "DATABASE_URL")]
+    pub database_url: Option<String>,
+}
+
+impl Deployed {
+    /// Reads the runner.
+    pub fn runner(&self) -> anyhow::Result<RunnerConfig> {
+        Ok(RunnerConfig::load_for(&self.runner, ivtui::INTERFACES)?)
+    }
+
+    /// Connects to where `runner` keeps everything.
+    pub async fn connect(&self, runner: &RunnerConfig) -> anyhow::Result<PgStore> {
+        let url = self
+            .database_url
+            .as_ref()
+            .or(runner.database_url.as_ref())
+            .context(
+                "no database configured: set `database_url` in the runner, DATABASE_URL, or \
+                 --memory",
+            )?;
+        let store = PgStore::connect(url)
+            .await
+            .context("connecting to postgres (is it running? try `just setup`, or --memory)")?;
+        store.migrate().await.context("migrating the database")?;
+        Ok(store)
+    }
+}
+
 /// What to run, and where.
 #[derive(Args, Clone, Debug)]
 pub struct Source {
@@ -40,12 +75,8 @@ pub struct Source {
     /// Runs a built image instead of building `--config`.
     #[arg(long, env = "IV_IMAGE", conflicts_with = "config")]
     pub image: Option<PathBuf>,
-    /// Where the harness runs: providers for its slots, and the database.
-    #[arg(long, short, env = "IV_RUNNER", default_value = "runner.kdl")]
-    pub runner: PathBuf,
-    /// Overrides the runner's `database_url`.
-    #[arg(long, env = "DATABASE_URL")]
-    pub database_url: Option<String>,
+    #[command(flatten)]
+    pub deployed: Deployed,
     /// Keeps conversations in memory instead of Postgres.
     #[arg(long)]
     pub memory: bool,
@@ -69,7 +100,7 @@ impl Source {
 
     /// Reads the runner.
     pub fn runner(&self) -> anyhow::Result<RunnerConfig> {
-        Ok(RunnerConfig::load_for(&self.runner, ivtui::INTERFACES)?)
+        self.deployed.runner()
     }
 
     /// Connects to where `runner` keeps conversations and links `image` with
@@ -86,18 +117,7 @@ impl Source {
     }
 
     async fn database(&self, runner: &RunnerConfig) -> anyhow::Result<PgStore> {
-        let url = self
-            .database_url
-            .as_ref()
-            .or(runner.database_url.as_ref())
-            .context(
-                "no database configured: set `database_url` in the runner, DATABASE_URL, or \
-                 --memory",
-            )?;
-        let store = PgStore::connect(url)
-            .await
-            .context("connecting to postgres (is it running? try `just setup`, or --memory)")?;
-        store.migrate().await.context("migrating the database")?;
+        let store = self.deployed.connect(runner).await?;
         match store.settle().await? {
             Some(settled) => tracing::info!(
                 abandoned = settled.abandoned,
@@ -163,6 +183,10 @@ impl Harness {
             runner.database_url.is_none(),
             "a frontend's harness keeps nothing; remove `database_url`"
         );
+        anyhow::ensure!(
+            runner.hosted.is_none(),
+            "a frontend's harness is its own; remove `serve`"
+        );
         let store = Arc::new(MemoryStore::default());
         Self::link(&Image::default(), runner, store, None)
     }
@@ -179,6 +203,29 @@ impl Harness {
         });
         futures::future::try_join_all(checks).await?;
         Ok(())
+    }
+
+    /// Returns where the runner says it's hosted, if it is.
+    pub fn hosted(&self) -> Option<&Hosted> {
+        self.runner.hosted.as_ref()
+    }
+
+    /// Returns how clients are let in: as the local user, unless the runner says
+    /// where it's hosted.
+    pub async fn mode(&self) -> anyhow::Result<Mode> {
+        let Some(hosted) = self.runner.hosted.clone() else {
+            return Ok(Mode::Local);
+        };
+        let database = self.database.clone().context(
+            "a hosted harness needs a database, which has who's allowed; remove --memory, or \
+             `serve` from the runner",
+        )?;
+        let login = Login::new(hosted, Arc::new(database))?;
+        if let Err(error) = login.check().await {
+            // What was running can still go on.
+            tracing::warn!("nobody can log in yet: {error:#}");
+        }
+        Ok(Mode::Hosted(Arc::new(login)))
     }
 
     /// Checks its factories and triggers, and serves it to clients, giving a

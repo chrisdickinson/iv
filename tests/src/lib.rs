@@ -15,6 +15,7 @@ use ivcore::{HarnessHandle, Principal, Schema};
 use ivllm::{FinishReason, Message, Provider, ProviderError, Request, Response, ToolChoice, Usage};
 use tokio::net::{TcpListener, TcpStream};
 
+pub mod login;
 pub mod mcp;
 
 /// Returns an empty directory named for `name`, unique to this process.

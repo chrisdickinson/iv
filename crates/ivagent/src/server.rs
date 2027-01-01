@@ -6,6 +6,9 @@
 //! instance tells each client attached to it what happens there for as long as
 //! the client listens. A [`Client`] makes those one connection, whether it's in
 //! the same process or reaches the harness over HTTP.
+//!
+//! Who a client is depends on the [`Mode`] of the server: whoever runs it, or
+//! someone who logged in.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -13,11 +16,11 @@ use std::sync::Arc;
 use anyhow::Context;
 use async_trait::async_trait;
 use axum::Router;
-use axum::extract::{DefaultBodyLimit, FromRequestParts, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, Request};
 use axum::http::uri::Authority;
-use axum::http::{HeaderMap, StatusCode, header, request};
-use axum::response::{Json, Response};
-use axum::routing::post;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Json, Response};
+use axum::routing::{get, post};
 use futures::{StreamExt, TryStreamExt};
 use serde_json::Value;
 use tokio::net::TcpListener;
@@ -28,6 +31,7 @@ pub mod client;
 mod controls;
 mod exports;
 pub mod host;
+mod login;
 pub mod protocol;
 mod tasks;
 pub mod work;
@@ -41,6 +45,7 @@ use exports::Exports;
 
 pub use client::{Client, Notices};
 pub use host::{Host, Identity, Options, Resumed};
+pub use login::{Hosted, Identities, Login};
 pub use work::{Lost, MemoryWork, WorkStore};
 
 /// Where a harness serves what its image exports.
@@ -58,15 +63,25 @@ enum Served {
 }
 
 impl Served {
-    /// Answers `message`, which `identity` posted with `headers`.
-    async fn answer(
-        self,
-        host: Arc<Host>,
-        identity: Identity,
-        headers: &HeaderMap,
-        message: Value,
-    ) -> Response {
-        let access = Access { host, identity };
+    fn path(self) -> &'static str {
+        match self {
+            Self::Exports => EXPORTS,
+            Self::Control => CONTROL,
+        }
+    }
+
+    /// Returns what a login can be for and be let into this. One for what ivtui
+    /// does is let into all of it. A model's client logs in to the exports, and
+    /// can do no more than call them.
+    fn entry(self) -> &'static [Self] {
+        match self {
+            Self::Exports => &[Self::Exports, Self::Control],
+            Self::Control => &[Self::Control],
+        }
+    }
+
+    /// Answers `message`, posted with `headers`, for whoever has `access`.
+    async fn answer(self, access: Access, headers: &HeaderMap, message: Value) -> Response {
         let handler: Arc<dyn mcp::server::Handler> = match self {
             Self::Exports => Arc::new(Exports::new(access, Side::Image)),
             Self::Control => Arc::new(Controls::new(access)),
@@ -87,8 +102,12 @@ struct Here {
 #[async_trait]
 impl Channel for Here {
     async fn post(&self, headers: HeaderMap, message: Value) -> anyhow::Result<Answer> {
-        let (host, identity) = (self.host.clone(), self.identity.clone());
-        let response = self.served.answer(host, identity, &headers, message).await;
+        let access = Access {
+            host: self.host.clone(),
+            identity: self.identity.clone(),
+            pass: None,
+        };
+        let response = self.served.answer(access, &headers, message).await;
         let (parts, body) = response.into_parts();
         let body = body.into_data_stream();
         Ok(Answer {
@@ -120,56 +139,109 @@ impl Host {
 
 // MARK: HTTP
 
-/// Binds `address` for [`serve`]. It has to be this machine's own: the
-/// harness authenticates no one, and takes every client for the local user.
-pub async fn listen(address: SocketAddr) -> anyhow::Result<TcpListener> {
+/// Whose a server's clients are. It's for the whole server, and never told from
+/// where a connection is from: behind a proxy, they're all from this machine.
+#[derive(Clone)]
+pub enum Mode {
+    /// Everyone who can connect is the local user.
+    Local,
+    /// Everyone logs in.
+    Hosted(Arc<Login>),
+}
+
+/// An address that's bound for [`serve`], and how clients are let in there.
+pub struct Listener {
+    socket: TcpListener,
+    mode: Mode,
+}
+
+impl Listener {
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.socket.local_addr()
+    }
+}
+
+/// Binds `address`. With [`Mode::Local`] it has to be this machine's own, since
+/// that authenticates no one.
+pub async fn listen(address: SocketAddr, mode: Mode) -> anyhow::Result<Listener> {
     anyhow::ensure!(
-        address.ip().is_loopback(),
-        "{address} can be reached from other machines, and there's no way to log in yet; use a \
-         loopback address, e.g. 127.0.0.1:{}",
+        address.ip().is_loopback() || matches!(mode, Mode::Hosted(_)),
+        "{address} can be reached from other machines, and nobody has to log in; use a loopback \
+         address, e.g. 127.0.0.1:{}, or have them log in with a `serve` in the runner",
         address.port()
     );
-    TcpListener::bind(address)
+    let socket = TcpListener::bind(address)
         .await
-        .with_context(|| format!("listening on {address}"))
+        .with_context(|| format!("listening on {address}"))?;
+    Ok(Listener { socket, mode })
 }
 
-/// Serves `host` to clients that connect to `listener`, from [`listen`], at
-/// [`EXPORTS`] and [`CONTROL`].
-pub async fn serve(listener: TcpListener, host: Arc<Host>) -> std::io::Result<()> {
-    let at = |served: Served| {
-        let answer = async move |identity: Identity,
-                                 State(host): State<Arc<Host>>,
-                                 headers: HeaderMap,
-                                 Json(message): Json<Value>| {
-            served.answer(host, identity, &headers, message).await
+/// Serves `host` to clients that connect to `listener`, at [`EXPORTS`] and
+/// [`CONTROL`].
+pub async fn serve(listener: Listener, host: Arc<Host>) -> std::io::Result<()> {
+    let Listener { socket, mode } = listener;
+    let mut router = Router::new();
+    for served in [Served::Exports, Served::Control] {
+        let (host, door) = (host.clone(), mode.clone());
+        let answer = async move |request: Request| {
+            // First, so nobody else can have it read what they send.
+            let access = match door.admit(host, served, request.headers()).await {
+                Ok(access) => access,
+                Err(refused) => return *refused,
+            };
+            let headers = request.headers().clone();
+            match Json::<Value>::from_request(request, &()).await {
+                Ok(Json(message)) => served.answer(access, &headers, message).await,
+                Err(unreadable) => unreadable.into_response(),
+            }
         };
-        post(answer).layer(DefaultBodyLimit::max(mcp::server::BODY_LIMIT))
-    };
-    let router = Router::new()
-        .route(EXPORTS, at(Served::Exports))
-        .route(CONTROL, at(Served::Control))
-        .with_state(host);
-    axum::serve(listener, router).await
+        let answering = post(answer).layer(DefaultBodyLimit::max(mcp::server::BODY_LIMIT));
+        router = router.route(served.path(), answering);
+        if let Mode::Hosted(login) = &mode {
+            let metadata = login.hosted.metadata(served);
+            let path = format!("{}{}", login::METADATA, served.path());
+            router = router.route(&path, get(async move || Json(metadata)));
+        }
+    }
+    axum::serve(socket, router).await
 }
 
-/// Says who a request is from, whatever it's for. Every handler takes one, so
-/// this is where logging in would go.
-impl<S: Sync> FromRequestParts<S> for Identity {
-    type Rejection = (StatusCode, &'static str);
-
-    async fn from_request_parts(
-        parts: &mut request::Parts,
-        _state: &S,
-    ) -> Result<Self, Self::Rejection> {
-        let headers = &parts.headers;
-        // Browsers let any page reach this machine, and name the page. A page
-        // whose domain resolves here names that as the host.
-        if headers.contains_key(header::ORIGIN) || !headers.get(header::HOST).is_some_and(loopback)
-        {
-            return Err((StatusCode::FORBIDDEN, "web pages can't use this server"));
+impl Mode {
+    /// Returns what whoever sent a request for `served` with `headers` may do,
+    /// or the answer that refuses them. Every request goes through this.
+    async fn admit(
+        &self,
+        host: Arc<Host>,
+        served: Served,
+        headers: &HeaderMap,
+    ) -> Result<Access, Box<Response>> {
+        let web = (StatusCode::FORBIDDEN, "web pages can't use this server");
+        if headers.contains_key(header::ORIGIN) {
+            return Err(web.into_response().into());
         }
-        Ok(Self::local())
+        match self {
+            // Browsers let any page reach this machine, and name the page. A
+            // page whose domain resolves here names that as the host.
+            Self::Local if !headers.get(header::HOST).is_some_and(loopback) => {
+                Err(web.into_response().into())
+            }
+            Self::Local => Ok(Access {
+                host,
+                identity: Identity::local(),
+                pass: None,
+            }),
+            Self::Hosted(login) => match login.admit(served, headers).await {
+                Ok((owner, pass)) => Ok(Access {
+                    host,
+                    identity: Identity {
+                        actor: owner.clone(),
+                        owner,
+                    },
+                    pass: Some(pass),
+                }),
+                Err(refused) => Err(refused.answer(&login.hosted, served).into()),
+            },
+        }
     }
 }
 
@@ -244,7 +316,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_listening_beyond_the_machine_is_refused() {
-        let error = listen("0.0.0.0:0".parse().unwrap()).await.unwrap_err();
+        let error = listen("0.0.0.0:0".parse().unwrap(), Mode::Local).await;
+        let error = error.err().unwrap();
         assert!(error.to_string().contains("loopback"), "{error}");
     }
 }
