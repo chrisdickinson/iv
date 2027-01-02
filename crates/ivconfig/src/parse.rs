@@ -13,10 +13,10 @@ use ivagent::mcp::{Auth, McpServer, Transport};
 use ivagent::server::Hosted;
 use ivagent::{
     Address, AgentSpec, CallArgs, Caller, Capability, Depth, ERROR, ExitSpec, Image,
-    ImageAttachment, ImageInstance, InstanceConfig, InstanceOwner, Interface, LIFECYCLE, Layer,
-    LayerKind, Makes, NextArgs, ObjectArgs, PATCH_INTERFACE, Parameters, PatchAddress, Pattern,
-    ProfileSpec, ProviderPath, RUNNER_PREFIX, Reason, Remote, Rename, Requirement, SUCCESS,
-    ScriptArgs, Selector, Slot, Template, Text, ToolSpec,
+    ImageAttachment, ImageInput, ImageInstance, InstanceConfig, InstanceOwner, Interface,
+    LIFECYCLE, Layer, LayerKind, Makes, NextArgs, ObjectArgs, PATCH_INTERFACE, Parameters,
+    PatchAddress, Pattern, ProfileSpec, ProviderPath, RUNNER_PREFIX, Reason, Remote, Rename,
+    Requirement, SUCCESS, ScriptArgs, Selector, Slot, Template, Text, ToolSpec,
 };
 use ivagent::{Delivery, TriggerSpec};
 use ivcore::schema::{Kind, Object};
@@ -25,7 +25,7 @@ use ivllm::{AnthropicConfig, AppleConfig, MistralConfig, SendReasoning};
 use kdl::{KdlDocument, KdlNode, KdlValue};
 use serde_json::{Map, Number, Value};
 
-use crate::bind::{self, Names, fills, fits, imports};
+use crate::bind::{self, Names, Takes, fills, fits, imports};
 use crate::{
     Attachment, Config, ConfigError, PatchConfig, PatchNode, ProviderConfig, ProviderKind,
     RunnerConfig, World,
@@ -962,6 +962,14 @@ impl Source<'_> {
         }
         let world = self.world(node, "export", interfaces)?;
         for (child, (profile, spec)) in node.iter_children().zip(&world.profiles) {
+            if spec.optional {
+                return Err(self.error(
+                    child,
+                    format!(
+                        "`export`: profile `{profile}` is always there, so it isn't `optional`"
+                    ),
+                ));
+            }
             if !spec.interface.name.starts_with(PATCH_INTERFACE) {
                 return Err(self.error(
                     child,
@@ -2031,7 +2039,8 @@ impl Source<'_> {
                 .iter_children()
                 .filter(|child| child.name().value() == "input")
             {
-                let (input_name, world) = self.pair(input, &format!("patch `{name}`"))?;
+                let (input_name, world) =
+                    self.pair(input, &format!("patch `{name}`"), &["optional"])?;
                 if !instances.contains(&input_name) {
                     return Err(self.error(
                         input,
@@ -2390,6 +2399,7 @@ impl Source<'_> {
             binding,
             config: Value::Object(Map::new()),
             rename,
+            optional: self.optional(node)?,
         };
         // Without its binding, it's checked once its world is known to be
         // more than a type.
@@ -2409,17 +2419,23 @@ impl Source<'_> {
         let mut passing = IndexMap::new();
         for child in node.iter_children() {
             if child.name().value() == "passing" {
-                let (input, passed) = self.pair(child, owner)?;
+                let (input, passed) = self.pair(child, owner, &[])?;
                 self.insert(&mut passing, child, "input", input, passed)?;
             }
         }
         Ok(passing)
     }
 
-    /// Parses `input <name> "<world>"` or `passing <input> "<instance>"`.
-    fn pair(&self, node: &KdlNode, owner: &str) -> Result<(String, String), ConfigError> {
+    /// Parses `input <name> "<world>"` or `passing <input> "<instance>"`, with
+    /// no properties but those `allowed`.
+    fn pair(
+        &self,
+        node: &KdlNode,
+        owner: &str,
+        allowed: &[&str],
+    ) -> Result<(String, String), ConfigError> {
         let name = self.name(node)?;
-        match self.entries(node, &[])?.0.as_slice() {
+        match self.entries(node, allowed)?.0.as_slice() {
             [_, value] => value.as_string().map(str::to_owned),
             _ => None,
         }
@@ -2431,6 +2447,17 @@ impl Source<'_> {
             };
             self.error(node, format!("{owner}: write `{form}`"))
         })
+    }
+
+    /// Returns whether `node` has `optional=#true`.
+    fn optional(&self, node: &KdlNode) -> Result<bool, ConfigError> {
+        match node.entry("optional") {
+            None => Ok(false),
+            Some(entry) => entry
+                .value()
+                .as_bool()
+                .ok_or_else(|| self.error(node, "`optional` is `#true` or `#false`")),
+        }
     }
 
     /// Rejects a child of `node` that `other`, the schema of the other kind
@@ -2680,6 +2707,7 @@ impl Source<'_> {
             ));
         }
         let inputs = self.passing(node, &what)?;
+        let optional = owner == InstanceOwner::Input && self.optional(node)?;
         if node.entry("scope").is_some() {
             return Err(self.error(
                 node,
@@ -2690,7 +2718,11 @@ impl Source<'_> {
                 ),
             ));
         }
-        let (args, _) = self.entries(node, &[])?;
+        let allowed: &[&str] = match owner {
+            InstanceOwner::Input => &["optional"],
+            _ => &[],
+        };
+        let (args, _) = self.entries(node, allowed)?;
         let world = match args.as_slice() {
             [_, world] => world.as_string().map(str::to_owned),
             _ => None,
@@ -2704,6 +2736,7 @@ impl Source<'_> {
         Ok(ImageInstance {
             world,
             owner,
+            optional,
             inputs,
         })
     }
@@ -2781,7 +2814,7 @@ impl Source<'_> {
             .iter_children()
             .filter(|child| child.name().value() == "input")
         {
-            let (name, input) = self.pair(child, &owner)?;
+            let (name, input) = self.pair(child, &owner, &[])?;
             self.insert(&mut world.inputs, child, "input", name, input)?;
         }
         for child in node.iter_children() {
@@ -2799,7 +2832,7 @@ impl Source<'_> {
                 }
                 "profile" => {
                     let profile = self.name(child)?;
-                    let (args, _) = self.entries(child, &[])?;
+                    let (args, _) = self.entries(child, &["optional"])?;
                     let interface = match args[..] {
                         [_] => pascal_case(&profile),
                         [_, interface] => {
@@ -3028,7 +3061,7 @@ impl Source<'_> {
                 )));
             }
             let inputs = names.inputs(attached);
-            let Some(wanted) = inputs.get(input.as_str()) else {
+            let Some(wanted) = inputs.get(input.as_str()).map(|takes| takes.world) else {
                 return Err(error(match inputs.is_empty() {
                     true => format!(
                         "`{attached}` takes no instance to attach to; declare one in it, `input \
@@ -3046,15 +3079,15 @@ impl Source<'_> {
             };
             // A module's worlds are joined already.
             let declared = if names.modules.contains_key(attached) {
-                names.types(attached).get(*wanted)
-            } else if within.contains(wanted) {
+                names.types(attached).get(wanted)
+            } else if within.contains(&wanted) {
                 return Err(error(format!(
                     "its input `{input}` is a `{wanted}`, which attaches it; name a world with \
                      only the profiles it needs"
                 )));
-            } else if names.worlds.contains_key(*wanted) {
+            } else if names.worlds.contains_key(wanted) {
                 self.join(wanted, names, nodes, interfaces, joined, &within)?;
-                joined.get(*wanted)
+                joined.get(wanted)
             } else {
                 None
             };
@@ -3202,7 +3235,7 @@ impl Source<'_> {
                             "{owner}: patch `{patch}` takes an instance of `{}` as `{slot}`, \
                              but nothing passes one; pass one with `{{ passing {slot} \
                              \"<instance>\" }}`{otherwise}",
-                            names.slots[patch][*slot]
+                            names.slots[patch][*slot].world
                         ),
                     ));
                 }
@@ -3244,7 +3277,15 @@ impl Source<'_> {
                 };
                 return Err(error(format!("patch `{patch}` takes {takes}")));
             };
+            if !world.inputs.contains_key(passed) {
+                let needs = Takes {
+                    world: &declared.world,
+                    optional: declared.optional,
+                };
+                names.always(None, passed, needs).map_err(error)?;
+            }
             // What a slot takes is checked where it's declared.
+            let declared = &declared.world;
             let wants = &names.worlds[declared];
             let fit = match world.inputs.get(passed) {
                 Some(input) => fits(&names.worlds[input], wants).map_err(|problem| {
@@ -3314,7 +3355,7 @@ impl Source<'_> {
         name: &str,
         worlds: &IndexMap<String, World>,
         instances: &IndexMap<String, ImageInstance>,
-    ) -> Result<IndexMap<String, String>, ConfigError> {
+    ) -> Result<IndexMap<String, ImageInput>, ConfigError> {
         let owner = format!("patch `{name}`");
         if self.entries(node, &[])?.0.len() > 1 {
             return Err(self.error(
@@ -3327,7 +3368,8 @@ impl Source<'_> {
             if child.name().value() != "input" {
                 continue;
             }
-            let (slot, world) = self.pair(child, &owner)?;
+            let optional = self.optional(child)?;
+            let (slot, world) = self.pair(child, &owner, &["optional"])?;
             if slot == "." {
                 return Err(self.error(
                     child,
@@ -3343,10 +3385,19 @@ impl Source<'_> {
                     format!("{owner} has both an input and an instance named `{slot}`"),
                 ));
             }
-            self.insert(&mut slots, child, "input", slot, world)?;
+            self.insert(
+                &mut slots,
+                child,
+                "input",
+                slot,
+                ImageInput { world, optional },
+            )?;
         }
-        match slots.iter().find(|(_, world)| !worlds.contains_key(*world)) {
-            Some((slot, world)) => Err(self.error(
+        match slots
+            .iter()
+            .find(|(_, input)| !worlds.contains_key(&input.world))
+        {
+            Some((slot, ImageInput { world, .. })) => Err(self.error(
                 node,
                 format!("{owner}: `{slot}` is an instance of `{world}`, which isn't a world"),
             )),
@@ -3365,8 +3416,8 @@ impl Source<'_> {
         instance: &str,
         names: &Names<'n>,
     ) -> Result<&'n World, ConfigError> {
-        if let Some(world) = names.slots[patch].get(instance) {
-            return Ok(&names.worlds[world]);
+        if let Some(input) = names.slots[patch].get(instance) {
+            return Ok(&names.worlds[&input.world]);
         }
         let unbound = match names.instances.get(instance) {
             None => format!("{owner} names unknown instance `{instance}`"),
@@ -3475,10 +3526,15 @@ impl Source<'_> {
             let slots = names
                 .patch_slots(world, profile)
                 .expect("a patch has the slot");
-            let wanted = &slots[slot];
+            let needs = Takes {
+                world: &slots[slot].world,
+                optional: slots[slot].optional,
+            };
+            names.always(Some(patch), passed, needs).map_err(error)?;
+            let wanted = needs.world;
             let wants = &names.worlds[wanted];
             let fit = match (names.slots[patch].get(passed), names.top_level(passed)) {
-                (Some(input), _) => fits(&names.worlds[input], wants),
+                (Some(input), _) => fits(&names.worlds[&input.world], wants),
                 (None, Some(passed)) => names.instance_fits(&passed.world, wants),
                 (None, None) => {
                     self.visible(node, owner, patch, passed, names)?;

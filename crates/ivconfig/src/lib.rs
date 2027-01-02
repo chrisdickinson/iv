@@ -36,11 +36,11 @@ use ivagent::mcp::{McpServer, Transport};
 use ivagent::server::Hosted;
 use ivagent::{
     Address, AddressError, AgentSpec, CALL, CallArgs, Capability, Deployment, Depth,
-    FactoryBinding, Image, ImageAttachment, ImageInstance, ImageProfile, ImageWorld, Implementer,
-    InstanceConfig, InstanceOwner, Interface, LinkFailure, NEXT, NextArgs, OBJECT, ObjectArgs,
-    PATCH_INTERFACE, PatchBinding, ProfileSpec, ProviderBinding, ProviderPath, Registry,
-    RemoteFactory, Rename, RunnerImage, Runtime, SCRIPT, START, ScriptArgs, Services, Slot, Text,
-    Trigger, TriggerError, TriggerSpec,
+    FactoryBinding, Image, ImageAttachment, ImageInput, ImageInstance, ImageProfile, ImageWorld,
+    Implementer, InstanceConfig, InstanceOwner, Interface, LinkFailure, NEXT, NextArgs, OBJECT,
+    ObjectArgs, PATCH_INTERFACE, PatchBinding, ProfileSpec, ProviderBinding, ProviderPath,
+    Registry, RemoteFactory, Rename, RunnerImage, Runtime, SCRIPT, START, ScriptArgs, Services,
+    Slot, Text, Trigger, TriggerError, TriggerSpec,
 };
 use ivcore::{Edge, IntrinsicRef, NodeSpec, PatchSpec, Schema};
 use ivllm::{
@@ -78,8 +78,8 @@ pub struct Config {
 /// A patch as written: its nodes, by id, and the edges their outputs name.
 #[derive(Clone, Debug, Default)]
 pub struct PatchConfig {
-    /// The instances it's passed, by slot: the world whose instances fit.
-    pub inputs: IndexMap<String, String>,
+    /// The instances it's passed, by slot.
+    pub inputs: IndexMap<String, ImageInput>,
     /// Describes the patch to callers, as its interface's tool, resolved
     /// for each caller's provider.
     pub description: Option<Text>,
@@ -382,6 +382,18 @@ pub enum ConfigError {
         world: String,
         exit: String,
     },
+    #[error(
+        "agent `{agent}`: its `{text}` names `{tool}`, which it may not have, as `{optional}` is \
+         optional; say how to use it in the interface's instructions, which come and go with it"
+    )]
+    OptionalTool {
+        agent: String,
+        /// Which of its texts.
+        text: &'static str,
+        tool: String,
+        /// The input, or the profile of it.
+        optional: String,
+    },
     #[error(transparent)]
     Profile(#[from] ProfileError),
     #[error("provider `{provider}` reads its API key from `{var}`, which is not set")]
@@ -653,13 +665,17 @@ fn check_inputs(
         false => "world",
     };
     let expected = names.inputs(world);
-    for (input, expects) in &expected {
+    for (input, takes) in &expected {
+        let expects = takes.world;
         if fills == Some(*input) {
             if inputs.contains_key(*input) {
                 return Err(error(format!(
                     "`{input}` is what {kind} `{world}` is attached to, so it's passed already"
                 )));
             }
+            continue;
+        }
+        if takes.optional && !inputs.contains_key(*input) {
             continue;
         }
         let passed = inputs.get(*input).ok_or_else(|| {
@@ -670,7 +686,7 @@ fn check_inputs(
         })?;
         let slot = patch.and_then(|patch| names.slots.get(patch)?.get(passed));
         let source = match (slot, names.instances.get(passed)) {
-            (Some(world), _) => world,
+            (Some(input), _) => &input.world,
             (None, Some(source)) => {
                 if let InstanceOwner::Patch { patch: owner } = &source.owner
                     && patch != Some(owner)
@@ -688,7 +704,10 @@ fn check_inputs(
                 )));
             }
         };
-        let Some(wants) = names.types(world).get(*expects) else {
+        names
+            .always(patch, passed, *takes)
+            .map_err(|problem| error(format!("input `{input}`: {problem}")))?;
+        let Some(wants) = names.types(world).get(expects) else {
             continue;
         };
         let fit = match (slot, names.worlds.get(source)) {
@@ -846,7 +865,7 @@ pub fn build(config: &Config) -> Result<Image, ConfigError> {
         })?;
         modules.insert(world.clone(), image);
     }
-    let slots_by_patch: IndexMap<String, IndexMap<String, String>> = config
+    let slots_by_patch: IndexMap<String, IndexMap<String, ImageInput>> = config
         .patches
         .iter()
         .map(|(name, patch)| (name.clone(), patch.inputs.clone()))
@@ -930,10 +949,11 @@ pub fn build(config: &Config) -> Result<Image, ConfigError> {
             None => false,
             Some(instance) => {
                 // Parsing checked that the patch has the instance.
-                let world = match slots_by_patch[patch].get(instance) {
-                    Some(world) => world.as_str(),
-                    None => config.instances[instance].world.as_str(),
+                let (world, optional) = match slots_by_patch[patch].get(instance) {
+                    Some(input) => (input.world.as_str(), input.optional),
+                    None => (config.instances[instance].world.as_str(), false),
                 };
+                check_named(spec, instance, optional, &config.worlds[world])?;
                 let names = world_tools(world, &config.worlds[world])?;
                 if let Some(exit) = spec.exits.iter().find(|exit| names.contains(&exit.name)) {
                     return Err(ConfigError::ShadowedExit {
@@ -1006,16 +1026,60 @@ pub fn build(config: &Config) -> Result<Image, ConfigError> {
     })
 }
 
+/// Returns what models call `tool` of `profile`.
+fn seen_as(profile: &ProfileSpec, tool: &str) -> String {
+    match &profile.rename {
+        Some(rename) => rename.apply(tool),
+        None => tool.to_owned(),
+    }
+}
+
+/// Checks that `agent`'s own text names no tool, in backticks, of `instance`, of
+/// `world`, that may not be there: one of an `optional` instance, or of an
+/// optional profile.
+fn check_named(
+    agent: &AgentSpec,
+    instance: &str,
+    optional: bool,
+    world: &World,
+) -> Result<(), ConfigError> {
+    let system = agent.system.values().cloned();
+    let prompt = agent.prompt.values().map(ToString::to_string);
+    let texts: Vec<(&str, String)> = system
+        .map(|text| ("system", text))
+        .chain(prompt.map(|text| ("prompt", text)))
+        .collect();
+    let missing = world
+        .profiles
+        .iter()
+        .filter(|(_, p)| optional || p.optional);
+    for (name, profile) in missing {
+        for tool in profile.tools() {
+            let tool = seen_as(profile, &tool.name);
+            let named = format!("`{tool}`");
+            if let Some((text, _)) = texts.iter().find(|(_, text)| text.contains(&named)) {
+                return Err(ConfigError::OptionalTool {
+                    agent: agent.name.clone(),
+                    text,
+                    tool,
+                    optional: match optional {
+                        true => instance.to_owned(),
+                        false => format!("{instance}/{name}"),
+                    },
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Returns the names of world `name`'s tools, checking that they're distinct
 /// after renaming.
 fn world_tools(name: &str, world: &World) -> Result<HashSet<String>, ConfigError> {
     let mut names = HashSet::new();
     for profile in world.profiles.values() {
         for tool in profile.tools() {
-            let tool = profile
-                .rename
-                .as_ref()
-                .map_or_else(|| tool.name.clone(), |rename| rename.apply(&tool.name));
+            let tool = seen_as(profile, &tool.name);
             if !names.insert(tool.clone()) {
                 return Err(ConfigError::DuplicateTool {
                     world: name.to_owned(),
@@ -2573,7 +2637,7 @@ provider local {
         assert_eq!(read, image);
         assert_eq!(read.hash(), image.hash());
         let file: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(file["format"], 12);
+        assert_eq!(file["format"], 13);
         assert_eq!(file["hash"], image.hash().to_string());
     }
 
@@ -2593,7 +2657,7 @@ provider local {
             Image::from_json(r#"{"format": 1, "hash": "?", "image": {"old": true}}"#).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "the image is format 1; this runner reads format 12"
+            "the image is format 1; this runner reads format 13"
         );
     }
 
@@ -4762,7 +4826,7 @@ patch run {
     fn test_a_type_needs_no_instance() {
         let config = Config::parse(PASSING, Path::new("iv.kdl")).unwrap();
         let image = build(&config).unwrap();
-        assert_eq!(image.inputs["run"]["sh"], "shelled");
+        assert_eq!(image.inputs["run"]["sh"].world, "shelled");
         assert_eq!(image.exports["run"].inputs["sh"], "box");
     }
 
@@ -4898,6 +4962,116 @@ patch run {
                     )
                 }
             }
+        }
+    }
+
+    // MARK: Optional inputs
+
+    const LENT: &str = r#"
+provider main
+world desk {
+    profile files "ReadFs"
+    profile shell optional=#true
+}
+input desk "desk" optional=#true
+export {
+    profile chat "patch:chat" { passing desk "desk" }
+}
+patch chat {
+    input desk "desk" optional=#true
+    hook start {
+        param message "string"
+        out "agent"
+    }
+    agent agent {
+        provider "main"
+        system "Help."
+        using "desk"
+        reply "reply"
+    }
+    terminal reply { param text "string" }
+}
+"#;
+
+    #[test]
+    fn test_optional_inputs_and_profiles_are_in_the_image() {
+        let image = build(&Config::parse(LENT, Path::new("iv.kdl")).unwrap()).unwrap();
+        assert!(image.instances["desk"].optional);
+        assert!(image.inputs["chat"]["desk"].optional);
+        assert!(image.worlds["desk"].profiles["shell"].optional);
+        assert!(!image.worlds["desk"].profiles["files"].optional);
+        assert_eq!(Image::from_json(&image.to_json()).unwrap(), image);
+    }
+
+    #[test]
+    fn test_what_needs_an_optional_instance_is_refused() {
+        let strict = "world strict {\n    profile files \"ReadFs\"\n    profile shell\n}\nexport {";
+        let cases = [
+            // The input, to a patch that needs one.
+            (
+                vec![(
+                    "    input desk \"desk\" optional=#true\n",
+                    "    input desk \"desk\"\n",
+                )],
+                "`passing desk \"desk\"`: `desk` is optional, so it may not be there; take it with \
+                 `input … \"desk\" optional=#true`",
+            ),
+            // The profile, to a patch that needs it.
+            (
+                vec![
+                    ("export {", strict),
+                    (
+                        "    input desk \"desk\" opt",
+                        "    input desk \"strict\" opt",
+                    ),
+                ],
+                "its profile `shell` is optional, so it may not be there",
+            ),
+            // Its tools, in an agent's own text.
+            (
+                vec![("\"Help.\"", "\"Use `bash`.\"")],
+                "agent `chat/agent`: its `system` names `bash`, which it may not have, as `desk` is \
+                 optional",
+            ),
+            (
+                vec![
+                    ("\"Help.\"", "\"Use `bash`.\""),
+                    (
+                        "input desk \"desk\" optional=#true\nexport",
+                        "input desk \"desk\"\nexport",
+                    ),
+                    (
+                        "    input desk \"desk\" optional=#true\n",
+                        "    input desk \"desk\"\n",
+                    ),
+                ],
+                "as `desk/shell` is optional",
+            ),
+            // What can't be.
+            (
+                vec![(
+                    "input desk \"desk\" optional=#true\nexport",
+                    "instance desk \"desk\" optional=#true\nexport",
+                )],
+                "`instance` has unknown property `optional=`",
+            ),
+            (
+                vec![("\"patch:chat\" {", "\"patch:chat\" optional=#true {")],
+                "`export`: profile `chat` is always there, so it isn't `optional`",
+            ),
+            (
+                vec![("optional=#true\nexport", "optional=\"yes\"\nexport")],
+                "`optional` is `#true` or `#false`",
+            ),
+        ];
+        for (edits, expected) in cases {
+            let source = edits.iter().fold(LENT.to_owned(), |source, (from, to)| {
+                assert!(source.contains(from), "{from}");
+                source.replacen(from, to, 1)
+            });
+            let built = Config::parse(&source, Path::new("iv.kdl")).and_then(|c| build(&c));
+            let error = built.unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
         }
     }
 

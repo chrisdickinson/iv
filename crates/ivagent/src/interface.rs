@@ -82,6 +82,8 @@ pub struct ProfileSpec {
     pub config: Value,
     /// Renames the profile's tools in its world.
     pub rename: Option<Rename>,
+    /// Whether an instance passed for one of its world may lack it.
+    pub optional: bool,
 }
 
 impl Interface {
@@ -659,6 +661,7 @@ impl Linked {
             profile: ProfileSpec {
                 name: declared.name.clone(),
                 rename: declared.rename.clone(),
+                optional: declared.optional,
                 ..self.profile.clone()
             },
             ..self.clone()

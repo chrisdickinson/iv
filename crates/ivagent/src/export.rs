@@ -127,6 +127,12 @@ impl ExportWorld {
             .collect()
     }
 
+    /// Whether whoever instantiates the world may leave input `name` out.
+    pub fn is_optional(&self, name: &str) -> bool {
+        let minting = self.agents.minting();
+        minting.is_ok_and(|m| m.instances.get(name).is_some_and(|spec| spec.optional))
+    }
+
     /// Returns a new instance for input `name`, minted when first used, to
     /// pass to [`ExportWorld::instantiate`]; whoever holds it owns it.
     pub fn mint(&self, name: &str) -> anyhow::Result<Arc<Mint>> {
@@ -182,7 +188,8 @@ impl ExportWorld {
     }
 
     /// Mints an instance of the world for `owner`, whose calls `harness` runs,
-    /// passing it `inputs`: an instance for each of its inputs, by name.
+    /// passing it `inputs`: an instance for each of its inputs, by name, but
+    /// for optional ones it's to go without.
     /// Instances of the world share only what's passed to both.
     pub fn instantiate(
         self: &Arc<Self>,
@@ -193,6 +200,7 @@ impl ExportWorld {
         let expected = self.inputs();
         for (name, world) in &expected {
             match inputs.get(*name) {
+                None if self.is_optional(name) => {}
                 None => return Err(ExportError::MissingInput((*name).to_owned())),
                 Some(mint) if mint.world() != *world => {
                     return Err(ExportError::InputWorld {
@@ -451,8 +459,9 @@ impl ExportInstance {
             return Ok(passed.clone());
         }
         let spec = self.world.agents.minting()?.instances.get(name);
-        if spec.is_some_and(|spec| spec.owner == InstanceOwner::Input) {
-            anyhow::bail!(ExportError::MissingInput(name.to_owned()));
+        if let Some(spec) = spec.filter(|spec| spec.owner == InstanceOwner::Input) {
+            anyhow::ensure!(spec.optional, ExportError::MissingInput(name.to_owned()));
+            return Ok(Handle::Absent(name.into()));
         }
         Ok(self.mints()?.get(name)?.into())
     }

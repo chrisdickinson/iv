@@ -39,7 +39,7 @@ use crate::tools::patch::{Agents, Calls, Shared};
 use crate::world::ToolImpl;
 
 /// The image format this build writes and reads.
-pub const FORMAT: u32 = 12;
+pub const FORMAT: u32 = 13;
 
 // MARK: Provider slots
 
@@ -207,14 +207,28 @@ pub struct Image {
     /// Patches the harness writes, by name. Their nodes call tools of
     /// instances and run agents, whose internal patches they embed.
     pub patches: IndexMap<String, PatchSpec>,
-    /// The instances each patch is passed, by patch and then by slot: the
-    /// world whose instances fit.
+    /// The instances each patch is passed, by patch and then by slot.
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
-    pub inputs: IndexMap<String, IndexMap<String, String>>,
+    pub inputs: IndexMap<String, IndexMap<String, ImageInput>>,
     /// Imported modules, by the world each one's exported world is here:
     /// an instance of that world is an instance of the module.
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub modules: IndexMap<String, Image>,
+}
+
+/// An instance a patch is passed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageInput {
+    /// The world whose instances fit.
+    pub world: String,
+    /// Whether it may be passed none: then agents using it have no tools of
+    /// it, and calls to it fail.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub optional: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 /// A world: its profiles, and what it's attached to and attaches.
@@ -277,6 +291,10 @@ pub struct ImageInstance {
     pub world: String,
     #[serde(default, skip_serializing_if = "InstanceOwner::is_export")]
     pub owner: InstanceOwner,
+    /// For an input: whether whoever instantiates the image may leave it out.
+    /// A runner never makes one.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub optional: bool,
     /// For an instance of a module's world: the instance passed as each of
     /// the module's inputs, by input.
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
@@ -314,6 +332,9 @@ pub struct ImageProfile {
     pub binding: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rename: Option<Rename>,
+    /// Whether an instance passed for one of its world may lack it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub optional: bool,
     /// What implements it, if not the runner.
     #[serde(default, skip_serializing_if = "Implementer::is_runner")]
     pub by: Implementer,
@@ -345,6 +366,7 @@ impl ImageProfile {
             interface: spec.interface.name.clone(),
             binding: spec.binding.clone(),
             rename: spec.rename.clone(),
+            optional: spec.optional,
             by,
         }
     }
@@ -357,6 +379,7 @@ impl ImageProfile {
             binding: self.binding.clone(),
             config,
             rename: self.rename.clone(),
+            optional: self.optional,
         }
     }
 }
@@ -514,7 +537,7 @@ impl Runtime {
 
     /// Instantiates the image's exported world for `owner` as
     /// [`Runtime::instantiate`] does, passing it a new instance for each of
-    /// its inputs.
+    /// its inputs but the optional ones, which it goes without.
     pub fn instantiate_minting(
         &self,
         harness: &HarnessHandle,
@@ -522,6 +545,7 @@ impl Runtime {
     ) -> anyhow::Result<Arc<ExportInstance>> {
         let inputs = self.exports.inputs().into_iter();
         let inputs = inputs
+            .filter(|(name, _)| !self.exports.is_optional(name))
             .map(|(name, _)| Ok((name.to_owned(), self.exports.mint(name)?)))
             .collect::<anyhow::Result<_>>()?;
         Ok(self.instantiate(harness, owner, inputs)?)
@@ -874,7 +898,9 @@ impl Image {
         for (patch, inputs) in &self.inputs {
             let linked = inputs
                 .iter()
-                .filter_map(|(slot, world)| Some((slot.clone(), linker.slot(patch, slot, world)?)))
+                .filter_map(|(slot, input)| {
+                    Some((slot.clone(), linker.slot(patch, slot, &input.world)?))
+                })
                 .collect();
             slots.insert(patch, linked);
         }
@@ -1240,10 +1266,12 @@ impl InstanceLinker<'_> {
         let config = self.deployment.instances.get(name);
         let mut spec = self.world(name, &instance.world, config, &mut Vec::new())?;
         spec.owner = instance.owner.clone();
+        spec.optional = instance.optional;
         spec.inputs = instance.inputs.clone();
         let module = !matches!(self.prefix, "" | RUNNER_PREFIX);
-        // A module's importer passes it one that's made already.
-        if !(module && spec.owner == InstanceOwner::Input) {
+        // A module's importer passes it one that's made already, and nothing
+        // here makes an optional one.
+        if !(module && spec.owner == InstanceOwner::Input || spec.optional) {
             self.check_made(&spec);
         }
         Some(spec)
@@ -1335,6 +1363,7 @@ impl InstanceLinker<'_> {
             world: world.to_owned(),
             prefix: self.prefix.to_owned(),
             owner: InstanceOwner::Export,
+            optional: false,
             placement: made
                 .then(|| self.placement(instance, world, !within.is_empty()))
                 .flatten(),

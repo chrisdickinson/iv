@@ -603,6 +603,8 @@ pub(crate) struct MintSpec {
     /// What the runner's names for those start with.
     pub(crate) prefix: String,
     pub(crate) owner: InstanceOwner,
+    /// For an input: whether it may be left out.
+    pub(crate) optional: bool,
     /// What makes it, if any of its profiles needs a machine.
     pub(crate) placement: Option<Arc<Placement>>,
     pub(crate) profiles: IndexMap<String, MintProfile>,
@@ -721,7 +723,14 @@ pub(crate) enum Handle {
     /// What an attachment is attached to, which outlives it: its substrate,
     /// usable before the instance is ready for its owner.
     Parent(Weak<Core>),
+    /// Nothing: the image's optional input by this name was left out.
+    Absent(Arc<str>),
 }
+
+/// Nothing was passed for an optional input.
+#[derive(Debug, thiserror::Error)]
+#[error("`{0}` is optional, and nothing was passed for it")]
+pub(crate) struct Absent(Arc<str>);
 
 impl From<Arc<Mint>> for Handle {
     fn from(mint: Arc<Mint>) -> Self {
@@ -736,6 +745,7 @@ impl Handle {
             Self::Parent(core) => core
                 .upgrade()
                 .ok_or_else(|| anyhow::anyhow!("the instance it's attached to is disposed")),
+            Self::Absent(input) => Err(Absent(input.clone()).into()),
         }
     }
 
@@ -745,9 +755,18 @@ impl Handle {
         self.core()?.pinned(self.stage())
     }
 
+    /// Whether nothing was passed, or what was lacks `profile`, which may only
+    /// be so for an optional one.
+    pub(crate) fn lacks(&self, profile: &str) -> anyhow::Result<bool> {
+        Ok(match self {
+            Self::Absent(_) => true,
+            _ => !self.core()?.spec.profiles.contains_key(profile),
+        })
+    }
+
     fn stage(&self) -> Stage {
         match self {
-            Self::Held(_) => Stage::Ready,
+            Self::Held(_) | Self::Absent(_) => Stage::Ready,
             Self::Parent(_) => Stage::Made,
         }
     }
@@ -1762,6 +1781,14 @@ impl ToolImpl for SlotTool {
     }
 
     async fn attach(&self, ctx: &ActionContext) -> anyhow::Result<()> {
+        // Calling one that isn't there fails, which its caller may handle.
+        if self
+            .agents
+            .slot(ctx.root, &self.slot)?
+            .lacks(&self.profile)?
+        {
+            return Ok(());
+        }
         let (_held, linked) = self.passed(ctx)?;
         if let Some(attachment) = linked.attachment() {
             attachment.attach(&attach::Scope::of(ctx)).await?;
