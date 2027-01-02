@@ -12,6 +12,7 @@ use std::fmt;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use indexmap::{IndexMap, IndexSet};
 use ivcore::{
@@ -295,6 +296,9 @@ pub struct ImageInstance {
     /// A runner never makes one.
     #[serde(default, skip_serializing_if = "is_false")]
     pub optional: bool,
+    /// For an input: how long a call waits for whoever lent it to be there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_secs: Option<u64>,
     /// For an instance of a module's world: the instance passed as each of
     /// the module's inputs, by input.
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
@@ -543,12 +547,24 @@ impl Runtime {
         harness: &HarnessHandle,
         owner: Principal,
     ) -> anyhow::Result<Arc<ExportInstance>> {
-        let inputs = self.exports.inputs().into_iter();
-        let inputs = inputs
-            .filter(|(name, _)| !self.exports.is_optional(name))
-            .map(|(name, _)| Ok((name.to_owned(), self.exports.mint(name)?)))
-            .collect::<anyhow::Result<_>>()?;
-        Ok(self.instantiate(harness, owner, inputs)?)
+        self.instantiate_lent(harness, owner, IndexMap::new())
+    }
+
+    /// Instantiates the image's exported world for `owner` as
+    /// [`Runtime::instantiate_minting`] does, passing it the instances `lent`
+    /// for its inputs, optional or not, rather than minting those.
+    pub(crate) fn instantiate_lent(
+        &self,
+        harness: &HarnessHandle,
+        owner: Principal,
+        mut lent: IndexMap<String, Arc<Mint>>,
+    ) -> anyhow::Result<Arc<ExportInstance>> {
+        for (name, _) in self.exports.inputs() {
+            if !lent.contains_key(name) && !self.exports.is_optional(name) {
+                lent.insert(name.to_owned(), self.exports.mint(name)?);
+            }
+        }
+        Ok(self.instantiate(harness, owner, lent)?)
     }
 
     /// Waits until every instance is disposed, once its owner let go of it:
@@ -1267,6 +1283,7 @@ impl InstanceLinker<'_> {
         let mut spec = self.world(name, &instance.world, config, &mut Vec::new())?;
         spec.owner = instance.owner.clone();
         spec.optional = instance.optional;
+        spec.wait = instance.wait_secs.map(Duration::from_secs);
         spec.inputs = instance.inputs.clone();
         let module = !matches!(self.prefix, "" | RUNNER_PREFIX);
         // A module's importer passes it one that's made already, and nothing
@@ -1364,6 +1381,7 @@ impl InstanceLinker<'_> {
             prefix: self.prefix.to_owned(),
             owner: InstanceOwner::Export,
             optional: false,
+            wait: None,
             placement: made
                 .then(|| self.placement(instance, world, !within.is_empty()))
                 .flatten(),

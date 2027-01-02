@@ -17,8 +17,9 @@ use super::access::{Access, whole};
 use super::exports::Exports;
 use super::host::{failed, invalid};
 use super::protocol::{
-    CloseInstance, CreateSession, Describe, INSTANCE_EVENT, ListInstances, ListSessions, METHODS,
-    MakeInstance, Method, ReadConversation, ReadSession, SayToCall, Snapshot, Subscribe,
+    AnswerLoanCall, CloseInstance, CreateSession, Describe, FollowLoan, INSTANCE_EVENT, LOAN_EVENT,
+    ListInstances, ListSessions, METHODS, MakeInstance, Method, ReadConversation, ReadSession,
+    SayToCall, Snapshot, Subscribe, TakeLoanCalls,
 };
 
 /// What the names of the runner's own patches begin with, as tools.
@@ -68,15 +69,18 @@ fn reply<M: Method>(reply: M::Reply) -> Result<Value, RpcError> {
 async fn answer(access: &Access, name: &str, arguments: Value) -> Result<Value, RpcError> {
     match name {
         Describe::NAME => reply::<Describe>(access.describe()),
-        MakeInstance::NAME => {
-            let MakeInstance { lifetime } = read(arguments)?;
-            reply::<MakeInstance>(access.make(lifetime).await?.into())
-        }
+        MakeInstance::NAME => reply::<MakeInstance>(access.make(read(arguments)?).await?),
         ListInstances::NAME => reply::<ListInstances>(access.instances().await?),
         CloseInstance::NAME => {
             let CloseInstance { instance } = read(arguments)?;
             access.close(&instance).await?;
             reply::<CloseInstance>(())
+        }
+        TakeLoanCalls::NAME => {
+            reply::<TakeLoanCalls>(access.take_loan_calls(read(arguments)?).await?)
+        }
+        AnswerLoanCall::NAME => {
+            reply::<AnswerLoanCall>(access.answer_loan_call(read(arguments)?).await?)
         }
         SayToCall::NAME => reply::<SayToCall>(access.say(read(arguments)?).await?),
         CreateSession::NAME => {
@@ -148,21 +152,43 @@ impl Handler for Controls {
                     "properties": {"method": {"type": "string"}, "params": {"type": "object"}},
                 },
             });
-            return Ok(json!({"events": [instance]}));
+            let text = json!({"type": "string"});
+            let loan = json!({
+                "name": LOAN_EVENT,
+                "description": "The calls to what you lent an instance, to take and answer.",
+                "delivery": ["push"],
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "instance": text, "input": text, "secret": text, "lender": text,
+                    },
+                    "required": ["instance", "input", "secret", "lender"],
+                },
+                "payloadSchema": instance["payloadSchema"],
+            });
+            return Ok(json!({"events": [instance, loan]}));
         }
         Ok(self.access.task_request(method, &params).await?)
     }
 
     async fn subscribe(&self, mut params: Value) -> anyhow::Result<BoxStream<'static, Occurrence>> {
+        let arguments = params["arguments"].take();
+        let unread = |error| invalid(format!("the arguments: {error}"));
+        let access = self.access.clone();
+        if params["name"] == LOAN_EVENT {
+            let FollowLoan { loan } = serde_json::from_value(arguments).map_err(unread)?;
+            let notices = whole(async move { access.follow_loan(loan).await }).await?;
+            let notices =
+                notices.map(|notice| serde_json::to_value(notice).expect("notices are JSON"));
+            return Ok(self.told(LOAN_EVENT, notices.boxed()));
+        }
         if params["name"] != INSTANCE_EVENT {
             let message = format!("there's no event `{}`", params["name"]);
             return Err(RpcError::new(-32023, message)
                 .with(json!({"kind": "event"}))
                 .into());
         }
-        let Subscribe { instance, hold } = serde_json::from_value(params["arguments"].take())
-            .map_err(|error| invalid(format!("the arguments: {error}")))?;
-        let access = self.access.clone();
+        let Subscribe { instance, hold } = serde_json::from_value(arguments).map_err(unread)?;
         let attached = whole(async move { access.attach(&instance, hold).await });
         let (attached, listening) = attached.await?;
         let first = serde_json::to_value(Snapshot::Attached(attached))?;
@@ -172,7 +198,19 @@ impl Handler for Controls {
             }
             notice
         });
-        // A login lets its client listen only for as long as it lasts.
+        let first = stream::once(async { first });
+        Ok(self.told(INSTANCE_EVENT, first.chain(notices).boxed()))
+    }
+}
+
+impl Controls {
+    /// Returns `data` as events `name`. A login lets its client listen only for
+    /// as long as it lasts.
+    fn told(
+        &self,
+        name: &'static str,
+        data: BoxStream<'static, Value>,
+    ) -> BoxStream<'static, Occurrence> {
         let pass = self.access.pass.clone();
         let over = async move {
             match pass {
@@ -180,14 +218,8 @@ impl Handler for Controls {
                 None => std::future::pending().await,
             }
         };
-        let data = stream::once(async { first })
-            .chain(notices)
-            .take_until(Box::pin(over));
-        Ok(data
-            .map(|data| Occurrence {
-                name: INSTANCE_EVENT,
-                data,
-            })
-            .boxed())
+        data.take_until(Box::pin(over))
+            .map(move |data| Occurrence { name, data })
+            .boxed()
     }
 }

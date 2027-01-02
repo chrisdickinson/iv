@@ -5,7 +5,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use anyhow::Context;
+use indexmap::IndexMap;
 use ivcore::RecordId;
+use serde::Serialize;
 use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -18,9 +20,9 @@ use crate::mcp::stateless::{Channel, Message, Messages, Stateless};
 use super::controls::RUNNER;
 use super::exports::tool_name;
 use super::protocol::{
-    AttachInstance, Attached, CancelCall, CreateInstance, Describe, INSTANCE_EVENT, InstanceRef,
-    Lifetime, MakeInstance, Method, Notice, ResumeInstance, Snapshot, StartCall, Subscribe,
-    VERSION, Welcome, meta,
+    AttachInstance, Attached, CancelCall, CreateInstance, Describe, FollowLoan, INSTANCE_EVENT,
+    InstanceRef, LOAN_EVENT, LendInstance, Lifetime, LoanNotice, LoanSecret, Made, MakeInstance,
+    Method, Notice, ResumeInstance, Snapshot, StartCall, Subscribe, VERSION, Welcome, meta,
 };
 use super::tasks::TaskId;
 
@@ -117,16 +119,23 @@ impl Client {
         ask.ask(self).await
     }
 
+    async fn subscribe(
+        &self,
+        event: &str,
+        arguments: impl Serialize,
+    ) -> anyhow::Result<Subscription> {
+        let params = json!({"name": event, "arguments": arguments});
+        Ok(Subscription {
+            messages: self.0.control.open("events/stream", params).await?,
+            silence: SILENCE,
+        })
+    }
+
     /// Attaches to an instance, which is held if it lasts as long as a
     /// connection and it's to `hold` it.
     async fn attach(&self, instance: InstanceRef, hold: bool) -> anyhow::Result<Attached> {
         let arguments = Subscribe { instance, hold };
-        let params = json!({"name": INSTANCE_EVENT, "arguments": arguments});
-        let messages = self.0.control.open("events/stream", params).await?;
-        let mut events = Subscription {
-            messages,
-            silence: SILENCE,
-        };
+        let mut events = self.subscribe(INSTANCE_EVENT, arguments).await?;
         let first = events.next().await?;
         let first = first.context("the harness hung up instead of attaching")?;
         let Snapshot::Attached(attached) = serde_json::from_value(first)?;
@@ -161,7 +170,7 @@ async fn tool<M: Method>(control: &Stateless, arguments: M) -> anyhow::Result<M:
 #[error("the login it was listening with has expired")]
 struct Lapsed;
 
-/// The events of an instance.
+/// Events of one type.
 struct Subscription {
     messages: Messages,
     silence: Duration,
@@ -218,6 +227,18 @@ impl Subscription {
     }
 }
 
+/// What a lender is told, until the harness hangs up.
+pub struct LoanNotices(Subscription);
+
+impl LoanNotices {
+    /// Returns what it's told next. Fails once it can only be told more over
+    /// another subscription.
+    pub async fn next(&mut self) -> anyhow::Result<LoanNotice> {
+        let data = self.0.next().await?.ok_or(Lapsed)?;
+        serde_json::from_value(data).context("reading what a lender is told")
+    }
+}
+
 // MARK: Requests
 
 impl<M: Method> Ask for M {
@@ -233,9 +254,34 @@ impl Ask for CreateInstance {
 
     async fn ask(self, client: &Client) -> anyhow::Result<Attached> {
         let Self { lifetime } = self;
-        let made = client.request(MakeInstance { lifetime }).await?;
+        let lends = IndexMap::new();
+        let (attached, _) = client.request(LendInstance { lifetime, lends }).await?;
+        Ok(attached)
+    }
+}
+
+impl Ask for LendInstance {
+    /// The instance, and the secret to lend each input with.
+    type Reply = (Attached, IndexMap<String, LoanSecret>);
+
+    async fn ask(self, client: &Client) -> anyhow::Result<Self::Reply> {
+        let Self { lifetime, lends } = self;
+        let Made { info, secrets } = client.request(MakeInstance { lifetime, lends }).await?;
         let hold = lifetime == Lifetime::Connection;
-        client.attach(made.instance, hold).await
+        let attached = client.attach(info.instance, hold).await?;
+        Ok((attached, secrets))
+    }
+}
+
+impl Ask for FollowLoan {
+    type Reply = LoanNotices;
+
+    async fn ask(self, client: &Client) -> anyhow::Result<LoanNotices> {
+        let mut notices = LoanNotices(client.subscribe(LOAN_EVENT, self).await?);
+        match notices.next().await? {
+            LoanNotice::Lending {} => Ok(notices),
+            _ => anyhow::bail!("the harness didn't begin as it should"),
+        }
     }
 }
 

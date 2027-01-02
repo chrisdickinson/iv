@@ -31,14 +31,18 @@ use crate::address::Side;
 use crate::export::{ExportCall, ExportInstance, ExportWorld};
 use crate::image::{Capability, Runtime};
 use crate::inbox::{Inbox, SaidId};
+use crate::interface::ProfileSpec;
+use crate::lend::Lent;
 use crate::mcp::RpcError;
-use crate::mint::Keeper;
+use crate::mint::{Keeper, Mint};
 use crate::store::{AgentEvent, ConversationStore, Session};
 use crate::trigger::Trigger;
 
-use super::protocol::{CallInfo, Closed, InstanceRef, Lifetime, Notice, Profile};
+use super::protocol::{
+    CallInfo, Closed, Input, InputProfile, InstanceRef, Lifetime, Notice, Profile,
+};
 use super::work::{
-    AskedCall, Due, FOLLOWING, KeptInstance, LeftCall, Lost, WorkStore, notification,
+    AskedCall, Due, FOLLOWING, KeptInstance, KeptLoan, LeftCall, Lost, WorkStore, notification,
 };
 
 /// Who a request acts for, and who makes it. It's the server's word for who the
@@ -99,6 +103,8 @@ pub struct Host {
     held: Mutex<Held>,
     /// Told that there's something to do.
     pub(super) poke: Arc<Notify>,
+    /// Told of changes to the calls to what clients lend.
+    pub(super) loans: Arc<Notify>,
     /// Held while doing it.
     pass: tokio::sync::Mutex<()>,
     /// Whether it's stopping, and starts nothing more.
@@ -124,7 +130,7 @@ impl Held {
 /// An export instance a client made, which this harness runs.
 pub(super) struct Hosted {
     export: Arc<ExportInstance>,
-    /// What clients call it: its id, in the harness that made it.
+    /// What clients call it, whichever harness runs it.
     name: InstanceRef,
     /// Whether the harness is stopping and leaves it to the next one. What
     /// happens to it from then on isn't kept.
@@ -283,6 +289,27 @@ pub(super) fn profiles(world: &ExportWorld) -> IndexMap<String, Profile> {
         .collect()
 }
 
+/// What a client may lend for each of the world's inputs.
+pub(super) fn inputs(world: &ExportWorld) -> IndexMap<String, Input> {
+    let profile = |spec: &ProfileSpec| InputProfile {
+        interface: spec.interface.name.clone(),
+        optional: spec.optional,
+    };
+    let inputs = world.lendable().into_iter();
+    inputs
+        .map(|(name, profiles)| {
+            let input = Input {
+                optional: world.is_optional(&name),
+                profiles: profiles
+                    .into_iter()
+                    .map(|(name, spec)| (name, profile(spec)))
+                    .collect(),
+            };
+            (name, input)
+        })
+        .collect()
+}
+
 impl Host {
     /// Starts serving a harness to whoever is connected to it.
     pub fn new(options: Options) -> Arc<Self> {
@@ -291,6 +318,7 @@ impl Host {
             options,
             held: Mutex::default(),
             poke: Arc::default(),
+            loans: Arc::default(),
             pass: tokio::sync::Mutex::default(),
             stopping: AtomicBool::new(false),
             lost: watch::Sender::new(false),
@@ -358,6 +386,11 @@ impl Host {
                 Err(_) => {}
             }
         }
+    }
+
+    /// Returns what there is to lend of the runner's own instance `name`.
+    pub fn offer(&self, name: &str) -> Option<Lent> {
+        self.options.runtime.world(Side::Runner)?.offer(name)
     }
 
     /// Waits until other servers have taken this one's place, after which it's
@@ -584,7 +617,10 @@ impl Host {
             }
             let gone = work.made(name).await?;
             let made = !gone.is_empty();
-            let hosted = self.host(Some(name), kept.owner.clone(), gone)?;
+            // What was waiting for an answer is gone with its server.
+            work.withdraw_all(name).await?;
+            let borrowed = self.borrow(name, &work.loans(name).await?);
+            let hosted = self.host(name.clone(), kept.owner.clone(), borrowed, gone)?;
             tracing::info!(instance = %name, "took over an instance");
             resumed.instances += 1;
             for call in work.calls(name).await? {
@@ -762,13 +798,14 @@ impl Host {
     }
 
     /// Makes an instance for `owner`'s client, which is to last as long as
-    /// `holder` if that's its `lifetime`.
+    /// `holder` if that's its `lifetime`. They lend it `loans`.
     pub(super) async fn create(
         &self,
         owner: Principal,
         lifetime: Lifetime,
         single: bool,
         holder: Uuid,
+        loans: &[KeptLoan],
     ) -> Result<KeptInstance, RpcError> {
         if self.stopping.load(Ordering::SeqCst) {
             return Err(invalid(STOPPING));
@@ -784,7 +821,10 @@ impl Host {
         // As exact as Postgres keeps it, so every server says the same.
         let created_at = Utc::now().trunc_subsecs(6);
         let expires_at = limit.map_err(failed)?.map(|limit| created_at + limit);
-        let hosted = self.host(None, owner, Vec::new()).map_err(failed)?;
+        let name = InstanceRef::from(InstanceId::generate());
+        let borrowed = self.borrow(&name, loans);
+        let hosted = self.host(name, owner, borrowed, Vec::new());
+        let hosted = hosted.map_err(failed)?;
         let kept = KeptInstance {
             instance: hosted.name.clone(),
             owner: hosted.export.owner().clone(),
@@ -794,7 +834,7 @@ impl Host {
             running: 0,
             closing: None,
         };
-        if let Err(error) = self.options.work.keep(&kept, holder).await {
+        if let Err(error) = self.options.work.keep(&kept, holder, loans).await {
             self.close(hosted.id(), Closed::Asked).await;
             return Err(failed(error.context("keeping the instance")));
         }
@@ -802,20 +842,21 @@ impl Host {
         Ok(kept)
     }
 
-    /// Runs a new instance for `owner`: in place of `kept`, if that's one
-    /// another harness ran, whose calls had made what's `gone`.
+    /// Runs instance `name` for `owner`, who lends it what's `borrowed`: a new
+    /// one, or one that another harness ran, whose calls had made what's `gone`.
     fn host(
         &self,
-        kept: Option<&InstanceRef>,
+        name: InstanceRef,
         owner: Principal,
+        borrowed: IndexMap<String, Arc<Mint>>,
         gone: Vec<String>,
     ) -> anyhow::Result<Arc<Hosted>> {
         let Options {
             runtime, harness, ..
         } = &self.options;
-        let export = runtime.instantiate_minting(harness, owner)?;
+        let export = runtime.instantiate_lent(harness, owner, borrowed)?;
         let hosted = Arc::new(Hosted {
-            name: kept.map_or_else(|| export.id().into(), InstanceRef::clone),
+            name,
             suspended: AtomicBool::new(false),
             export,
             closed: watch::Sender::new(None),

@@ -2719,10 +2719,16 @@ impl Source<'_> {
             ));
         }
         let allowed: &[&str] = match owner {
-            InstanceOwner::Input => &["optional"],
+            InstanceOwner::Input => &["optional", "wait_secs"],
             _ => &[],
         };
-        let (args, _) = self.entries(node, allowed)?;
+        let (args, props) = self.entries(node, allowed)?;
+        let wait_secs = props.get("wait_secs").map(|wait| {
+            let secs = wait.as_integer().and_then(|secs| u64::try_from(secs).ok());
+            secs.filter(|secs| *secs > 0)
+                .ok_or_else(|| self.error(node, "`wait_secs` is a whole number of seconds"))
+        });
+        let wait_secs = wait_secs.transpose()?;
         let world = match args.as_slice() {
             [_, world] => world.as_string().map(str::to_owned),
             _ => None,
@@ -2737,6 +2743,7 @@ impl Source<'_> {
             world,
             owner,
             optional,
+            wait_secs,
             inputs,
         })
     }

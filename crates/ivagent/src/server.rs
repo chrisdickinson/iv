@@ -30,6 +30,7 @@ pub mod client;
 mod controls;
 mod exports;
 pub mod host;
+pub mod loans;
 mod login;
 pub mod protocol;
 mod reach;
@@ -43,7 +44,7 @@ use access::Access;
 use controls::Controls;
 use exports::Exports;
 
-pub use client::{Client, Notices};
+pub use client::{Client, LoanNotices, Notices};
 pub use host::{Host, Identity, Options, Resumed};
 pub use login::{Hosted, Identities, Login};
 pub use reach::{LoggedOut, NotAllowed, Reach};

@@ -692,7 +692,7 @@ impl Linked {
         let index = self.index(tool)?;
         Some(match caller {
             Caller::Agent => &self.for_agents[index],
-            Caller::Patch | Caller::Factory => &self.implementations[index],
+            Caller::Patch | Caller::Factory | Caller::Loan => &self.implementations[index],
         })
     }
 

@@ -16,6 +16,7 @@ pub mod image;
 pub mod inbox;
 pub mod interface;
 pub mod jobs;
+pub mod lend;
 pub mod link;
 pub mod mcp;
 pub mod middleware;
@@ -49,6 +50,7 @@ pub use image::{
 pub use interface::{
     Factory, Interface, Linked, Mismatch, ProfileError, ProfileSpec, Provided, Rename, ToolSpec,
 };
+pub use lend::{LEND, LEND_PATCH, LendArgs, LendError, Lent, LentCall, LentTool};
 pub use link::{
     IntrinsicFactory, LinkContext, LinkedWorld, ProviderBinding, Registry, WorldContext,
     WorldFactory,

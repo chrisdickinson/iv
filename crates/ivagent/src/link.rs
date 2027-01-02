@@ -19,6 +19,7 @@ use crate::call::{self, CALL};
 use crate::history::{self, HISTORY_INTERFACE};
 use crate::image::Capability;
 use crate::interface::{Factory, Linked, ProfileError, ProfileSpec, Provided, Request};
+use crate::lend::{self, LEND};
 use crate::middleware::{self, MIDDLEWARE_INTERFACE, NEXT};
 use crate::object::{self, OBJECT};
 use crate::text::ProviderPath;
@@ -184,7 +185,7 @@ impl Registry {
     /// Returns a registry of the built-ins: the `ReadFs`, `WriteFs`, `Command`, `Shell`,
     /// and `Time` profile factories, the `Middleware` and `History`
     /// world factories, and the [`RENDER`], [`FACILITATOR`],
-    /// [`CALL`], and [`OBJECT`] intrinsics.
+    /// [`CALL`], [`LEND`], and [`OBJECT`] intrinsics.
     pub fn builtin() -> Self {
         let mut registry = Self::default();
         registry
@@ -199,6 +200,7 @@ impl Registry {
             .register_intrinsic(FACILITATOR, agent::facilitator)
             .register_intrinsic(CALL, call::call)
             .register_intrinsic(NEXT, middleware::next)
+            .register_intrinsic(LEND, lend::lend)
             .register_intrinsic(OBJECT, object::object);
         registry
     }

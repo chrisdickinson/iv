@@ -926,7 +926,7 @@ fn union(a: &str, b: &str) -> String {
 }
 
 /// Returns `bytes` random bytes, base64url-encoded.
-fn random(bytes: usize) -> anyhow::Result<String> {
+pub(crate) fn random(bytes: usize) -> anyhow::Result<String> {
     let mut buffer = vec![0; bytes];
     getrandom::fill(&mut buffer).map_err(|error| anyhow::anyhow!("no randomness: {error}"))?;
     Ok(URL_SAFE_NO_PAD.encode(buffer))
