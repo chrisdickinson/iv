@@ -6,6 +6,8 @@ world Desk {
 
 instance desk "Desk" {
     profile files { root "./desk" }
+    // The same, so that a path means the same file to both.
+    profile nvim { root "./desk" }
 }
 
 // This machine, as you.

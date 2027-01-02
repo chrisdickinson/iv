@@ -275,6 +275,8 @@ connects to the server, never the other way around, so it can be anywhere.
   their instructions. Lending a `Neovim`, ivcli opens the TUI in one if it isn't
   already, as it does without a server. With `--no-nvim`, the TUI leaves out an
   optional `Neovim`, and says so.
+- Each profile has a `root` of its own. If you set one for `files`, set the same
+  for `nvim`, or a path the agent reads is another file in the editor.
 - What's lent has to fit the input: the server refuses to make an instance
   otherwise, and says what's missing.
 - The server is sent the names and schemas of the tools it takes, and what they
