@@ -2774,16 +2774,19 @@ dependencies = [
  "anyhow",
  "chrono",
  "clap",
+ "indexmap",
  "ivagent",
  "ivconfig",
  "ivcore",
  "ivllm",
  "ivsrv",
  "ivtui",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "url",
 ]
 
 [[package]]
@@ -2799,6 +2802,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "url",
 ]
 
 [[package]]

@@ -942,7 +942,7 @@ async fn body(response: reqwest::Response) -> String {
 }
 
 /// Returns a file name for `text`, which may hold anything.
-fn digest(text: &str) -> String {
+pub fn digest(text: &str) -> String {
     let digest = Sha256::digest(text.as_bytes());
     digest[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -959,8 +959,8 @@ fn load(path: &Path, resource: &str) -> Option<Grant> {
     }
 }
 
-/// Writes `grant` readable only by its owner, replacing the file atomically.
-fn store(path: &Path, grant: &Grant) -> std::io::Result<()> {
+/// Writes `secret` readable only by its owner, replacing the file atomically.
+pub fn store(path: &Path, secret: &impl Serialize) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
     let temporary = path.with_extension("json.tmp");
@@ -969,7 +969,7 @@ fn store(path: &Path, grant: &Grant) -> std::io::Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut file = options.open(&temporary)?;
-    std::io::Write::write_all(&mut file, serde_json::to_string_pretty(grant)?.as_bytes())?;
+    std::io::Write::write_all(&mut file, serde_json::to_string_pretty(secret)?.as_bytes())?;
     file.sync_all()?;
     std::fs::rename(&temporary, path)
 }

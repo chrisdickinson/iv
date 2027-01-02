@@ -1222,7 +1222,7 @@ async fn test_only_its_lender_lends() {
     let lends = async |lends: IndexMap<String, Lent>| {
         let lifetime = Lifetime::Connection;
         let refused = client.request(LendInstance { lifetime, lends }).await;
-        refused.err().expect("it's refused").to_string()
+        refused.expect_err("it's refused").to_string()
     };
     let profiles = |profiles: &[(&str, &str)]| {
         let profiles = profiles

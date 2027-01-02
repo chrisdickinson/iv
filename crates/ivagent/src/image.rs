@@ -1419,7 +1419,7 @@ impl InstanceLinker<'_> {
     /// configured with its instance's `config` and linked to the instance's
     /// remote for it, if any, or else the registry's implementation of its
     /// interface, which an instance's factory replaces if that needs a
-    /// machine.
+    /// machine. Nothing need implement one that only a client lends.
     fn profile(
         &self,
         instance: &str,
@@ -1440,9 +1440,14 @@ impl InstanceLinker<'_> {
             source: Box::new(source),
         };
         let remote = config.and_then(|config| config.implementations.get(name));
+        let instances = &self.image.instances;
+        let only_lent = instances
+            .get(instance)
+            .is_some_and(|spec| spec.optional && spec.world == world);
         let linked = match remote {
             Some(remote) => Some(Linked::remote(remote.clone(), &spec)),
-            None if module || matches!(profile.by, Implementer::Attached { .. }) => None,
+            None if module || only_lent => None,
+            None if matches!(profile.by, Implementer::Attached { .. }) => None,
             None => Some(self.deployment.registry.link_world_profile(
                 &spec,
                 self.deployment.root,

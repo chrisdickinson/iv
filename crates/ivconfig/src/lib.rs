@@ -37,16 +37,17 @@ use ivagent::server::Hosted;
 use ivagent::{
     Address, AddressError, AgentSpec, CALL, CallArgs, Capability, Deployment, Depth,
     FactoryBinding, Image, ImageAttachment, ImageInput, ImageInstance, ImageProfile, ImageWorld,
-    Implementer, InstanceConfig, InstanceOwner, Interface, LinkFailure, NEXT, NextArgs, OBJECT,
-    ObjectArgs, PATCH_INTERFACE, PatchBinding, ProfileSpec, ProviderBinding, ProviderPath,
-    Registry, RemoteFactory, Rename, RunnerImage, Runtime, SCRIPT, START, ScriptArgs, Services,
-    Slot, Text, Trigger, TriggerError, TriggerSpec,
+    Implementer, InstanceConfig, InstanceOwner, Interface, LEND, LendArgs, LinkFailure, NEXT,
+    NextArgs, OBJECT, ObjectArgs, PATCH_INTERFACE, PatchBinding, ProfileSpec, ProviderBinding,
+    ProviderPath, Registry, RemoteFactory, Rename, RunnerImage, Runtime, SCRIPT, START, ScriptArgs,
+    Services, Slot, Text, Trigger, TriggerError, TriggerSpec,
 };
 use ivcore::{Edge, IntrinsicRef, NodeSpec, PatchSpec, Schema};
 use ivllm::{
     Anthropic, AnthropicConfig, Apple, AppleConfig, Bedrock, BedrockConfig, Mistral, MistralConfig,
     OpenAiCompatible, OpenAiConfig, Provider, SendReasoning,
 };
+use url::Url;
 
 mod bind;
 mod import;
@@ -104,6 +105,9 @@ pub enum PatchNode {
     Agent(Box<AgentSpec>),
     /// Continues the call an intercepting patch is handling.
     Next(NextArgs),
+    /// Calls a tool of an instance for whoever it's lent to. Only a runner's
+    /// `lend` makes one.
+    Lend(LendArgs),
     Wait,
     Select,
 }
@@ -154,6 +158,10 @@ impl PatchConfig {
                     PatchNode::Next(args) => intrinsic(
                         NEXT,
                         serde_json::to_value(args).expect("next's arguments serialize"),
+                    ),
+                    PatchNode::Lend(args) => intrinsic(
+                        LEND,
+                        serde_json::to_value(args).expect("lend's arguments serialize"),
                     ),
                     PatchNode::Wait => NodeSpec::Wait,
                     PatchNode::Select => NodeSpec::Select,
@@ -241,6 +249,9 @@ pub struct RunnerConfig {
     pub triggers: IndexMap<String, TriggerSpec>,
     /// Shows MCP servers' OAuth authorization URLs.
     pub browser: Arc<dyn Browser>,
+    /// What's lent to the harnesses a frontend connects to, in the order
+    /// listed.
+    pub lends: Vec<Lend>,
     /// Layers between the image's declared tools and their implementations,
     /// in the order listed.
     pub middleware: Vec<ivagent::Layer>,
@@ -255,6 +266,16 @@ pub struct RunnerConfig {
     pub(crate) own_instances: parse::RunnerInstances,
     /// The interfaces the frontend defines.
     pub(crate) frontend: IndexMap<String, Arc<Interface>>,
+}
+
+/// A runner's `lend` node: one of its own instances, for the input of that name
+/// of a harness's image.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lend {
+    pub instance: String,
+    /// The address of the harness, or else the one that runs in the same
+    /// process.
+    pub to: Option<Url>,
 }
 
 #[derive(Clone, Debug)]
@@ -1228,7 +1249,7 @@ mod tests {
     use ivagent::mcp::{Auth, Transport};
     use ivcore::{PatchSpec, Schema};
 
-    use super::{Config, ConfigError, ProviderKind, RunnerConfig, assemble, build};
+    use super::{Config, ConfigError, Lend, ProviderKind, RunnerConfig, assemble, build};
 
     /// The repo's own harness, which uses the TUI's interfaces.
     fn repo_config() -> Config {
@@ -3800,6 +3821,46 @@ middleware {
         let factories = runner.factories();
         let describe = |name: &str| factories[name].factory.describe();
         assert_eq!(describe("here"), "mcp `ivsrv`");
+    }
+
+    #[test]
+    fn test_runner_lends_its_own_instances() {
+        let desk = "world Desk { profile files \"ReadFs\" }\ninstance desk \"Desk\"\n";
+        let parse = |lends: &str| RunnerConfig::parse(&(desk.to_owned() + lends), Path::new("t"));
+        let runner = parse("lend desk\nlend desk to=\"https://iv.example.com\"").unwrap();
+        let lent = |to: Option<&str>| Lend {
+            instance: "desk".to_owned(),
+            to: to.map(|to| to.parse().unwrap()),
+        };
+        assert_eq!(
+            runner.lends,
+            [lent(None), lent(Some("https://iv.example.com/"))]
+        );
+        let image = runner.image().unwrap().unwrap();
+        // One patch makes the calls, wherever they're from.
+        assert!(image.patches.contains_key("lend:desk"));
+        assert_eq!(image.patches.len(), 1);
+
+        for (lends, message) in [
+            (
+                "lend couch",
+                "`lend couch` lends one of this file's own instances, and there's no `instance \
+                 couch \"<World>\"`",
+            ),
+            ("lend desk\nlend desk", "`desk` is already lent there"),
+            (
+                "lend desk to=\"laptop\"",
+                "`lend to=` is a harness's address",
+            ),
+            ("lend", "write `lend <instance> to=\"<url>\"`"),
+            (
+                "patch p {\n hook start { out a }\n \"iv:lend\" a { success b }\n terminal b\n}",
+                "lend an instance with `lend <instance>`",
+            ),
+        ] {
+            let error = parse(lends).unwrap_err().to_string();
+            assert!(error.contains(message), "{lends}: {error}");
+        }
     }
 
     #[test]

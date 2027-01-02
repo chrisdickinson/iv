@@ -13,10 +13,11 @@ use ivagent::mcp::{Auth, McpServer, Transport};
 use ivagent::server::Hosted;
 use ivagent::{
     Address, AgentSpec, CallArgs, Caller, Capability, Depth, ERROR, ExitSpec, Image,
-    ImageAttachment, ImageInput, ImageInstance, InstanceConfig, InstanceOwner, Interface,
-    LIFECYCLE, Layer, LayerKind, Makes, NextArgs, ObjectArgs, PATCH_INTERFACE, Parameters,
-    PatchAddress, Pattern, ProfileSpec, ProviderPath, RUNNER_PREFIX, Reason, Remote, Rename,
-    Requirement, SUCCESS, ScriptArgs, Selector, Slot, Template, Text, ToolSpec,
+    ImageAttachment, ImageInput, ImageInstance, InstanceConfig, InstanceOwner, Interface, LEND,
+    LEND_PATCH, LIFECYCLE, Layer, LayerKind, LendArgs, LentCall, Makes, NextArgs, ObjectArgs,
+    PATCH_INTERFACE, Parameters, PatchAddress, Pattern, ProfileSpec, ProviderPath, RUNNER_PREFIX,
+    Reason, Remote, Rename, Requirement, SUCCESS, ScriptArgs, Selector, Slot, Template, Text,
+    ToolSpec,
 };
 use ivagent::{Delivery, TriggerSpec};
 use ivcore::schema::{Kind, Object};
@@ -27,7 +28,7 @@ use serde_json::{Map, Number, Value};
 
 use crate::bind::{self, Names, Takes, fills, fits, imports};
 use crate::{
-    Attachment, Config, ConfigError, PatchConfig, PatchNode, ProviderConfig, ProviderKind,
+    Attachment, Config, ConfigError, Lend, PatchConfig, PatchNode, ProviderConfig, ProviderKind,
     RunnerConfig, World,
 };
 
@@ -433,6 +434,7 @@ pub(crate) fn runner(text: &str, path: &Path, frontend: &str) -> Result<RunnerCo
     let mut factories = IndexMap::new();
     let mut triggers = IndexMap::new();
     let mut middleware = None;
+    let mut lends: Vec<(&KdlNode, Lend)> = Vec::new();
     for node in doc.nodes() {
         match node.name().value() {
             "database_url" => database_url = Some(source.string(node)?),
@@ -480,6 +482,14 @@ pub(crate) fn runner(text: &str, path: &Path, frontend: &str) -> Result<RunnerCo
                 source.insert(&mut instances, node, "instance", name, instance)?;
             }
             "patch" | "interface" => declared.push(node.clone()),
+            "lend" => {
+                let lend = source.lend(node)?;
+                if lends.iter().any(|(_, other)| *other == lend) {
+                    let error = format!("`{}` is already lent there", lend.instance);
+                    return Err(source.error(node, error));
+                }
+                lends.push((node, lend));
+            }
             "factory" => {
                 let name = source.name(node)?;
                 let factory = source.factory(node, &name)?;
@@ -540,6 +550,16 @@ pub(crate) fn runner(text: &str, path: &Path, frontend: &str) -> Result<RunnerCo
             ),
         });
     }
+    for (index, (node, lend)) in lends.iter().enumerate() {
+        let instance = &lend.instance;
+        // One patch does, wherever it's lent.
+        if !lends[..index]
+            .iter()
+            .any(|(_, other)| other.instance == *instance)
+        {
+            declared.push(source.lending_patch(node, instance, &declared)?);
+        }
+    }
     let own = source.runner_harness(declared, frontend.clone(), providers.keys(), &factories)?;
     Ok(RunnerConfig {
         database_url,
@@ -549,6 +569,7 @@ pub(crate) fn runner(text: &str, path: &Path, frontend: &str) -> Result<RunnerCo
         implementations,
         triggers,
         browser: Arc::new(SystemBrowser::default()),
+        lends: lends.into_iter().map(|(_, lend)| lend).collect(),
         middleware,
         instances: RunnerInstances {
             path: path.to_owned(),
@@ -1983,6 +2004,67 @@ impl Source<'_> {
 // MARK: The runner's patches
 
 impl Source<'_> {
+    /// Reads `lend <instance> [to="<url>"]`.
+    fn lend(&self, node: &KdlNode) -> Result<Lend, ConfigError> {
+        let (args, props) = self.entries(node, &["to"])?;
+        let [_] = args[..] else {
+            return Err(self.error(node, "write `lend <instance> to=\"<url>\"`"));
+        };
+        let to = props.get("to").map(|to| {
+            to.as_string()
+                .and_then(|to| to.parse().ok())
+                .ok_or_else(|| {
+                    let error = "`lend to=` is a harness's address, e.g. `https://iv.example.com`";
+                    self.error(node, error)
+                })
+        });
+        Ok(Lend {
+            instance: self.name(node)?,
+            to: to.transpose()?,
+        })
+    }
+
+    /// Returns the patch that calls `instance`, one of `declared`, for the
+    /// harnesses `node` lends it to.
+    fn lending_patch(
+        &self,
+        node: &KdlNode,
+        instance: &str,
+        declared: &[KdlNode],
+    ) -> Result<KdlNode, ConfigError> {
+        let mut instances = declared.iter().filter(|n| n.name().value() == "instance");
+        let Some(of) = instances.find(|n| self.name(n).is_ok_and(|name| name == instance)) else {
+            return Err(self.error(
+                node,
+                format!(
+                    "`lend {instance}` lends one of this file's own instances, and there's no \
+                     `instance {instance} \"<World>\"`"
+                ),
+            ));
+        };
+        let world = of
+            .entries()
+            .get(1)
+            .and_then(|entry| entry.value().as_string());
+        let mut input = KdlNode::new("input");
+        input.push(instance);
+        input.push(world.unwrap_or_default());
+        input.set_span(node.span());
+        let text = format!(
+            r#"hook start {{ out call }}
+"{LEND}" call {{ success success; error error }}
+terminal success {{ returns any }}
+terminal error {{ param error string }}"#
+        );
+        let mut body = KdlDocument::parse(&text).expect("the lending patch is KDL");
+        body.nodes_mut().insert(0, input);
+        let mut patch = KdlNode::new("patch");
+        patch.set_span(node.span());
+        patch.push(format!("{LEND_PATCH}{instance}"));
+        patch.set_children(body);
+        Ok(patch)
+    }
+
     /// Parses what the runner declares for itself, `nodes`: its patches, and
     /// the interfaces, worlds and instances they use. Each patch is exported
     /// by its name, and passed the instance named as each of its inputs. Its
@@ -2176,12 +2258,13 @@ impl Source<'_> {
                     Some("agent") => Some(Caller::Agent),
                     Some("patch") => Some(Caller::Patch),
                     Some("factory") => Some(Caller::Factory),
+                    Some("loan") => Some(Caller::Loan),
                     Some(other) => {
                         return Err(self.error(
                             child,
                             format!(
-                                "`intercept caller=` is \"agent\", \"patch\" or \"factory\", \
-                                 not `{other}`"
+                                "`intercept caller=` is \"agent\", \"patch\", \"factory\" or \
+                                 \"loan\", not `{other}`"
                             ),
                         ));
                     }
@@ -3678,7 +3761,7 @@ impl Source<'_> {
             // The outputs it has; an agent's are its exits.
             let outputs: Vec<String> = match kind {
                 "hook" | "render" | "wait" | "select" => vec![OUT.to_owned()],
-                "call" | "script" | "next" => vec![SUCCESS.to_owned(), ERROR.to_owned()],
+                "call" | "script" | "next" | LEND => vec![SUCCESS.to_owned(), ERROR.to_owned()],
                 "terminal" | "agent" => Vec::new(),
                 other => {
                     return Err(self.error(
@@ -3710,6 +3793,19 @@ impl Source<'_> {
                     self.entries_named(child, &[], &owner)?;
                     let factory = self.child_string(child, "factory")?;
                     (PatchNode::Next(NextArgs { factory }), outputs)
+                }
+                LEND => {
+                    let mut inputs = patch.inputs.keys();
+                    let instance = name.strip_prefix(LEND_PATCH);
+                    let Some(instance) = instance.filter(|name| inputs.any(|i| i == name)) else {
+                        let error = format!("{owner}: lend an instance with `lend <instance>`");
+                        return Err(self.error(child, error));
+                    };
+                    let instance = instance.to_owned();
+                    (PatchNode::Lend(LendArgs { instance }), outputs)
+                }
+                "hook" if name.starts_with(LEND_PATCH) => {
+                    (PatchNode::Hook(LentCall::schema()), outputs)
                 }
                 "hook" | "terminal" => {
                     self.entries_named(child, &[], &owner)?;

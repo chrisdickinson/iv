@@ -236,6 +236,24 @@ server for them. `RexCommand` runs nothing until its `allow` config lists it.
 
 ---
 
+## lend
+
+Only in [`tui.kdl`](server.md#the-tuis-own-harness): lends one of its own
+[instances](#instance) to the harness the TUI talks to, for the image's
+[`input`](iv-kdl.md#input) of the same name. See
+[Lending it your tools](server.md#lending-it-your-tools).
+
+- `to="<url>"`: the `--server` it's for. Without it, it's the harness ivcli
+  runs itself.
+
+List one for each harness it's lent to. Any other harness is lent nothing.
+
+```kdl
+lend desk to="https://iv.example.com"
+```
+
+---
+
 ## middleware
 
 [**Middleware**](../taxonomy.md#middleware): layers between the image's
@@ -280,8 +298,8 @@ background interface="Shell" yield_secs=10
 Calls a patch's hook, `invoke=` (its only one by default), in place of each
 tool it selects: `"patch:<name>[/<hook>]"` for one of the runner's
 [patches](#patch), or `"./<profile>[/<hook>]"` for one the image exports. `caller=` narrows it to `"agent"` (a model's calls)
-or `"patch"` (Call Actions and scripts), or selects a
-[factory](#factory)'s calls with `"factory"`. The hook gets those of
+`"patch"` (Call Actions and scripts) or `"loan"` (a harness's calls to what it's
+[lent](#lend)), or selects a [factory](#factory)'s calls with `"factory"`. The hook gets those of
 `{tool, world, instance, instance_id, profile, interface, arguments}` it
 declares: `tool` is the tool's address, `instance` the instance as declared,
 and `instance_id` the one the call goes to, as minted for the caller (named
@@ -291,6 +309,7 @@ the call.
 
 ```kdl
 intercept world="Sandbox" caller="agent" invoke="./approve"
+intercept "runner/desk" caller="loan" invoke="patch:guard"
 ```
 
 Only `caller="factory"` sees a factory's calls, which reach it as tools of

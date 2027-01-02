@@ -1,15 +1,17 @@
 //! Connecting again to a harness whose connection dropped.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
+use indexmap::IndexMap;
 use ivagent::mcp::RpcError;
 use ivagent::server::protocol::{
-    AttachInstance, Attached, CreateInstance, InstanceRef, Lifetime, ResumeInstance,
+    AttachInstance, Attached, InstanceRef, LendInstance, Lifetime, LoanSecret, ResumeInstance,
 };
-use ivagent::server::{Client, LoggedOut, NotAllowed, Notices};
+use ivagent::server::{Client, Lender, LoggedOut, NotAllowed, Notices};
 
 /// The first wait between attempts, which doubles up to [`LONGEST_WAIT`].
 const FIRST_WAIT: Duration = Duration::from_millis(250);
@@ -29,6 +31,8 @@ pub struct Redial {
     /// Whether the TUI's client made its instance, rather than joining one
     /// that's another's.
     pub made: bool,
+    /// What it lends an instance it makes.
+    pub lender: Option<Arc<Lender>>,
 }
 
 /// Returns the TUI to its instance, or to a new one if that's gone.
@@ -46,6 +50,8 @@ pub(crate) struct Reconnected {
     pub(crate) attached: Attached,
     /// Whether the instance is new: what ran in the last one is gone.
     pub(crate) fresh: bool,
+    /// What lends a new one what it was made with.
+    pub(crate) secrets: IndexMap<String, LoanSecret>,
 }
 
 impl Reconnect {
@@ -93,12 +99,18 @@ impl Reconnect {
         } else {
             client.request(AttachInstance { instance }).await
         };
+        let mut secrets = IndexMap::new();
         let (attached, fresh) = match rejoined {
             Ok(attached) => (attached, false),
             Err(error) if refused(&error) => {
                 let lifetime = self.left()?;
-                let created = client.request(CreateInstance { lifetime }).await;
-                (created.context("making another instance")?, true)
+                let lender = self.redial.lender.as_ref();
+                let lends = lender.map(|lender| lender.offers(&client.welcome().inputs));
+                let lends = lends.unwrap_or_default();
+                let created = client.request(LendInstance { lifetime, lends }).await;
+                let (attached, lent) = created.context("making another instance")?;
+                secrets = lent;
+                (attached, true)
             }
             Err(error) => return Err(error),
         };
@@ -111,6 +123,7 @@ impl Reconnect {
             client,
             attached,
             fresh,
+            secrets,
         };
         Ok((reconnected, notices))
     }

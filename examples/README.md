@@ -23,6 +23,7 @@ took almost six minutes, and most others one or two.
 | [research](#research) | a lead that calls researchers | LM Studio |
 | [review](#review) | two at once, then one that merges their reports | LM Studio |
 | [sandbox](#sandbox) | a coding agent | a fresh copy of a project per run |
+| [lending](#lending) | one that reads files where the TUI is | LM Studio |
 | [microvm](#microvm) | a coding agent | an AWS Lambda MicroVM per run |
 | [approvals](#approvals) | an operator, and a judge of its commands | middleware |
 | [codemode](#codemode) | one that writes scripts | LM Studio |
@@ -107,6 +108,18 @@ lifecycle commits the seed before the agent sees it, and the imported
 fresh directory, not isolation: `bash` runs on your machine, as you.
 
 ![sandbox](sandbox/demo.gif)
+
+## lending
+
+The agent has no files: the TUI [lends](../docs/server.md#lending-it-your-tools) it
+`desk/`, and the Neovim it's in, from [`tui.kdl`](lending/tui.kdl). That does
+more when the two are apart. In `examples/lending`, with the server on another
+machine if you have one (change `to` in `tui.kdl`):
+
+```sh
+ivsrv serve --memory          # in one terminal
+ivcli tui --server http://127.0.0.1:4100
+```
 
 ## microvm
 

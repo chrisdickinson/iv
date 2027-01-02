@@ -46,7 +46,13 @@ pub struct Deployed {
 impl Deployed {
     /// Reads the runner.
     pub fn runner(&self) -> anyhow::Result<RunnerConfig> {
-        Ok(RunnerConfig::load_for(&self.runner, ivtui::INTERFACES)?)
+        let runner = RunnerConfig::load_for(&self.runner, ivtui::INTERFACES)?;
+        anyhow::ensure!(
+            runner.lends.is_empty(),
+            "`{}` has a `lend`, but only a client lends: it belongs in tui.kdl",
+            self.runner.display()
+        );
+        Ok(runner)
     }
 
     /// Connects to the Postgres database where `runner`'s servers keep

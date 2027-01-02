@@ -195,7 +195,8 @@ It needs a database, which has who's allowed.
 
 The harness runs on the server, and so do its tools. The `Neovim`, `Rex` and
 `Voice` interfaces reach the editor, terminal and microphone the server runs
-beside, not the client's.
+beside, not the client's, unless the client [lends](#lending-it-your-tools) it
+them.
 
 What works on the prompt, such as dictation, belongs beside the TUI instead.
 The TUI runs a harness of its own for that, whichever server it's connected to.
@@ -238,6 +239,66 @@ sqlite3 ~/.local/state/iv/iv.db "select at, detail ->> 'patch', detail ->> 'inpu
 
 The log has what each call was given and returned, so **what you dictate is in
 it**.
+
+## Lending it your tools
+
+An agent on a server can use the files and the editor where your TUI is. In
+iv.kdl, it takes them as an [`input`](iv-kdl.md#input):
+
+```kdl
+world Desk {
+    profile files "ReadFs"
+    profile nvim "Neovim" optional=#true
+}
+input desk "Desk" optional=#true
+```
+
+In `tui.kdl`, an instance of the TUI's own, with that name, is
+[lent](runner-kdl.md#lend):
+
+```kdl
+world Desk {
+    profile files "ReadFs"
+    profile nvim "Neovim"
+}
+instance desk "Desk"
+factory here { command "ivsrv" "tools"; makes "*" }
+lend desk to="https://iv.example.com"
+```
+
+The agent's calls to `desk` then run in the TUI's own harness. The TUI
+connects to the server, never the other way around, so it can be anywhere.
+
+- It's lent to the instance the TUI makes, for as long as that lasts. Nobody
+  else's agents can use it, and nobody else can lend to it.
+- An agent that was lent nothing for an optional input has neither its tools nor
+  their instructions. The TUI leaves out an optional `Neovim` if it isn't in one.
+- What's lent has to fit the input: the server refuses to make an instance
+  otherwise, and says what's missing.
+- The server is sent the names and schemas of the tools it takes, and what they
+  return. It isn't sent the instance's [configuration](runner-kdl.md#instance-profile),
+  such as its `root`, and can call nothing else of yours.
+- Middleware in `tui.kdl` with
+  [`caller="loan"`](runner-kdl.md#middleware-intercept) sees each call first, and
+  can refuse it.
+- What the calls read and write passes through the server's database, and the
+  TUI's own harness [keeps](#what-it-keeps) it too.
+
+**If the TUI is away**, because its connection dropped or the laptop sleeps, a
+call waits a minute for it, or the input's `wait_secs`, then fails, and the
+model is told it didn't run. A call the TUI had already begun goes on, and is
+answered once it's connected again. It fails if the TUI isn't heard from for a
+minute, and the model is told it may have partly run.
+
+**If the TUI quits**, what it was doing for the agent is cancelled. With
+`--detach`, the agent goes on without it. `ivcli tui --attach`, in the same
+directory on the same machine, lends it again. From anywhere else, you can
+attach but lend nothing. What proves it's the same TUI is kept in
+`~/.local/state/iv/loans`.
+
+**If the server restarts**, a call that was waiting for the TUI fails, as any
+[tool call does](#when-the-server-restarts), and the TUI lends to the next
+server.
 
 ## From other MCP clients
 
@@ -325,6 +386,15 @@ reasoning and its reply, at most every 50ms. That's only for showing meanwhile.
 The whole message always follows in an `iv/message`, unless writing it fails, so
 a client can ignore deltas or miss some. `openai`, `anthropic` and `bedrock`
 providers stream. With `mistral` and `apple`, a message shows when it's whole.
+
+**Loans are events too.** `instances.create` takes what the client `lends`, by
+input: the tools of each profile, as `tools/list` has them. It returns a secret
+for each, which the `loan` event's subscription takes, along with a UUID for the
+process that lends. Of several, the last to subscribe lends, and the others are
+told so. An `iv/call` event has a call to make. The client takes it with
+`loans.take`, makes it only if that returns its id, says so again at least every
+minute (ivtui does every 15 seconds), and answers with `loans.answer`, over any connection.
+`iv/cancel` says nobody's waiting for a call any longer.
 
 **The rest are tools** at `/control`: `instances.create`, `sessions.list` and so
 on. The runner's own patches are there too, as `runner.<name>`, for its

@@ -18,6 +18,7 @@ use tokio::sync::broadcast;
 
 use crate::remote::Using;
 
+mod loans;
 mod nvim;
 mod own;
 mod remote;
