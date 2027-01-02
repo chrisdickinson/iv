@@ -8,7 +8,7 @@ use ivagent::server::protocol::{
     AttachInstance, Attached, CancelCall, CreateInstance, InstanceRef, LendInstance, Lifetime,
     Notice, StartCall,
 };
-use ivagent::server::{self, Host, Identity, Mode};
+use ivagent::server::{self, Client, Host, Identity, Lender, Mode};
 use ivagent::{MemoryStore, Side};
 use ivconfig::{Config, RunnerConfig};
 use ivcore::{CallOutcome, RecordId};
@@ -17,6 +17,7 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
 
 use crate::transcript::Item;
 use crate::{App, Connected, Fired, Heard, Home, Lends, Live, News, Options, Redial, lender};
@@ -845,8 +846,12 @@ async fn lending(
 
 /// Asks the borrower's desk, in the TUI's instance of it.
 async fn ask(app: &App) -> RecordId {
+    ask_in(&app.server.client, &app.server.instance).await
+}
+
+async fn ask_in(client: &Client, instance: &InstanceRef) -> RecordId {
     let start = StartCall {
-        instance: app.server.instance.clone(),
+        instance: instance.clone(),
         side: Side::Image,
         profile: "ask".to_owned(),
         hook: "start".into(),
@@ -854,7 +859,7 @@ async fn ask(app: &App) -> RecordId {
         session: None,
         caller: None,
     };
-    app.server.client.request(start).await.unwrap()
+    client.request(start).await.unwrap()
 }
 
 /// Returns how the call `root` of `host`'s `instance` ends, while the TUI goes
@@ -970,4 +975,54 @@ async fn test_quitting_answers_what_was_being_called() {
         error.contains("quit, so this may have partly run"),
         "{error}"
     );
+}
+
+#[tokio::test]
+async fn test_only_whats_lent_is_called() {
+    let model = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (host, server) = connect_to(BORROWER, "").await;
+    let (own_host, own) = connect(&desk(&model), false).await;
+    let inputs = &server.client.welcome().inputs;
+    let own = &own.attached.info.instance;
+    let (everything, _news) = lender(&own_host, own, ["desk"], inputs).await;
+    let everything = everything.offers(inputs);
+    let mut no_tool = everything.clone();
+    no_tool["desk"].profiles["echo"].clear();
+    let mut no_profile = everything.clone();
+    no_profile["desk"].profiles.clear();
+
+    for offers in [no_tool, no_profile] {
+        // The server has it that everything's lent.
+        let request = LendInstance {
+            lifetime: Lifetime::Connection,
+            lends: everything.clone(),
+        };
+        let (attached, secrets) = server.client.request(request).await.unwrap();
+        let instance = attached.info.instance;
+        let (news, _heard) = mpsc::unbounded_channel();
+        let lender = Lender::new(own_host.clone(), own.clone(), offers, news);
+        let _lending = lender.lend(server.client.clone(), &instance, &secrets);
+        let root = ask_in(&server.client, &instance).await;
+        let (terminal, data) = outcome(&host, &instance, root).await;
+        assert_eq!(terminal, "error");
+        let error = data["error"].as_str().unwrap();
+        assert!(error.contains("isn't lent with `desk`"), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn test_a_lent_call_takes_as_long_as_it_needs() {
+    let model = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (host, server) = connect_to(BORROWER, "").await;
+    let (app, _heard, _found, _kept) = lending(server, &model).await;
+    let root = ask(&app).await;
+    let socket = answer(&model).await;
+    // Far longer than the server waits for a lender it doesn't hear from.
+    tokio::time::pause();
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    tokio::time::resume();
+    finish(socket, "me").await;
+    let (terminal, data) = outcome(&host, &app.server.instance, root).await;
+    let text = &data["output"]["text"];
+    assert_eq!((&*terminal, text), ("success", &"me".into()), "{data}");
 }
