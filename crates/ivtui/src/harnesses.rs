@@ -468,6 +468,7 @@ async fn test_a_call_goes_on_while_another_session_is_shown() {
         own: Ok(None),
         patch: "chat".to_owned(),
         redial: None,
+        lends: None,
     })
     .await
     .unwrap();
