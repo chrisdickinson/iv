@@ -153,7 +153,7 @@ impl App {
         if let Some(prompt) = self.input.search_prompt() {
             right.push(Span::raw(format!(" {prompt} ")).cyan());
         }
-        let watched = self.watch.or(self.running);
+        let watched = self.watch.or(self.running());
         if let Some(root) = watched {
             match self.activity(root) {
                 Some(activity) => {
@@ -167,7 +167,7 @@ impl App {
                 None => {}
             }
         }
-        if self.running.is_some() && self.watch.is_none() && !self.reconnecting {
+        if self.running().is_some() && self.watch.is_none() && !self.reconnecting {
             right.push(Span::raw("· Esc cancels ").yellow());
         }
         // Triggers' calls, e.g. dictation: what finishes and cancels them.
@@ -182,7 +182,7 @@ impl App {
                 .filter(|_| trigger.finish.is_some())
                 .map(|keys| format!("{keys} finishes · "))
                 .unwrap_or_default();
-            let esc = if self.running.is_none() && self.watch.is_none() {
+            let esc = if self.running().is_none() && self.watch.is_none() {
                 "Esc cancels "
             } else {
                 ""

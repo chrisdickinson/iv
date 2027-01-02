@@ -18,7 +18,7 @@ use futures::StreamExt;
 use futures::future::BoxFuture;
 use indexmap::IndexMap;
 use ivagent::server::protocol::{
-    Attached, CancelCall, CreateSession, InstanceRef, ListSessions, Notice, Profile,
+    Attached, CallInfo, CancelCall, CreateSession, InstanceRef, ListSessions, Notice, Profile,
     ReadConversation, ReadSession, SayToCall, SessionInfo, SessionRef, StartCall, Welcome,
 };
 use ivagent::server::{Client, LoggedOut, Notices};
@@ -243,6 +243,9 @@ struct App {
     selected: usize,
     session: Option<SessionId>,
     transcript: Transcript,
+    /// The transcripts of sessions left while their calls ran, which go on
+    /// being written until the user returns.
+    background: HashMap<SessionId, Transcript>,
     input: Input,
     /// The images the input's `[image #N]` tokens stand for.
     attachments: Attachments,
@@ -251,8 +254,8 @@ struct App {
     /// the session's transcript.
     watch: Option<RecordId>,
     live: HashMap<RecordId, Live>,
-    /// The Root Frame of the call in flight.
-    running: Option<RecordId>,
+    /// The Root Frame of each session's call in flight.
+    calls: HashMap<SessionId, RecordId>,
     /// What's running in every harness.
     tree: TreeSnapshot,
     /// Lines scrolled back from the bottom of the transcript.
@@ -435,12 +438,13 @@ impl App {
             selected: 0,
             session: None,
             transcript: Transcript::default(),
+            background: HashMap::new(),
             input: Input::default(),
             attachments: Attachments::default(),
             menu: None,
             watch: None,
             live: HashMap::new(),
-            running: None,
+            calls: HashMap::new(),
             tree: TreeSnapshot::default(),
             scroll: 0,
             seen: (0, 0),
@@ -628,7 +632,7 @@ impl App {
             KeyCode::Esc => {
                 if self.watch.is_some() {
                     self.unwatch();
-                } else if let Some(root) = self.running {
+                } else if let Some(root) = self.running() {
                     self.cancel(root).await?;
                 } else if let Some((&root, _)) = self.triggered.last() {
                     // E.g. dictation begun by accident: nothing is delivered.
@@ -649,10 +653,10 @@ impl App {
         Ok(Flow::Continue)
     }
 
-    /// Ctrl+C: cancels the running call, or else clears the input, or else
-    /// quits. While the server's away, there's no cancelling.
+    /// Ctrl+C: cancels the session's running call, or else clears the input,
+    /// or else quits. While the server's away, there's no cancelling.
     async fn interrupt(&mut self) -> anyhow::Result<Flow> {
-        if let Some(root) = self.running
+        if let Some(root) = self.running()
             && !self.reconnecting
         {
             self.cancel(root).await?;
@@ -777,8 +781,8 @@ impl App {
                 ..
             } => {
                 let of = (root, conversation);
-                if session.is_some() && session == self.session {
-                    self.transcript.write(of, &agent, part, at, &text);
+                if let Some(transcript) = self.transcript_of(session) {
+                    transcript.write(of, &agent, part, at, &text);
                 }
                 let live = self.live(home, of, &agent);
                 live.transcript.write(of, &agent, part, at, &text);
@@ -788,7 +792,9 @@ impl App {
                 self.prune(home);
             }
             Notice::Ended { root, outcome, .. } => {
-                self.transcript.abandon(Some(root));
+                for transcript in self.transcripts() {
+                    transcript.abandon(Some(root));
+                }
                 if let Some(live) = self.live.get_mut(&root) {
                     live.transcript.abandon(Some(root));
                 }
@@ -855,13 +861,9 @@ impl App {
         // How calls ended meanwhile.
         let calls = attached.calls;
         let known = |root: &RecordId| calls.iter().any(|call| call.root == *root);
-        self.running = self.running.filter(known).or_else(|| {
-            // The answer to starting it may be what was lost.
-            let session = self.session?;
-            let mut calls = calls.iter().rev();
-            let running = calls.find(|c| c.session == Some(session) && c.outcome.is_none());
-            running.map(|call| call.root)
-        });
+        self.calls.retain(|_, root| known(root));
+        // The answer to starting one may be what was lost.
+        self.calls.extend(in_flight(&calls));
         let triggers = &self.triggers;
         self.triggered
             .retain(|root, fired| triggers[fired.index].home != Home::Server || known(root));
@@ -898,6 +900,9 @@ impl App {
     /// Reads again what the server may have changed while it couldn't say.
     async fn catch_up(&mut self) -> anyhow::Result<()> {
         self.sessions = self.server.client.request(ListSessions {}).await?;
+        let sessions = &self.sessions;
+        self.background
+            .retain(|id, _| sessions.iter().any(|listed| listed.session.id == *id));
         if let Some(session) = self.session {
             let mut sessions = self.sessions.iter();
             let Some(index) = sessions.position(|candidate| candidate.session.id == session) else {
@@ -934,8 +939,10 @@ impl App {
             live.transcript.abandon(None);
         }
         if home == Home::Server {
-            self.running = None;
-            self.transcript.abandon(None);
+            self.calls.clear();
+            for transcript in self.transcripts() {
+                transcript.abandon(None);
+            }
         }
     }
 
@@ -950,9 +957,9 @@ impl App {
         let Item::Message { agent, .. } = &item else {
             return;
         };
-        if session.is_some() && session == self.session {
-            self.transcript.wrote(conversation);
-            self.transcript.push(item.clone());
+        if let Some(transcript) = self.transcript_of(session) {
+            transcript.wrote(conversation);
+            transcript.push(item.clone());
         }
         let live = self.live(home, (root, conversation), agent);
         live.transcript.wrote(conversation);
@@ -978,26 +985,28 @@ impl App {
         if let Some(fired) = self.triggered.shift_remove(&root) {
             return self.deliver(fired, outcome).await;
         }
-        // Another client's call, or another session's.
-        if self.running != Some(root) {
+        // Another client's call isn't among these.
+        let mut calls = self.calls.iter();
+        let Some((&session, _)) = calls.find(|(_, running)| **running == root) else {
             return Ok(());
-        }
-        self.running = None;
-        match outcome {
-            CallOutcome::Returned { terminal, .. } if terminal.as_str() == REPLY => {}
+        };
+        self.calls.remove(&session);
+        let (text, error) = match outcome {
+            CallOutcome::Returned { terminal, .. } if terminal.as_str() == REPLY => return Ok(()),
             CallOutcome::Returned { terminal, data } => {
-                self.note(format!("exited through `{terminal}`: {data}"), false);
+                (format!("exited through `{terminal}`: {data}"), false)
             }
-            CallOutcome::Exhausted => {
-                self.note(
-                    "the call ended without reaching a terminal action".to_owned(),
-                    true,
-                );
-            }
-            CallOutcome::Cancelled => self.note("cancelled".to_owned(), true),
-            CallOutcome::Failed { action, error } => {
-                self.note(format!("`{action}` failed: {error}"), true);
-            }
+            CallOutcome::Exhausted => (
+                "the call ended without reaching a terminal action".to_owned(),
+                true,
+            ),
+            CallOutcome::Cancelled => ("cancelled".to_owned(), true),
+            CallOutcome::Failed { action, error } => (format!("`{action}` failed: {error}"), true),
+        };
+        if Some(session) == self.session {
+            self.note(text, error);
+        } else if let Some(transcript) = self.background.get_mut(&session) {
+            transcript.push(Item::Note { text, error });
         }
         Ok(())
     }
@@ -1135,41 +1144,72 @@ impl App {
     // MARK: Sessions
 
     /// Opens on the session the instance was last called for, and follows
-    /// that call if it's still running.
+    /// the calls still running.
     async fn resume(&mut self, attached: &Attached) -> anyhow::Result<()> {
         let sessions = &self.sessions;
         let last = attached.calls.iter().rev().find_map(|call| {
             let id = call.session?;
-            let index = sessions.iter().position(|listed| listed.session.id == id)?;
-            Some((call, index))
+            sessions.iter().position(|listed| listed.session.id == id)
         });
-        if let Some((call, index)) = last {
+        self.calls.extend(in_flight(&attached.calls));
+        if let Some(index) = last {
             self.select(index + 1).await?;
-            self.running = call.outcome.is_none().then_some(call.root);
         }
         Ok(())
     }
 
+    /// The Root Frame of the shown session's call in flight.
+    fn running(&self) -> Option<RecordId> {
+        self.calls.get(&self.session?).copied()
+    }
+
+    /// Returns `session`'s transcript, if it's shown or kept up to date in the
+    /// background.
+    fn transcript_of(&mut self, session: Option<SessionId>) -> Option<&mut Transcript> {
+        let session = session?;
+        if Some(session) == self.session {
+            Some(&mut self.transcript)
+        } else {
+            self.background.get_mut(&session)
+        }
+    }
+
+    /// Returns the shown transcript, and those in the background.
+    fn transcripts(&mut self) -> impl Iterator<Item = &mut Transcript> {
+        std::iter::once(&mut self.transcript).chain(self.background.values_mut())
+    }
+
+    /// Shows session `index`. A call running in the one it leaves goes on.
     async fn select(&mut self, index: usize) -> anyhow::Result<()> {
-        if self.running.is_some() {
-            self.note("a call is running; Esc cancels it".to_owned(), true);
+        let listed = index.checked_sub(1).and_then(|i| self.sessions.get(i));
+        let session = listed.map(|listed| listed.session.id);
+        let patch = listed.map(|listed| listed.session.agent.clone());
+        if session.is_some() && session == self.session && self.running().is_some() {
+            self.unwatch();
             return Ok(());
         }
-        self.selected = index;
-        self.unwatch();
-        match index
-            .checked_sub(1)
-            .and_then(|index| self.sessions.get(index))
-        {
-            None => self.session = None,
-            Some(listed) => {
-                self.session = Some(listed.session.id);
-                if self.patches.contains_key(&listed.session.agent) {
-                    self.patch = listed.session.agent.clone();
-                }
+        let kept = session.and_then(|session| self.background.remove(&session));
+        let transcript = match (kept, session) {
+            (Some(kept), _) => kept,
+            (None, None) => Transcript::default(),
+            (None, Some(session)) => {
+                let mut transcript = Transcript::default();
+                transcript.replace(self.read(session).await?);
+                transcript
             }
+        };
+        let left = std::mem::replace(&mut self.transcript, transcript);
+        if let Some(session) = self.session
+            && self.running().is_some()
+        {
+            self.background.insert(session, left);
         }
-        self.reload().await?;
+        self.selected = index;
+        self.session = session;
+        if let Some(patch) = patch.filter(|patch| self.patches.contains_key(patch)) {
+            self.patch = patch;
+        }
+        self.unwatch();
         let history = self
             .transcript
             .items()
@@ -1194,24 +1234,30 @@ impl App {
         Ok(listed.signed.clone())
     }
 
+    /// Reads `session`'s messages from the server.
+    async fn read(&self, session: SessionId) -> anyhow::Result<Vec<Item>> {
+        let session = self.signed(session)?;
+        let entries = self.server.client.request(ReadSession { session }).await?;
+        let items = entries.into_iter().map(|entry| Item::Message {
+            agent: entry.agent,
+            message: entry.message,
+        });
+        Ok(items.collect())
+    }
+
     async fn reload(&mut self) -> anyhow::Result<()> {
         let items = match self.session {
             None => Vec::new(),
-            Some(session) => self
-                .server
-                .client
-                .request(ReadSession {
-                    session: self.signed(session)?,
-                })
-                .await?
-                .into_iter()
-                .map(|entry| Item::Message {
-                    agent: entry.agent,
-                    message: entry.message,
-                })
-                .collect(),
+            Some(session) => self.read(session).await?,
         };
         self.transcript.replace(items);
+        let background: Vec<SessionId> = self.background.keys().copied().collect();
+        for session in background {
+            let items = self.read(session).await?;
+            if let Some(transcript) = self.background.get_mut(&session) {
+                transcript.replace(items);
+            }
+        }
         'live: for live in self.live.values_mut() {
             let harness = match live.home {
                 Home::Server => &self.server,
@@ -1301,7 +1347,7 @@ impl App {
             return self.fire(index, &args, None).await;
         }
         let (message, images) = self.attachments.resolve(&text);
-        if let Some(root) = self.running {
+        if let Some(root) = self.running() {
             // Said while the call runs: the conversation hears it at its
             // next turn boundary.
             if !images.is_empty() {
@@ -1382,16 +1428,16 @@ impl App {
         let root = self.server.client.request(call).await?;
         self.input.submit(text);
         self.scroll = 0;
-        self.running = Some(root);
+        self.calls.insert(session, root);
         Ok(())
     }
 
     // MARK: Menus and patches
 
-    /// Whether anything is running (the session's call, or another), or being
+    /// Whether anything is running (a session's call, or another), or being
     /// waited for.
     fn busy(&self) -> bool {
-        self.running.is_some()
+        !self.calls.is_empty()
             || self.reconnecting
             || self
                 .tree
@@ -1439,7 +1485,7 @@ impl App {
         match target {
             Target::Session(index) => self.select(index).await?,
             Target::Patch(None) => self.unwatch(),
-            Target::Patch(Some(root)) if Some(root) == self.running => self.unwatch(),
+            Target::Patch(Some(root)) if Some(root) == self.running() => self.unwatch(),
             Target::Patch(Some(root)) => {
                 let label = self.tree.records.iter().find(|record| record.id == root);
                 let label = label.map(|record| record.label.clone());
@@ -1520,10 +1566,18 @@ impl App {
                 if session.agent != self.default_patch {
                     left.push(Span::raw(format!(" · {}", session.agent)).dark_gray());
                 }
+                let right = if self.calls.contains_key(&session.id) {
+                    format!("{} running", SPINNER[self.tick % SPINNER.len()])
+                } else if self.background.contains_key(&session.id) {
+                    // Its call ended, and the user hasn't seen how.
+                    "ended".to_owned()
+                } else {
+                    age(now - session.created_at)
+                };
                 Row {
                     target: Target::Session(index + 1),
                     left,
-                    right: age(now - session.created_at),
+                    right,
                     pinned: false,
                 }
             }))
@@ -1559,7 +1613,7 @@ impl App {
                 Some(count) => left.push(Span::raw(format!(" · {count} jobs")).dark_gray()),
                 None => {}
             }
-            if Some(record.id) == self.running {
+            if Some(record.id) == self.running() {
                 left.push(Span::raw(" · this session").dark_gray());
             }
             let right = self
@@ -1610,6 +1664,13 @@ fn bind(own: Vec<Trigger>, server: Vec<Trigger>) -> Vec<Bound> {
         .map(bound(Home::Own))
         .chain(server.into_iter().map(bound(Home::Server)))
         .collect()
+}
+
+/// Returns the sessions with a call running among `calls`, and each one's
+/// latest.
+fn in_flight(calls: &[CallInfo]) -> impl Iterator<Item = (SessionId, RecordId)> {
+    let running = calls.iter().filter(|call| call.outcome.is_none());
+    running.filter_map(|call| Some((call.session?, call.root)))
 }
 
 /// Spinner frames, for anything running.

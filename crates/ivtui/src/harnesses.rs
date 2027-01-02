@@ -436,10 +436,10 @@ async fn test_a_reply_shows_as_its_written() {
     app.until(&mut heard, "Hello", true).await;
     say(&mut socket, r#"{"content": " there"}"#).await;
     app.until(&mut heard, "Hello there", true).await;
-    assert!(app.running.is_some());
+    assert!(app.running().is_some());
     socket.write_all(b"data: [DONE]\n\n").await.unwrap();
     drop(socket);
-    while app.running.is_some() {
+    while app.running().is_some() {
         let (home, news) = heard.next().await;
         app.on_heard(home, news).await.unwrap();
         // Once, not beside its draft.
@@ -453,9 +453,74 @@ async fn test_a_reply_shows_as_its_written() {
     app.until(&mut heard, "Half a", true).await;
     drop(socket);
     app.until(&mut heard, "Half a", false).await;
-    assert!(app.running.is_none());
+    assert!(app.running().is_none());
     let errors = app.errors();
     assert!(errors[0].contains("cut off"), "{errors:?}");
+}
+
+#[tokio::test]
+async fn test_a_call_goes_on_while_another_session_is_shown() {
+    let model = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (image, runner) = chat(&model);
+    let (_host, server) = connect_to(&image, &runner).await;
+    let (mut app, mut heard) = App::open(Options {
+        server,
+        own: Ok(None),
+        patch: "chat".to_owned(),
+        redial: None,
+    })
+    .await
+    .unwrap();
+    let listed = |app: &App, session| {
+        let mut sessions = app.sessions.iter();
+        let index = sessions.position(|listed| Some(listed.session.id) == session);
+        index.unwrap() + 1
+    };
+
+    app.enter("first").await;
+    let (one, first) = (app.session, app.running());
+    let mut socket = answer(&model).await;
+    say(&mut socket, r#"{"content": "Hello"}"#).await;
+    app.until(&mut heard, "Hello", true).await;
+
+    // A new session, with a call of its own beside the first's.
+    app.select(0).await.unwrap();
+    assert_eq!((app.session, app.running()), (None, None));
+    assert!(!app.screen().contains("Hello"));
+    app.enter("second").await;
+    let two = app.session;
+    assert_ne!(app.running(), first);
+    let other = answer(&model).await;
+    assert_eq!(app.calls.len(), 2);
+    say(&mut socket, r#"{"content": " there"}"#).await;
+    finish(other, "Two").await;
+    while app.running().is_some() {
+        let (home, news) = heard.next().await;
+        app.on_heard(home, news).await.unwrap();
+    }
+    assert!(app.screen().contains("Two") && !app.screen().contains("Hello"));
+
+    // What was being written is still there, and goes on.
+    app.select(listed(&app, one)).await.unwrap();
+    assert_eq!((app.session, app.running()), (one, first));
+    app.until(&mut heard, "Hello there", true).await;
+    assert!(!app.screen().contains("Two"));
+
+    // How it ends is there on returning to it.
+    app.select(listed(&app, two)).await.unwrap();
+    drop(socket);
+    while !app.calls.is_empty() {
+        let (home, news) = heard.next().await;
+        app.on_heard(home, news).await.unwrap();
+    }
+    assert_eq!(app.errors(), Vec::<&str>::new());
+    app.open_menu(crate::Kind::Sessions);
+    assert!(app.screen().contains("ended"));
+    app.menu = None;
+    app.select(listed(&app, one)).await.unwrap();
+    let errors = app.errors();
+    assert!(errors[0].contains("cut off"), "{errors:?}");
+    assert!(app.background.is_empty());
 }
 
 // MARK: Reconnecting
@@ -547,7 +612,7 @@ async fn test_reconnecting_shows_what_was_missed() {
     serving.abort();
     app.until(&mut heard, " reconnecting ", true).await;
     // The call isn't given up on, and a message isn't lost.
-    assert!(app.running.is_some());
+    assert!(app.running().is_some());
     app.input.paste("more");
     assert!(app.send().await.is_err());
     assert_eq!(app.input.text(), "more");
@@ -563,7 +628,7 @@ async fn test_reconnecting_shows_what_was_missed() {
 
     *found.lock().unwrap() = Some(host.clone());
     app.until(&mut heard, "Hello again", true).await;
-    assert!(app.running.is_none() && !app.reconnecting);
+    assert!(app.running().is_none() && !app.reconnecting);
     assert_eq!(app.server.instance, instance);
     assert_eq!(app.screen().matches("Hello again").count(), 1);
     assert_eq!(app.errors(), Vec::<&str>::new());
@@ -594,13 +659,14 @@ async fn test_reconnecting_follows_a_call_thats_still_running() {
     app.enter("hi").await;
     let socket = answer(&model).await;
     // As if the answer to starting it was lost.
-    let root = app.running.take();
+    let root = app.running();
+    app.calls.clear();
     serving.abort();
     app.until(&mut heard, "reconnected", true).await;
     assert!(root.is_some());
-    assert_eq!(app.running, root);
+    assert_eq!(app.running(), root);
     finish(socket, "Hello").await;
-    while app.running.is_some() {
+    while app.running().is_some() {
         let (home, news) = heard.next().await;
         app.on_heard(home, news).await.unwrap();
     }
@@ -638,7 +704,7 @@ async fn test_a_harness_that_started_again_gets_a_new_instance() {
             assert!(error.to_string().contains("no longer has this session"));
         }
     }
-    assert!(app.session.is_none() && app.running.is_none());
+    assert!(app.session.is_none() && app.running().is_none());
     assert!(app.errors().iter().any(|e| e.contains("has stopped")));
     app.enter("/tidy this").await;
     app.settle(&mut heard).await;
