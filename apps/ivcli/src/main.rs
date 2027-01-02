@@ -18,6 +18,7 @@ use tokio::sync::broadcast;
 
 use crate::remote::Using;
 
+mod loans;
 mod nvim;
 mod own;
 mod remote;
@@ -32,7 +33,8 @@ struct Cli {
     log: PathBuf,
     /// Opens the TUI here rather than in Neovim. Started outside Neovim on
     /// a terminal, the TUI opens in a new `nvim`, in a terminal window, so
-    /// the `nvim` tools have an editor to drive.
+    /// the `nvim` tools have an editor to drive. With `--server`, that's only
+    /// if `tui.kdl` lends it a Neovim.
     #[arg(long, env = "IV_NO_NVIM", value_parser = clap::builder::FalseyValueParser::new())]
     no_nvim: bool,
     /// The TUI's own harness: a runner of patches that work on the prompt, run
@@ -169,11 +171,19 @@ async fn main() -> anyhow::Result<()> {
         detach: None,
         attach: None,
     });
-    // A server's tools drive the Neovim it runs in, if any, not this one.
-    if matches!(command, Command::Tui { server: None, .. }) && !cli.no_nvim {
+    let own = own::Source::new(cli.tui, &cli.source.deployed.runner, cli.source.memory);
+    let drives_nvim = match &command {
+        Command::Tui { server: None, .. } => true,
+        // A server's own tools drive the Neovim it runs in, if any, not this one.
+        Command::Tui {
+            server: Some(server),
+            ..
+        } => own.lends_nvim(server),
+        _ => false,
+    };
+    if drives_nvim && !cli.no_nvim {
         nvim::exec();
     }
-    let own = own::Source::new(cli.tui, &cli.source.deployed.runner, cli.source.memory);
     let command = match command {
         Command::Tui {
             profile,

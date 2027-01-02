@@ -47,6 +47,7 @@ use crate::attach::{self, Connection, Remote, Route};
 use crate::export::{ExportInstance, ExportWorld, Within};
 use crate::image::{InstanceOwner, PatchBinding};
 use crate::interface::{Linked, ProfileSpec};
+use crate::lend::{Lender, Lent, lent_by};
 use crate::link::{LinkedWorld, Registry};
 use crate::middleware::{Caller, Layer, Site, Stack, fit};
 use crate::tools;
@@ -603,6 +604,10 @@ pub(crate) struct MintSpec {
     /// What the runner's names for those start with.
     pub(crate) prefix: String,
     pub(crate) owner: InstanceOwner,
+    /// For an input: whether it may be left out.
+    pub(crate) optional: bool,
+    /// For an input: how long a call waits for whoever lent it to be there.
+    pub(crate) wait: Option<Duration>,
     /// What makes it, if any of its profiles needs a machine.
     pub(crate) placement: Option<Arc<Placement>>,
     pub(crate) profiles: IndexMap<String, MintProfile>,
@@ -616,6 +621,49 @@ pub(crate) struct MintSpec {
 }
 
 impl MintSpec {
+    /// Its profiles that the runner implements, which are what can be lent.
+    pub(crate) fn lendable(&self) -> impl Iterator<Item = (&String, &Linked)> {
+        let profiles = self.profiles.iter();
+        profiles
+            .filter(|(_, profile)| profile.is_runners())
+            .map(|(name, profile)| (name, &profile.linked))
+    }
+
+    /// Returns it with what `lent` has of it run by `lender`, and without the
+    /// rest of what the runner would implement.
+    pub(crate) fn lent(&self, lent: &Lent, lender: &Arc<dyn Lender>) -> Self {
+        let profiles = self.profiles.iter().filter_map(|(name, profile)| {
+            let linked = match profile.is_runners() {
+                true if !lent.profiles.contains_key(name) => return None,
+                true => lent_by(lender, &profile.linked),
+                false => profile.linked.clone(),
+            };
+            let backing = match profile.is_runners() {
+                true => Backing::Harness,
+                false => profile.backing.clone(),
+            };
+            let profile = MintProfile {
+                linked,
+                resolved: profile.resolved.clone(),
+                backing,
+            };
+            Some((name.clone(), profile))
+        });
+        Self {
+            name: self.name.clone(),
+            world: self.world.clone(),
+            prefix: self.prefix.clone(),
+            owner: self.owner.clone(),
+            optional: self.optional,
+            wait: self.wait,
+            placement: None,
+            profiles: profiles.collect(),
+            module: None,
+            inputs: self.inputs.clone(),
+            attachments: self.attachments.clone(),
+        }
+    }
+
     /// Wraps a profile of it in `stack`, pinned to instance `id` if it's
     /// that one's.
     pub(crate) fn wrap(&self, linked: &mut Linked, stack: &Stack, id: Option<InstanceId>) {
@@ -648,6 +696,14 @@ pub(crate) struct MintProfile {
     pub(crate) backing: Backing,
 }
 
+impl MintProfile {
+    /// Whether the runner implements it, rather than the image.
+    fn is_runners(&self) -> bool {
+        matches!(self.backing, Backing::Substrate | Backing::Harness)
+    }
+}
+
+#[derive(Clone)]
 pub(crate) enum Backing {
     /// The instance's factory says what implements it.
     Substrate,
@@ -663,6 +719,7 @@ pub(crate) enum Backing {
 }
 
 /// A world attached to another: minted with each instance of it.
+#[derive(Clone)]
 pub(crate) struct AttachSpec {
     pub(crate) spec: Arc<MintSpec>,
     /// The input its parent fills.
@@ -721,7 +778,14 @@ pub(crate) enum Handle {
     /// What an attachment is attached to, which outlives it: its substrate,
     /// usable before the instance is ready for its owner.
     Parent(Weak<Core>),
+    /// Nothing: the image's optional input by this name was left out.
+    Absent(Arc<str>),
 }
+
+/// Nothing was passed for an optional input.
+#[derive(Debug, thiserror::Error)]
+#[error("`{0}` is optional, and nothing was passed for it")]
+pub(crate) struct Absent(Arc<str>);
 
 impl From<Arc<Mint>> for Handle {
     fn from(mint: Arc<Mint>) -> Self {
@@ -736,6 +800,7 @@ impl Handle {
             Self::Parent(core) => core
                 .upgrade()
                 .ok_or_else(|| anyhow::anyhow!("the instance it's attached to is disposed")),
+            Self::Absent(input) => Err(Absent(input.clone()).into()),
         }
     }
 
@@ -745,9 +810,53 @@ impl Handle {
         self.core()?.pinned(self.stage())
     }
 
+    /// Whether nothing was passed, or what was lacks `profile`, which may only
+    /// be so for an optional one.
+    pub(crate) fn lacks(&self, profile: &str) -> anyhow::Result<bool> {
+        Ok(match self {
+            Self::Absent(_) => true,
+            _ => !self.core()?.spec.profiles.contains_key(profile),
+        })
+    }
+
+    /// Calls `tool` of `profile` for a harness it's lent to, inside the
+    /// middleware covering that.
+    pub(crate) async fn lend(
+        &self,
+        ctx: &ActionContext,
+        profile: &str,
+        tool: &str,
+        arguments: Value,
+    ) -> anyhow::Result<Value> {
+        let core = self.core()?;
+        let spec = &core.spec;
+        let linked = spec.profiles.get(profile).map(|profile| &profile.linked);
+        let declared = linked.and_then(|linked| linked.tool(tool));
+        let Some((linked, (declared, _))) = linked.zip(declared) else {
+            anyhow::bail!("`{}` has no tool `{profile}/{tool}`", spec.name);
+        };
+        // The harness asking checked them, if it's what it says it is.
+        let parameters = &declared.parameters.schema;
+        parameters
+            .validate(&arguments)
+            .map_err(|error| anyhow::anyhow!("invalid arguments for `{tool}`: {error}"))?;
+        let call = Arc::new(Pinned {
+            core: Arc::downgrade(&core),
+            stage: self.stage(),
+            profile: profile.to_owned(),
+            tool: tool.to_owned(),
+        });
+        let site = spec.site(core.id, profile, &linked.spec().interface.name, tool);
+        let stack = Stack::new(&core.minting.layers, &core.minting.agents()?);
+        stack
+            .wrap(&site, Caller::Loan, call, &declared.returns)
+            .invoke(ctx, arguments)
+            .await
+    }
+
     fn stage(&self) -> Stage {
         match self {
-            Self::Held(_) => Stage::Ready,
+            Self::Held(_) | Self::Absent(_) => Stage::Ready,
             Self::Parent(_) => Stage::Made,
         }
     }
@@ -843,19 +952,33 @@ impl Mint {
             .instances
             .get(name)
             .ok_or_else(|| anyhow::anyhow!("the image has no instance `{name}`"))?;
+        Ok(Self::as_spec(minting, spec, scope, owner))
+    }
+
+    fn as_spec(
+        minting: &Arc<Minting>,
+        spec: &Arc<MintSpec>,
+        scope: Scope,
+        owner: Option<&Live>,
+    ) -> Arc<Self> {
         let mut live: Vec<Live> = owner.cloned().into_iter().collect();
         if let Ok(agents) = minting.agents() {
             live.push(agents.shared().live.clone());
         }
-        Ok(Arc::new(Self {
+        Arc::new(Self {
             core: Core::new(minting, spec, scope, Slots::new(), live),
-        }))
+        })
     }
 
     /// Returns a new instance `name` of the runtime, owned by whoever holds
     /// it.
     pub(crate) fn unowned(minting: &Arc<Minting>, name: &str) -> anyhow::Result<Arc<Self>> {
         Self::new(minting, name, Scope::default(), None)
+    }
+
+    /// Returns a new instance as `spec` says, owned by whoever holds it.
+    pub(crate) fn of(minting: &Arc<Minting>, spec: MintSpec) -> Arc<Self> {
+        Self::as_spec(minting, &Arc::new(spec), Scope::default(), None)
     }
 
     /// The instance's name in the image.
@@ -1762,6 +1885,14 @@ impl ToolImpl for SlotTool {
     }
 
     async fn attach(&self, ctx: &ActionContext) -> anyhow::Result<()> {
+        // Calling one that isn't there fails, which its caller may handle.
+        if self
+            .agents
+            .slot(ctx.root, &self.slot)?
+            .lacks(&self.profile)?
+        {
+            return Ok(());
+        }
         let (_held, linked) = self.passed(ctx)?;
         if let Some(attachment) = linked.attachment() {
             attachment.attach(&attach::Scope::of(ctx)).await?;

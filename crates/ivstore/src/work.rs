@@ -18,13 +18,13 @@ use anyhow::Context;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use graphile_worker::{IntoTaskHandlerResult, TaskHandler, Worker, WorkerContext, WorkerOptions};
-use ivagent::Side;
-use ivagent::server::protocol::{CallInfo, Closed, InstanceRef};
+use ivagent::server::protocol::{CallInfo, Closed, InstanceRef, LoanAnswer, LoanCallId};
 use ivagent::server::work::{
-    ANSWERED, AskedCall, Due, ENDED, FOLLOWING, KeptInstance, LeftCall, PUBLISHED, Published, Said,
-    closed, place,
+    ANSWERED, AskedCall, Due, ENDED, FOLLOWING, KeptInstance, KeptLoan, LeftCall, LoanCall,
+    LoanState, PUBLISHED, Published, Said, closed, place,
 };
 use ivagent::server::{Lost, WorkStore};
+use ivagent::{Lent, LentCall, Side};
 use ivcore::{CallOutcome, InstanceId, Principal, RecordId, RecordState, SessionId, StoredRecord};
 use ivllm::{ConversationId, ConversationStatus};
 use serde::{Deserialize, Serialize};
@@ -763,7 +763,12 @@ impl WorkStore for PgWork {
         Ok(())
     }
 
-    async fn keep(&self, instance: &KeptInstance, holder: Uuid) -> anyhow::Result<()> {
+    async fn keep(
+        &self,
+        instance: &KeptInstance,
+        holder: Uuid,
+        loans: &[KeptLoan],
+    ) -> anyhow::Result<()> {
         let held = instance.expires_at.is_none();
         let mut tx = self.store.begin().await?;
         sqlx::query(
@@ -784,6 +789,23 @@ impl WorkStore for PgWork {
         .bind(instance.single)
         .execute(&mut *tx)
         .await?;
+        for KeptLoan {
+            input,
+            lent,
+            secret,
+        } in loans
+        {
+            sqlx::query(
+                "insert into instance_loans (instance, input, lent, secret) \
+                 values ($1, $2, $3, $4)",
+            )
+            .bind(instance.instance.as_str())
+            .bind(input)
+            .bind(Json(lent))
+            .bind(secret)
+            .execute(&mut *tx)
+            .await?;
+        }
         if let Some(expires_at) = instance.expires_at {
             let limit = (expires_at - Utc::now()).to_std().unwrap_or_default();
             schedule_close(&mut tx, instance.instance.as_str(), limit).await?;
@@ -1118,6 +1140,203 @@ impl WorkStore for PgWork {
             .map(|(name, root, cancelled)| (name.into(), root.into(), cancelled))
             .collect();
         Ok(due)
+    }
+
+    async fn loans(&self, instance: &InstanceRef) -> anyhow::Result<Vec<KeptLoan>> {
+        let loans: Vec<(String, Json<Lent>, String)> = sqlx::query_as(
+            "select input, lent, secret from instance_loans where instance = $1 order by input",
+        )
+        .bind(instance.as_str())
+        .fetch_all(&self.store.pool)
+        .await?;
+        let loans = loans.into_iter().map(|(input, lent, secret)| KeptLoan {
+            input,
+            lent: lent.0,
+            secret,
+        });
+        Ok(loans.collect())
+    }
+
+    async fn lend(
+        &self,
+        instance: &InstanceRef,
+        input: &str,
+        lender: Uuid,
+        why: &str,
+    ) -> anyhow::Result<bool> {
+        let mut tx = self.store.begin().await?;
+        let lent =
+            sqlx::query("update instance_loans set lender = $3 where instance = $1 and input = $2")
+                .bind(instance.as_str())
+                .bind(input)
+                .bind(lender)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+        sqlx::query(
+            "update loan_calls set answer = $4 \
+             where instance = $1 and input = $2 and taken_by <> $3 and answer is null",
+        )
+        .bind(instance.as_str())
+        .bind(input)
+        .bind(lender)
+        .bind(Json(LoanAnswer::Error(why.to_owned())))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(lent > 0)
+    }
+
+    async fn lent(
+        &self,
+        instance: &InstanceRef,
+        input: &str,
+        lender: Uuid,
+    ) -> anyhow::Result<Option<Vec<LoanCall>>> {
+        // One row without a call, if there's none.
+        let rows: Vec<(Option<Uuid>, Option<Json<LentCall>>)> = sqlx::query_as(
+            "select c.id, c.call from instance_loans l \
+             left join loan_calls c \
+               on c.instance = l.instance and c.input = l.input and c.answer is null \
+             where l.instance = $1 and l.input = $2 and l.lender = $3 order by c.id",
+        )
+        .bind(instance.as_str())
+        .bind(input)
+        .bind(lender)
+        .fetch_all(&self.store.pool)
+        .await?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let calls = rows.into_iter().filter_map(|(id, call)| {
+            let (id, call) = (id?, call?.0);
+            Some(LoanCall { id, call })
+        });
+        Ok(Some(calls.collect()))
+    }
+
+    async fn take(
+        &self,
+        instance: &InstanceRef,
+        input: &str,
+        lender: Uuid,
+        calls: &[LoanCallId],
+    ) -> anyhow::Result<Vec<LoanCallId>> {
+        let mut tx = self.store.begin().await?;
+        // Locked, so another can't begin to lend it meanwhile.
+        let lends: Option<i32> = sqlx::query_scalar(
+            "select 1 from instance_loans \
+             where instance = $1 and input = $2 and lender = $3 for share",
+        )
+        .bind(instance.as_str())
+        .bind(input)
+        .bind(lender)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if lends.is_none() {
+            return Ok(Vec::new());
+        }
+        let taken = sqlx::query_scalar(
+            "update loan_calls set taken_by = $3, seen_at = now() \
+             where instance = $1 and input = $2 and id = any($4) and answer is null \
+               and (taken_by is null or taken_by = $3) \
+             returning id",
+        )
+        .bind(instance.as_str())
+        .bind(input)
+        .bind(lender)
+        .bind(calls)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(taken)
+    }
+
+    async fn answer(
+        &self,
+        instance: &InstanceRef,
+        input: &str,
+        lender: Uuid,
+        call: LoanCallId,
+        answer: &LoanAnswer,
+    ) -> anyhow::Result<bool> {
+        let mut tx = self.store.begin().await?;
+        let answered = sqlx::query(
+            "update loan_calls set answer = $5 \
+             where instance = $1 and input = $2 and taken_by = $3 and id = $4 \
+               and answer is null",
+        )
+        .bind(instance.as_str())
+        .bind(input)
+        .bind(lender)
+        .bind(call)
+        .bind(Json(answer))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(answered > 0)
+    }
+
+    async fn ask_lender(
+        &self,
+        instance: &InstanceRef,
+        input: &str,
+        call: &LoanCall,
+    ) -> anyhow::Result<bool> {
+        let mut tx = self.store.begin().await?;
+        let asked = sqlx::query(
+            "insert into loan_calls (id, instance, input, call) \
+             select $3, instance, input, $4 from instance_loans \
+             where instance = $1 and input = $2 for key share",
+        )
+        .bind(instance.as_str())
+        .bind(input)
+        .bind(call.id)
+        .bind(Json(&call.call))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(asked > 0)
+    }
+
+    async fn loan_call(&self, call: LoanCallId) -> anyhow::Result<Option<LoanState>> {
+        let row: Option<(Option<DateTime<Utc>>, Option<Json<LoanAnswer>>)> =
+            sqlx::query_as("select seen_at, answer from loan_calls where id = $1")
+                .bind(call)
+                .fetch_optional(&self.store.pool)
+                .await?;
+        Ok(row.map(|row| match row {
+            (_, Some(answer)) => LoanState::Answered(answer.0),
+            (Some(seen_at), None) => LoanState::Taken(seen_at),
+            (None, None) => LoanState::Waiting,
+        }))
+    }
+
+    async fn withdraw(&self, call: LoanCallId, waiting: bool) -> anyhow::Result<bool> {
+        let mut tx = self.store.begin().await?;
+        let withdrawn = sqlx::query(
+            "delete from loan_calls where id = $1 \
+               and (not $2 or (taken_by is null and answer is null))",
+        )
+        .bind(call)
+        .bind(waiting)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(withdrawn > 0)
+    }
+
+    async fn withdraw_all(&self, instance: &InstanceRef) -> anyhow::Result<()> {
+        let mut tx = self.store.begin().await?;
+        sqlx::query("delete from loan_calls where instance = $1")
+            .bind(instance.as_str())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn keep_made(

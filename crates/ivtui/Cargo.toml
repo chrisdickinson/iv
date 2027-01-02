@@ -35,6 +35,8 @@ signal-hook.workspace = true
 ivconfig.workspace = true
 # Runs the harnesses the TUI is tested against.
 ivsrv.workspace = true
+# Waits out silences without waiting.
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

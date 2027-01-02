@@ -4,19 +4,23 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ivagent::MemoryStore;
-use ivagent::server::protocol::{AttachInstance, Attached, CreateInstance, Lifetime, Notice};
-use ivagent::server::{self, Host, Identity, Mode};
+use ivagent::server::protocol::{
+    AttachInstance, Attached, CancelCall, CreateInstance, InstanceRef, LendInstance, Lifetime,
+    Notice, StartCall,
+};
+use ivagent::server::{self, Client, Host, Identity, Lender, Mode};
+use ivagent::{MemoryStore, Side};
 use ivconfig::{Config, RunnerConfig};
-use ivcore::RecordId;
+use ivcore::{CallOutcome, RecordId};
 use ivsrv::Harness;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
 
 use crate::transcript::Item;
-use crate::{App, Connected, Fired, Heard, Home, Live, News, Options, Redial};
+use crate::{App, Connected, Fired, Heard, Home, Lends, Live, News, Options, Redial, lender};
 
 const CHAT: &str = r#"
 export { profile chat "patch:chat" }
@@ -73,7 +77,7 @@ async fn connect(runner: &str, server: bool) -> (Arc<Host>, Connected) {
 async fn connect_to(image: &str, runner: &str) -> (Arc<Host>, Connected) {
     let path = Path::new("runner.kdl");
     let runner = RunnerConfig::parse_for(runner, path, crate::INTERFACES).unwrap();
-    let config = Config::parse(image, Path::new("iv.kdl")).unwrap();
+    let config = Config::parse_for(image, Path::new("iv.kdl"), crate::INTERFACES).unwrap();
     let image = ivconfig::build(&config).unwrap();
     let harness = Harness::link(&image, runner, Arc::new(MemoryStore::default()), None);
     connected(harness.unwrap()).await
@@ -155,6 +159,7 @@ async fn test_a_trigger_runs_in_the_tuis_own_harness() {
         own: Ok(Some(own)),
         patch: "chat".to_owned(),
         redial: None,
+        lends: None,
     })
     .await
     .unwrap();
@@ -186,6 +191,7 @@ trigger other {
         own: Ok(Some(own)),
         patch: "chat".to_owned(),
         redial: None,
+        lends: None,
     })
     .await
     .unwrap();
@@ -219,6 +225,7 @@ async fn test_the_servers_triggers_stand_in_for_a_harness_that_wont_start() {
         own: Err(anyhow::anyhow!("no such file")),
         patch: "chat".to_owned(),
         redial: None,
+        lends: None,
     })
     .await
     .unwrap();
@@ -270,6 +277,7 @@ trigger slow {{
         own: Ok(Some(own)),
         patch: "chat".to_owned(),
         redial: None,
+        lends: None,
     })
     .await
     .unwrap();
@@ -304,6 +312,7 @@ async fn test_losing_the_server_leaves_the_tuis_own_triggers() {
         own: Ok(Some(own)),
         patch: "chat".to_owned(),
         redial: None,
+        lends: None,
     })
     .await
     .unwrap();
@@ -328,6 +337,7 @@ async fn test_one_harnesss_tree_forgets_only_its_own_calls() {
         own: Ok(Some(own)),
         patch: "chat".to_owned(),
         redial: None,
+        lends: None,
     })
     .await
     .unwrap();
@@ -413,6 +423,7 @@ async fn test_a_reply_shows_as_its_written() {
         own: Ok(None),
         patch: "chat".to_owned(),
         redial: None,
+        lends: None,
     })
     .await
     .unwrap();
@@ -457,6 +468,7 @@ async fn test_a_call_goes_on_while_another_session_is_shown() {
         own: Ok(None),
         patch: "chat".to_owned(),
         redial: None,
+        lends: None,
     })
     .await
     .unwrap();
@@ -514,8 +526,8 @@ async fn test_a_call_goes_on_while_another_session_is_shown() {
 
 // MARK: Reconnecting
 
-/// A connection to `host` that drops when what's returned with it is aborted.
-async fn dropping(host: &Arc<Host>) -> (Connected, tokio::task::JoinHandle<()>) {
+/// An address of `host`'s, until what's returned with it is aborted.
+async fn relayed(host: &Arc<Host>) -> (String, tokio::task::JoinHandle<()>) {
     let listener = server::listen("127.0.0.1:0".parse().unwrap(), Mode::Local);
     let listener = listener.await.unwrap();
     let to = listener.local_addr().unwrap();
@@ -532,6 +544,12 @@ async fn dropping(host: &Arc<Host>) -> (Connected, tokio::task::JoinHandle<()>) 
             });
         }
     });
+    (url, serving)
+}
+
+/// A connection to `host` that drops when what's returned with it is aborted.
+async fn dropping(host: &Arc<Host>) -> (Connected, tokio::task::JoinHandle<()>) {
+    let (url, serving) = relayed(host).await;
     let (client, notices) = server::dial(&url, "test").await.unwrap();
     let lifetime = Lifetime::Connection;
     let attached = client.request(CreateInstance { lifetime }).await.unwrap();
@@ -554,7 +572,14 @@ fn redial() -> (Redial, Arc<Mutex<Option<Arc<Host>>>>) {
             host.connect(Identity::local(), "test").await
         })
     });
-    (Redial { dial, made: true }, found)
+    (
+        Redial {
+            dial,
+            made: true,
+            lender: None,
+        },
+        found,
+    )
 }
 
 /// Finishes the reply `socket` is of.
@@ -575,6 +600,7 @@ async fn test_reconnecting_shows_what_was_missed() {
         own: Ok(None),
         patch: "chat".to_owned(),
         redial: Some(redial),
+        lends: None,
     })
     .await
     .unwrap();
@@ -626,6 +652,7 @@ async fn test_reconnecting_follows_a_call_thats_still_running() {
         own: Ok(None),
         patch: "chat".to_owned(),
         redial: Some(redial),
+        lends: None,
     })
     .await
     .unwrap();
@@ -658,6 +685,7 @@ async fn test_a_harness_that_started_again_gets_a_new_instance() {
         own: Ok(Some(own)),
         patch: "chat".to_owned(),
         redial: Some(redial),
+        lends: None,
     })
     .await
     .unwrap();
@@ -700,6 +728,7 @@ async fn test_an_instance_whose_time_was_up_isnt_replaced() {
         own: Ok(None),
         patch: "chat".to_owned(),
         redial: Some(redial),
+        lends: None,
     })
     .await
     .unwrap();
@@ -722,6 +751,7 @@ async fn test_a_servers_new_triggers_keep_calls_with_their_own() {
         own: Ok(Some(own)),
         patch: "chat".to_owned(),
         redial: None,
+        lends: None,
     })
     .await
     .unwrap();
@@ -751,4 +781,317 @@ async fn test_a_servers_new_triggers_keep_calls_with_their_own() {
     let (_third, none) = connect("", true).await;
     app.adopt(none.client.welcome());
     assert_eq!(app.triggered.keys().collect::<Vec<_>>(), [&own]);
+}
+
+// MARK: Lending
+
+const BORROWER: &str = r#"
+interface Echo {
+    tool start {
+        param text "string"
+        returns "any"
+    }
+}
+
+world Desk {
+    profile echo "Echo"
+    profile nvim "Neovim" optional=#true
+}
+input desk "Desk" optional=#true
+
+export {
+    profile chat "patch:chat"
+    profile ask "patch:ask" { passing desk "desk" }
+}
+
+patch chat {
+    hook start {
+        param message "string"
+        out "say"
+    }
+    render say {
+        field text "{{message}}"
+        out "reply"
+    }
+    terminal reply { param text "string" }
+}
+
+patch ask {
+    input desk "Desk" optional=#true
+    hook start {
+        param text "string"
+        out "call"
+    }
+    call call "desk/echo/start" {
+        success "success"
+        error "error"
+    }
+    terminal success { returns "any" }
+    terminal error { param error "string" }
+}
+"#;
+
+/// A harness that lends a desk whose echo is a model at `model`, and a Neovim
+/// that isn't there.
+fn desk(model: &TcpListener) -> String {
+    let (_, provider) = chat(model);
+    provider
+        + r#"
+world Desk {
+    profile echo "patch:echo"
+    profile nvim "Neovim"
+}
+instance desk "Desk" {
+    profile nvim { socket "/nowhere/nvim.sock" }
+}
+lend desk
+
+patch echo {
+    hook start {
+        param text "string"
+        out "agent"
+    }
+    agent agent {
+        provider "main"
+        prompt "{{text}}"
+        reply "reply"
+    }
+    terminal reply { param text "string" }
+}
+"#
+}
+
+/// Connects to what [`BORROWER`] runs, which is hung up on by aborting what's
+/// returned.
+async fn borrower() -> (Arc<Host>, Connected, tokio::task::JoinHandle<()>) {
+    let (host, _) = connect_to(BORROWER, "").await;
+    let (server, serving) = dropping(&host).await;
+    (host, server, serving)
+}
+
+type Kept = Arc<Mutex<Vec<InstanceRef>>>;
+
+/// Opens a TUI that lends `model` to `server`, and comes back to what the other
+/// half holds. Returns which instances it keeps secrets of, too.
+async fn lending(
+    server: Connected,
+    model: &TcpListener,
+) -> (App, Heard, Arc<Mutex<Option<Arc<Host>>>>, Kept) {
+    let (own_host, own) = connect(&desk(model), false).await;
+    let instance = &own.attached.info.instance;
+    let inputs = &server.client.welcome().inputs;
+    let (lender, news) = lender(&own_host, instance, ["desk", "couch"], inputs).await;
+    let lends = lender.offers(inputs);
+    assert!(lends["desk"].profiles.keys().eq(["echo"]), "{lends:?}");
+    let lifetime = Lifetime::Connection;
+    let request = LendInstance { lifetime, lends };
+    let (attached, secrets) = server.client.request(request).await.unwrap();
+    let (mut redial, found) = redial();
+    redial.lender = Some(lender.clone());
+    let kept = Kept::default();
+    let keeping = kept.clone();
+    let lends = Lends {
+        lender,
+        news,
+        secrets,
+        keep: Box::new(move |made, secrets| {
+            assert!(secrets.contains_key("desk"));
+            keeping.lock().unwrap().push(made.instance.clone());
+        }),
+    };
+    let (app, heard) = App::open(Options {
+        server: Connected { attached, ..server },
+        own: Ok(Some(own)),
+        patch: "chat".to_owned(),
+        redial: Some(redial),
+        lends: Some(lends),
+    })
+    .await
+    .unwrap();
+    (app, heard, found, kept)
+}
+
+/// Asks the borrower's desk, in the TUI's instance of it.
+async fn ask(app: &App) -> RecordId {
+    ask_in(&app.server.client, &app.server.instance).await
+}
+
+async fn ask_in(client: &Client, instance: &InstanceRef) -> RecordId {
+    let start = StartCall {
+        instance: instance.clone(),
+        side: Side::Image,
+        profile: "ask".to_owned(),
+        hook: "start".into(),
+        input: serde_json::json!({"text": "anyone?"}),
+        session: None,
+        caller: None,
+    };
+    client.request(start).await.unwrap()
+}
+
+/// Returns how the call `root` of `host`'s `instance` ends, while the TUI goes
+/// on.
+async fn outcome(
+    host: &Arc<Host>,
+    instance: &InstanceRef,
+    root: RecordId,
+) -> (String, serde_json::Value) {
+    let (client, mut notices) = host.connect(Identity::local(), "test").await.unwrap();
+    let instance = instance.clone();
+    let attached = client.request(AttachInstance { instance }).await.unwrap();
+    let mut calls = attached.calls.into_iter();
+    let mut ended = calls.find(|call| call.root == root).unwrap().outcome;
+    let waiting = async {
+        while ended.is_none() {
+            if let Notice::Ended {
+                root: over,
+                outcome,
+                ..
+            } = notices.recv().await.unwrap()
+                && over == root
+            {
+                ended = Some(outcome);
+            }
+        }
+    };
+    let waited = tokio::time::timeout(Duration::from_secs(10), waiting).await;
+    waited.expect("the call ends");
+    match ended.unwrap() {
+        CallOutcome::Returned { terminal, data } => (terminal.to_string(), data),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn test_what_the_tui_lends_runs_in_its_own_harness() {
+    let model = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (host, server, serving) = borrower().await;
+    let (mut app, mut heard, found, kept) = lending(server, &model).await;
+    app.until(&mut heard, "takes no `couch`", true).await;
+    app.until(&mut heard, "`desk` is lent without its `nvim`", true)
+        .await;
+    let instance = app.server.instance.clone();
+    let root = ask(&app).await;
+    let socket = answer(&model).await;
+    // The user sees what runs.
+    let shown = |app: &App| {
+        app.tree
+            .records
+            .iter()
+            .any(|r| r.label.contains("lend:desk"))
+    };
+    while !shown(&app) {
+        let (home, news) = heard.next().await;
+        app.on_heard(home, news).await.unwrap();
+    }
+
+    // It goes on without a connection, and is answered over the next.
+    serving.abort();
+    app.until(&mut heard, " reconnecting ", true).await;
+    finish(socket, "me").await;
+    *found.lock().unwrap() = Some(host.clone());
+    app.until(&mut heard, "reconnected", true).await;
+    let (terminal, data) = outcome(&host, &instance, root).await;
+    let text = &data["output"]["text"];
+    assert_eq!((&*terminal, text), ("success", &"me".into()));
+    assert!(kept.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn test_a_new_instance_is_lent_the_same() {
+    let model = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (_first, server, serving) = borrower().await;
+    let (mut app, mut heard, found, kept) = lending(server, &model).await;
+    let (second, _) = connect_to(BORROWER, "").await;
+    *found.lock().unwrap() = Some(second.clone());
+    serving.abort();
+    app.until(&mut heard, "has stopped", true).await;
+    let instance = app.server.instance.clone();
+    assert_eq!(*kept.lock().unwrap(), std::slice::from_ref(&instance));
+    let root = ask(&app).await;
+    finish(answer(&model).await, "me").await;
+    let (terminal, data) = outcome(&second, &instance, root).await;
+    let text = &data["output"]["text"];
+    assert_eq!((&*terminal, text), ("success", &"me".into()));
+}
+
+#[tokio::test]
+async fn test_a_lent_call_is_cancelled_with_the_agents() {
+    let model = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (_host, server, _serving) = borrower().await;
+    let (app, _heard, _found, _kept) = lending(server, &model).await;
+    let root = ask(&app).await;
+    let mut socket = answer(&model).await;
+    let instance = app.server.instance.clone();
+    let cancel = CancelCall { instance, root };
+    app.server.client.request(cancel).await.unwrap();
+    let hung_up = tokio::time::timeout(Duration::from_secs(10), socket.read_u8()).await;
+    assert!(hung_up.expect("it hangs up").is_err());
+}
+
+#[tokio::test]
+async fn test_quitting_answers_what_was_being_called() {
+    let model = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (host, server, _serving) = borrower().await;
+    let (mut app, _heard, _found, _kept) = lending(server, &model).await;
+    let root = ask(&app).await;
+    let _socket = answer(&model).await;
+    app.lenders.take().unwrap().stop().await;
+    let (terminal, data) = outcome(&host, &app.server.instance, root).await;
+    assert_eq!(terminal, "error");
+    let error = data["error"].as_str().unwrap();
+    assert!(
+        error.contains("quit, so this may have partly run"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn test_only_whats_lent_is_called() {
+    let model = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (host, server) = connect_to(BORROWER, "").await;
+    let (own_host, own) = connect(&desk(&model), false).await;
+    let inputs = &server.client.welcome().inputs;
+    let own = &own.attached.info.instance;
+    let (everything, _news) = lender(&own_host, own, ["desk"], inputs).await;
+    let everything = everything.offers(inputs);
+    let mut no_tool = everything.clone();
+    no_tool["desk"].profiles["echo"].clear();
+    let mut no_profile = everything.clone();
+    no_profile["desk"].profiles.clear();
+
+    for offers in [no_tool, no_profile] {
+        // The server has it that everything's lent.
+        let request = LendInstance {
+            lifetime: Lifetime::Connection,
+            lends: everything.clone(),
+        };
+        let (attached, secrets) = server.client.request(request).await.unwrap();
+        let instance = attached.info.instance;
+        let (news, _heard) = mpsc::unbounded_channel();
+        let lender = Lender::new(own_host.clone(), own.clone(), offers, news);
+        let _lending = lender.lend(server.client.clone(), &instance, &secrets);
+        let root = ask_in(&server.client, &instance).await;
+        let (terminal, data) = outcome(&host, &instance, root).await;
+        assert_eq!(terminal, "error");
+        let error = data["error"].as_str().unwrap();
+        assert!(error.contains("isn't lent with `desk`"), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn test_a_lent_call_takes_as_long_as_it_needs() {
+    let model = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (host, server) = connect_to(BORROWER, "").await;
+    let (app, _heard, _found, _kept) = lending(server, &model).await;
+    let root = ask(&app).await;
+    let socket = answer(&model).await;
+    // Far longer than the server waits for a lender it doesn't hear from.
+    tokio::time::pause();
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    tokio::time::resume();
+    finish(socket, "me").await;
+    let (terminal, data) = outcome(&host, &app.server.instance, root).await;
+    let text = &data["output"]["text"];
+    assert_eq!((&*terminal, text), ("success", &"me".into()), "{data}");
 }

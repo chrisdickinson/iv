@@ -121,6 +121,7 @@ impl Workspace {
                 binding: json!({}),
                 config: json!({}),
                 rename: None,
+                optional: false,
             },
             registry,
             root,
@@ -181,6 +182,7 @@ impl Workspace {
             binding: settings(Route::BINDING),
             config: settings(Route::CONFIG),
             rename: None,
+            optional: false,
         };
         Ok(self.registry.link_profile(&spec, &root)?)
     }

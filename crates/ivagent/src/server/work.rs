@@ -28,8 +28,9 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::inbox::SaidId;
+use crate::lend::{Lent, LentCall};
 
-use super::protocol::{CallInfo, Closed, InstanceRef, Notice};
+use super::protocol::{CallInfo, Closed, InstanceRef, LoanAnswer, LoanCallId, Notice};
 
 /// How long after a server last asked to follow an instance it's published for
 /// it.
@@ -70,8 +71,13 @@ pub trait WorkStore: Send + Sync {
     // MARK: Instances
 
     /// Stores a new instance, claimed by this server. If it has no time limit,
-    /// it lasts as long as the connection `holder`.
-    async fn keep(&self, instance: &KeptInstance, holder: Uuid) -> anyhow::Result<()>;
+    /// it lasts as long as the connection `holder`. Its client lends it `loans`.
+    async fn keep(
+        &self,
+        instance: &KeptInstance,
+        holder: Uuid,
+        loans: &[KeptLoan],
+    ) -> anyhow::Result<()>;
 
     /// Returns an instance, whichever server runs it, unless it's closing.
     async fn instance(&self, instance: &InstanceRef) -> anyhow::Result<Option<KeptInstance>>;
@@ -138,6 +144,70 @@ pub trait WorkStore: Send + Sync {
     /// Returns what there is to do for the instances this server claims.
     async fn due(&self) -> anyhow::Result<Due>;
 
+    // MARK: Loans
+
+    /// Returns what an instance was lent.
+    async fn loans(&self, instance: &InstanceRef) -> anyhow::Result<Vec<KeptLoan>>;
+
+    /// Makes `lender` the one that lends an instance its `input`. What another
+    /// had taken fails with `why`. Returns whether there's still such a loan.
+    async fn lend(
+        &self,
+        instance: &InstanceRef,
+        input: &str,
+        lender: Uuid,
+        why: &str,
+    ) -> anyhow::Result<bool>;
+
+    /// Returns the unanswered calls to an instance's `input`, oldest first, if
+    /// it's still `lender` that lends that.
+    async fn lent(
+        &self,
+        instance: &InstanceRef,
+        input: &str,
+        lender: Uuid,
+    ) -> anyhow::Result<Option<Vec<LoanCall>>>;
+
+    /// Gives `lender` those of `calls` that nobody has, and says it still has
+    /// its own, returning both.
+    async fn take(
+        &self,
+        instance: &InstanceRef,
+        input: &str,
+        lender: Uuid,
+        calls: &[LoanCallId],
+    ) -> anyhow::Result<Vec<LoanCallId>>;
+
+    /// Answers a call that `lender` has, returning whether it still did.
+    async fn answer(
+        &self,
+        instance: &InstanceRef,
+        input: &str,
+        lender: Uuid,
+        call: LoanCallId,
+        answer: &LoanAnswer,
+    ) -> anyhow::Result<bool>;
+
+    /// Asks whoever lent an instance its `input` to make a call. Returns whether
+    /// there's still such a loan.
+    async fn ask_lender(
+        &self,
+        instance: &InstanceRef,
+        input: &str,
+        call: &LoanCall,
+    ) -> anyhow::Result<bool>;
+
+    /// Returns how far a call to something lent got, unless it was withdrawn.
+    async fn loan_call(&self, call: LoanCallId) -> anyhow::Result<Option<LoanState>>;
+
+    /// Removes a call to something lent, or only if nobody has it. Returns
+    /// whether it did.
+    async fn withdraw(&self, call: LoanCallId, waiting: bool) -> anyhow::Result<bool>;
+
+    /// Removes every call to what an instance was lent: those a server that's
+    /// gone was waiting for.
+    async fn withdraw_all(&self, instance: &InstanceRef) -> anyhow::Result<()>;
+
     // MARK: What calls make
 
     /// Records that `made`, an instance named `name`, was made for a call into
@@ -201,6 +271,32 @@ pub struct KeptInstance {
     pub running: usize,
     /// Why it's closing, if it is.
     pub closing: Option<Closed>,
+}
+
+/// What a client lent an instance, as it's stored.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KeptLoan {
+    pub input: String,
+    pub lent: Lent,
+    /// The hash of its [`LoanSecret`](super::protocol::LoanSecret).
+    pub secret: String,
+}
+
+/// A call to something lent.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoanCall {
+    pub id: LoanCallId,
+    pub call: LentCall,
+}
+
+/// How far a call to something lent got.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LoanState {
+    /// Nobody has it yet.
+    Waiting,
+    /// A lender has it, and last said so then.
+    Taken(DateTime<Utc>),
+    Answered(LoanAnswer),
 }
 
 /// A call a client asked for.
@@ -302,8 +398,22 @@ struct Row {
     calls: IndexMap<RecordId, CallRow>,
     made: IndexMap<InstanceId, String>,
     conversations: HashSet<ConversationId>,
+    loans: IndexMap<String, LoanRow>,
+    loan_calls: IndexMap<LoanCallId, LoanCallRow>,
     /// When each server last followed it for a new client, and last asked to.
     followers: HashMap<Uuid, (DateTime<Utc>, DateTime<Utc>)>,
+}
+
+struct LoanRow {
+    kept: KeptLoan,
+    lender: Option<Uuid>,
+}
+
+struct LoanCallRow {
+    input: String,
+    call: LentCall,
+    taken_by: Option<Uuid>,
+    state: LoanState,
 }
 
 struct CallRow {
@@ -483,6 +593,11 @@ impl Tables {
 }
 
 impl Row {
+    fn is_lent_by(&self, input: &str, lender: Uuid) -> bool {
+        let loan = self.loans.get(input);
+        loan.is_some_and(|loan| loan.lender == Some(lender))
+    }
+
     fn kept(&self) -> KeptInstance {
         let calls = self.calls.values().map(|call| &call.asked.info);
         KeptInstance {
@@ -554,7 +669,16 @@ impl WorkStore for MemoryWork {
         Ok(())
     }
 
-    async fn keep(&self, instance: &KeptInstance, holder: Uuid) -> anyhow::Result<()> {
+    async fn keep(
+        &self,
+        instance: &KeptInstance,
+        holder: Uuid,
+        loans: &[KeptLoan],
+    ) -> anyhow::Result<()> {
+        let loans = loans.iter().map(|kept| {
+            let (kept, lender) = (kept.clone(), None);
+            (kept.input.clone(), LoanRow { kept, lender })
+        });
         let row = Row {
             kept: instance.clone(),
             server: Some(self.server),
@@ -566,6 +690,8 @@ impl WorkStore for MemoryWork {
             calls: IndexMap::new(),
             made: IndexMap::new(),
             conversations: HashSet::new(),
+            loans: loans.collect(),
+            loan_calls: IndexMap::new(),
             followers: HashMap::new(),
         };
         let name = instance.instance.clone();
@@ -777,6 +903,158 @@ impl WorkStore for MemoryWork {
                 .extend(since.map(|since| (name.clone(), since)));
         }
         Ok(due)
+    }
+
+    async fn loans(&self, instance: &InstanceRef) -> anyhow::Result<Vec<KeptLoan>> {
+        let tables = self.lock();
+        let loans = tables.instances.get(instance).map(|row| row.loans.values());
+        let loans = loans.into_iter().flatten();
+        Ok(loans.map(|loan| loan.kept.clone()).collect())
+    }
+
+    async fn lend(
+        &self,
+        instance: &InstanceRef,
+        input: &str,
+        lender: Uuid,
+        why: &str,
+    ) -> anyhow::Result<bool> {
+        let mut tables = self.write()?;
+        let Some(row) = tables.instances.get_mut(instance) else {
+            return Ok(false);
+        };
+        let Some(loan) = row.loans.get_mut(input) else {
+            return Ok(false);
+        };
+        loan.lender = Some(lender);
+        for call in row.loan_calls.values_mut() {
+            let another = call.taken_by.is_some_and(|by| by != lender);
+            if call.input == input && another && matches!(call.state, LoanState::Taken(_)) {
+                call.state = LoanState::Answered(LoanAnswer::Error(why.to_owned()));
+            }
+        }
+        Ok(true)
+    }
+
+    async fn lent(
+        &self,
+        instance: &InstanceRef,
+        input: &str,
+        lender: Uuid,
+    ) -> anyhow::Result<Option<Vec<LoanCall>>> {
+        let tables = self.lock();
+        let Some(row) = tables.instances.get(instance) else {
+            return Ok(None);
+        };
+        if !row.is_lent_by(input, lender) {
+            return Ok(None);
+        }
+        let calls = row.loan_calls.iter();
+        let calls = calls
+            .filter(|(_, row)| row.input == input && !matches!(row.state, LoanState::Answered(_)))
+            .map(|(id, row)| LoanCall {
+                id: *id,
+                call: row.call.clone(),
+            });
+        Ok(Some(calls.collect()))
+    }
+
+    async fn take(
+        &self,
+        instance: &InstanceRef,
+        input: &str,
+        lender: Uuid,
+        calls: &[LoanCallId],
+    ) -> anyhow::Result<Vec<LoanCallId>> {
+        let mut tables = self.write()?;
+        let Some(row) = tables.instances.get_mut(instance) else {
+            return Ok(Vec::new());
+        };
+        if !row.is_lent_by(input, lender) {
+            return Ok(Vec::new());
+        }
+        let now = Utc::now();
+        let mut taken = Vec::new();
+        for id in calls {
+            let call = row.loan_calls.get_mut(id).filter(|row| row.input == input);
+            let Some(call) = call else { continue };
+            let answered = matches!(call.state, LoanState::Answered(_));
+            if !answered && *call.taken_by.get_or_insert(lender) == lender {
+                call.state = LoanState::Taken(now);
+                taken.push(*id);
+            }
+        }
+        Ok(taken)
+    }
+
+    async fn answer(
+        &self,
+        instance: &InstanceRef,
+        input: &str,
+        lender: Uuid,
+        call: LoanCallId,
+        answer: &LoanAnswer,
+    ) -> anyhow::Result<bool> {
+        let mut tables = self.write()?;
+        let row = tables.instances.get_mut(instance);
+        let call = row.and_then(|row| row.loan_calls.get_mut(&call));
+        let has = |call: &&mut LoanCallRow| {
+            call.input == input
+                && call.taken_by == Some(lender)
+                && matches!(call.state, LoanState::Taken(_))
+        };
+        let answered = call
+            .filter(has)
+            .map(|call| call.state = LoanState::Answered(answer.clone()));
+        Ok(answered.is_some())
+    }
+
+    async fn ask_lender(
+        &self,
+        instance: &InstanceRef,
+        input: &str,
+        call: &LoanCall,
+    ) -> anyhow::Result<bool> {
+        let mut tables = self.write()?;
+        let row = tables.instances.get_mut(instance);
+        let Some(row) = row.filter(|row| row.loans.contains_key(input)) else {
+            return Ok(false);
+        };
+        let asked = LoanCallRow {
+            input: input.to_owned(),
+            call: call.call.clone(),
+            taken_by: None,
+            state: LoanState::Waiting,
+        };
+        row.loan_calls.insert(call.id, asked);
+        Ok(true)
+    }
+
+    async fn loan_call(&self, call: LoanCallId) -> anyhow::Result<Option<LoanState>> {
+        let tables = self.lock();
+        let mut rows = tables.instances.values();
+        let found = rows.find_map(|row| row.loan_calls.get(&call));
+        Ok(found.map(|call| call.state.clone()))
+    }
+
+    async fn withdraw(&self, call: LoanCallId, waiting: bool) -> anyhow::Result<bool> {
+        let mut tables = self.write()?;
+        let mut rows = tables.instances.values_mut();
+        let Some(row) = rows.find(|row| row.loan_calls.contains_key(&call)) else {
+            return Ok(false);
+        };
+        if waiting && row.loan_calls[&call].state != LoanState::Waiting {
+            return Ok(false);
+        }
+        row.loan_calls.shift_remove(&call);
+        Ok(true)
+    }
+
+    async fn withdraw_all(&self, instance: &InstanceRef) -> anyhow::Result<()> {
+        if let Some(row) = self.write()?.instances.get_mut(instance) {
+            row.loan_calls.clear();
+        }
+        Ok(())
     }
 
     async fn keep_made(

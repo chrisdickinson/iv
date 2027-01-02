@@ -8,7 +8,7 @@
 //! instance sees the type's.
 
 use indexmap::IndexMap;
-use ivagent::{ImageInstance, InstanceOwner, Interface, PATCH_INTERFACE};
+use ivagent::{ImageInput, ImageInstance, InstanceOwner, Interface, PATCH_INTERFACE};
 use serde_json::{Value, json};
 
 use crate::{Config, World};
@@ -19,27 +19,44 @@ pub(crate) struct Names<'a> {
     pub(crate) worlds: &'a IndexMap<String, World>,
     pub(crate) modules: &'a IndexMap<String, Config>,
     pub(crate) instances: &'a IndexMap<String, ImageInstance>,
-    /// The world each patch's slots take an instance of, by patch and slot.
-    pub(crate) slots: &'a IndexMap<String, IndexMap<String, String>>,
+    /// What each patch's slots take an instance of, by patch and slot.
+    pub(crate) slots: &'a IndexMap<String, IndexMap<String, ImageInput>>,
+}
+
+/// What an input takes.
+#[derive(Clone, Copy)]
+pub(crate) struct Takes<'a> {
+    /// The world whose instances fit.
+    pub(crate) world: &'a str,
+    pub(crate) optional: bool,
 }
 
 impl<'a> Names<'a> {
     /// Returns what `world` takes: the world whose instances fit each of its
     /// inputs, by input. A module's are its image's.
-    pub(crate) fn inputs(&self, world: &str) -> IndexMap<&'a str, &'a str> {
+    pub(crate) fn inputs(&self, world: &str) -> IndexMap<&'a str, Takes<'a>> {
         match self.modules.get(world) {
             Some(module) => module
                 .instances
                 .iter()
                 .filter(|(_, instance)| instance.owner == InstanceOwner::Input)
-                .map(|(name, instance)| (name.as_str(), instance.world.as_str()))
+                .map(|(name, instance)| {
+                    let takes = Takes {
+                        world: &instance.world,
+                        optional: instance.optional,
+                    };
+                    (name.as_str(), takes)
+                })
                 .collect(),
             None => self
                 .worlds
                 .get(world)
                 .into_iter()
                 .flat_map(|world| &world.inputs)
-                .map(|(name, world)| (name.as_str(), world.as_str()))
+                .map(|(name, world)| {
+                    let optional = false;
+                    (name.as_str(), Takes { world, optional })
+                })
                 .collect(),
         }
     }
@@ -71,6 +88,29 @@ impl<'a> Names<'a> {
                 .any(|attachment| attachment.image.world == world)
     }
 
+    /// Checks that `name`, which `patch` names, if a patch does, is always
+    /// there for what `needs` it, unless that's optional too.
+    pub(crate) fn always(
+        &self,
+        patch: Option<&str>,
+        name: &str,
+        needs: Takes<'_>,
+    ) -> Result<(), String> {
+        let slot = patch.and_then(|patch| self.slots.get(patch)?.get(name));
+        let missing = match slot {
+            Some(input) => input.optional,
+            None => self.instances.get(name).is_some_and(|i| i.optional),
+        };
+        if missing && !needs.optional {
+            return Err(format!(
+                "`{name}` is optional, so it may not be there; take it with `input … \"{}\" \
+                 optional=#true`",
+                needs.world
+            ));
+        }
+        Ok(())
+    }
+
     /// Returns the instance declared at the top level as `name`.
     pub(crate) fn top_level(&self, name: &str) -> Option<&'a ImageInstance> {
         self.instances
@@ -83,6 +123,7 @@ impl<'a> Names<'a> {
         self.slots
             .values()
             .flat_map(IndexMap::values)
+            .map(|input| &input.world)
             .chain(self.worlds.values().flat_map(|other| other.inputs.values()))
             .any(|name| name == world)
     }
@@ -93,7 +134,7 @@ impl<'a> Names<'a> {
         &self,
         world: &World,
         profile: &str,
-    ) -> Option<&'a IndexMap<String, String>> {
+    ) -> Option<&'a IndexMap<String, ImageInput>> {
         if world.attached.contains_key(profile) {
             return None;
         }
@@ -143,6 +184,9 @@ pub(crate) fn fits(passed: &World, declared: &World) -> Result<(), String> {
     for (name, wanted) in &declared.profiles {
         let wants = &wanted.interface.name;
         let Some(has) = passed.profiles.get(name) else {
+            if wanted.optional {
+                continue;
+            }
             return Err(format!("it has no profile `{name}` (`{wants}`)"));
         };
         if has.interface.name != *wants {
@@ -154,6 +198,12 @@ pub(crate) fn fits(passed: &World, declared: &World) -> Result<(), String> {
         if has.interface != wanted.interface {
             return Err(format!(
                 "its profile `{name}` is `{wants}`, but defined differently"
+            ));
+        }
+        if has.optional && !wanted.optional {
+            return Err(format!(
+                "its profile `{name}` is optional, so it may not be there; take it with `profile \
+                 {name} \"{wants}\" optional=#true`"
             ));
         }
         if !is_empty(&wanted.binding) && has.binding != wanted.binding {

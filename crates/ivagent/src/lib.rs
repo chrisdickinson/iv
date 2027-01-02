@@ -16,6 +16,7 @@ pub mod image;
 pub mod inbox;
 pub mod interface;
 pub mod jobs;
+pub mod lend;
 pub mod link;
 pub mod mcp;
 pub mod middleware;
@@ -42,13 +43,14 @@ pub use call::{CALL, CallArgs, CallError, ERROR, SUCCESS};
 pub use export::{ExportCall, ExportError, ExportInstance, ExportWorld};
 pub use facilitator::{Facilitator, FacilitatorParts, IMAGES, REPLY, image_schema};
 pub use image::{
-    Capability, Deployment, Image, ImageAttachment, ImageError, ImageInstance, ImageProfile,
-    ImageWorld, Implementer, InstanceConfig, InstanceOwner, LinkFailure, LinkProblem, PatchBinding,
-    Reason, Requirement, RunnerImage, Runtime, Slot,
+    Capability, Deployment, Image, ImageAttachment, ImageError, ImageInput, ImageInstance,
+    ImageProfile, ImageWorld, Implementer, InstanceConfig, InstanceOwner, LinkFailure, LinkProblem,
+    PatchBinding, Reason, Requirement, RunnerImage, Runtime, Slot,
 };
 pub use interface::{
     Factory, Interface, Linked, Mismatch, ProfileError, ProfileSpec, Provided, Rename, ToolSpec,
 };
+pub use lend::{LEND, LEND_PATCH, LendArgs, LendError, Lent, LentCall, LentTool};
 pub use link::{
     IntrinsicFactory, LinkContext, LinkedWorld, ProviderBinding, Registry, WorldContext,
     WorldFactory,

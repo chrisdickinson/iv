@@ -14,18 +14,19 @@ use iv_tests::{ScriptedProvider, scratch, serve};
 use ivagent::mcp::stateless::{Http, Stateless};
 use ivagent::serve::{Copies, Workspace};
 use ivagent::server::protocol::{
-    AttachInstance, Attached, CallInfo, CancelCall, CloseInstance, Closed, CreateInstance,
-    CreateSession, InstanceRef, Lifetime, ListInstances, Notice, ReadConversation, SayToCall,
-    StartCall,
+    AnswerLoanCall, AttachInstance, Attached, CallInfo, CancelCall, CloseInstance, Closed,
+    CreateInstance, CreateSession, FollowLoan, InstanceRef, LendInstance, Lifetime, ListInstances,
+    Loan, LoanAnswer, LoanCallId, LoanNotice, Notice, ReadConversation, Returned, SayToCall,
+    StartCall, TakeLoanCalls,
 };
 use ivagent::server::work::{AskedCall, KeptInstance};
 use ivagent::server::{
-    self, Client, Host, Identities, Identity, Lost, MemoryWork, Mode, Notices, Options, Resumed,
-    WorkStore,
+    self, Client, Host, Identities, Identity, LoanNotices, Lost, MemoryWork, Mode, Notices,
+    Options, Resumed, WorkStore,
 };
 use ivagent::{
-    Capability, ConversationStore, Deployment, FactoryBinding, Makes, MemoryStore, ProviderBinding,
-    ProviderPath, REPLY, Registry, RemoteFactory, Services, Side,
+    Capability, ConversationStore, Deployment, FactoryBinding, Lent, LentCall, LentTool, Makes,
+    MemoryStore, ProviderBinding, ProviderPath, REPLY, Registry, RemoteFactory, Services, Side,
 };
 use ivcore::{CallOutcome, INTERRUPTED, Principal, RecordId, StoredRecord, TreeStore};
 use ivllm::{Message, Provider, ProviderError, Request, Response, ToolCall};
@@ -968,7 +969,7 @@ async fn test_a_silent_servers_instances_are_taken_over() {
         running: 0,
         closing: None,
     };
-    work.keep(&kept, RecordId::generate().as_uuid())
+    work.keep(&kept, RecordId::generate().as_uuid(), &[])
         .await
         .unwrap();
     let root = RecordId::generate();
@@ -1026,6 +1027,313 @@ async fn test_servers_take_over_after_an_outage() {
     let error = tree.apply(&[]).await.unwrap_err();
     assert!(error.is::<Lost>(), "{error:#}");
     assert!(host.shutdown(Duration::from_secs(10)).await);
+}
+
+// MARK: Loans
+
+const BORROWER: &str = r#"
+provider main
+
+world Desk {
+    profile files "ReadFs"
+    profile shell "Shell" optional=#true
+}
+input desk "Desk" optional=#true wait_secs=1
+
+export { profile reader "patch:reader" { passing desk "desk" } }
+
+patch reader {
+    input desk "Desk" optional=#true
+    hook start {
+        param message "string"
+        out "agent"
+    }
+    agent agent {
+        provider "main"
+        using "desk"
+        reply "reply"
+    }
+    terminal reply { param text "string" }
+}
+"#;
+
+/// Returns `interface`'s tools, as a client whose own are the same lends them.
+fn tools(interface: &str) -> Vec<LentTool> {
+    let prelude = ivconfig::prelude().unwrap();
+    let tools = prelude[interface].tools.iter();
+    tools
+        .map(|tool| LentTool {
+            name: tool.name.clone(),
+            input_schema: tool.parameters.schema.clone(),
+            output_schema: tool.returns.clone(),
+        })
+        .collect()
+}
+
+fn files() -> IndexMap<String, Lent> {
+    let profiles = IndexMap::from([("files".to_owned(), tools("ReadFs"))]);
+    IndexMap::from([("desk".to_owned(), Lent { profiles })])
+}
+
+/// Starts a server whose agent reads `a.txt` of what it's lent, then says it's
+/// done.
+async fn borrower(disk: &Disk, address: &str) -> (Arc<Host>, Arc<Gated>) {
+    let replies = [
+        calls("read_file", json!({"path": "a.txt"})),
+        Message::assistant("done"),
+    ];
+    let (host, provider) = disk.start_with(address, BORROWER, replies).await;
+    provider.gate.add_permits(2);
+    (host, provider)
+}
+
+/// Makes a detached instance, lends it files, and asks its agent to read one.
+async fn lend(client: &Client) -> (Loan, RecordId) {
+    let lending = LendInstance {
+        lifetime: Lifetime::Detached { seconds: None },
+        lends: files(),
+    };
+    let (attached, mut secrets) = client.request(lending).await.unwrap();
+    let loan = Loan {
+        instance: attached.info.instance,
+        input: "desk".to_owned(),
+        secret: secrets.shift_remove("desk").unwrap(),
+        lender: RecordId::generate().as_uuid(),
+    };
+    let root = read(client, &loan.instance).await;
+    (loan, root)
+}
+
+async fn read(client: &Client, instance: &InstanceRef) -> RecordId {
+    let start = StartCall {
+        instance: instance.clone(),
+        side: Side::Image,
+        profile: "reader".to_owned(),
+        hook: "start".into(),
+        input: json!({"message": "read it"}),
+        session: None,
+        caller: None,
+    };
+    client.request(start).await.unwrap()
+}
+
+async fn follow(client: &Client, loan: &Loan) -> LoanNotices {
+    let loan = loan.clone();
+    client.request(FollowLoan { loan }).await.unwrap()
+}
+
+async fn told(notices: &mut LoanNotices) -> LoanNotice {
+    let next = within("the lender to be told", notices.next());
+    next.await.unwrap()
+}
+
+/// Waits for a call to `loan`, and takes it.
+async fn taken(client: &Client, loan: &Loan, notices: &mut LoanNotices) -> (LoanCallId, LentCall) {
+    let LoanNotice::Call { id, call } = told(notices).await else {
+        panic!("it's told of something else");
+    };
+    assert_eq!(take(client, loan, id).await, [id]);
+    (id, call)
+}
+
+async fn take(client: &Client, loan: &Loan, call: LoanCallId) -> Vec<LoanCallId> {
+    let take = TakeLoanCalls {
+        loan: loan.clone(),
+        calls: vec![call],
+    };
+    client.request(take).await.unwrap()
+}
+
+async fn answer(client: &Client, loan: &Loan, call: LoanCallId, text: &str) -> bool {
+    let answer = AnswerLoanCall {
+        loan: loan.clone(),
+        call,
+        answer: LoanAnswer::Result(text.into()),
+    };
+    client.request(answer).await.unwrap()
+}
+
+/// What the model was last told a tool returned.
+#[track_caller]
+fn told_model(provider: &Gated) -> (String, bool) {
+    let seen = provider.script.seen();
+    match seen.last().unwrap().messages.last() {
+        Some(Message::Tool { content, error, .. }) => (content.clone(), *error),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn test_a_client_makes_the_calls_to_what_it_lends_through_any_server() {
+    let disk = Disk::new().await;
+    let (host, provider) = borrower(&disk, "a").await;
+    let (other, _) = borrower(&disk, "b").await;
+    let (client, _notices) = connect(&host).await;
+    // Said before anything's lent.
+    let input = &client.welcome().inputs["desk"];
+    assert!(input.optional && input.profiles["shell"].optional);
+    assert_eq!(input.profiles["files"].interface, "ReadFs");
+
+    let (loan, root) = lend(&client).await;
+    let (elsewhere, _notices) = connect(&other).await;
+    let mut notices = follow(&elsewhere, &loan).await;
+    let (id, call) = taken(&elsewhere, &loan, &mut notices).await;
+    assert_eq!((&*call.profile, &*call.tool), ("files", "read_file"));
+    assert_eq!(call.arguments, json!({"path": "a.txt"}));
+    let by = call.by.unwrap();
+    assert!(by.starts_with("reader/agent"), "{by}");
+    // It needn't stay connected to answer.
+    drop((notices, elsewhere));
+    assert!(answer(&client, &loan, id, "from the desk").await);
+    assert_eq!(outcome(&host, &loan.instance, root).await, replied("done"));
+    let (content, error) = told_model(&provider);
+    assert!(content.contains("from the desk") && !error, "{content}");
+    // Only what was lent is offered.
+    assert!(!provider.script.seen()[0].tools.contains(&"bash".to_owned()));
+    assert!(!answer(&client, &loan, id, "again").await);
+}
+
+#[tokio::test]
+async fn test_only_its_lender_lends() {
+    let disk = Disk::new().await;
+    let (host, _) = borrower(&disk, "a").await;
+    let (client, _notices) = connect(&host).await;
+    let refused = async |client: &Client, loan: Loan| {
+        let refused = client.request(FollowLoan { loan }).await;
+        refused.err().expect("it's refused").to_string()
+    };
+    let (loan, _) = lend(&client).await;
+    let guessed = Loan {
+        secret: "guess".to_owned().into(),
+        ..loan.clone()
+    };
+    let error = refused(&client, guessed).await;
+    assert!(error.contains("you don't lend instance"), "{error}");
+    // Even with the secret, it's the owner's.
+    let bo = Identity {
+        owner: "bo".into(),
+        actor: "bo".into(),
+    };
+    let (bo, _notices) = host.connect(bo, "test").await.unwrap();
+    let error = refused(&bo, loan.clone()).await;
+    assert!(error.contains("no instance"), "{error}");
+
+    // What doesn't fit, or isn't asked for, isn't borrowed.
+    let lends = async |lends: IndexMap<String, Lent>| {
+        let lifetime = Lifetime::Connection;
+        let refused = client.request(LendInstance { lifetime, lends }).await;
+        refused.expect_err("it's refused").to_string()
+    };
+    let profiles = |profiles: &[(&str, &str)]| {
+        let profiles = profiles
+            .iter()
+            .map(|(name, interface)| (name.to_string(), tools(interface)));
+        IndexMap::from([(
+            "desk".to_owned(),
+            Lent {
+                profiles: profiles.collect(),
+            },
+        )])
+    };
+    let error = lends(profiles(&[("shell", "Shell")])).await;
+    assert!(error.contains("needs profile `files`"), "{error}");
+    let error = lends(profiles(&[("files", "Shell")])).await;
+    assert!(error.contains("tool `read_file`: not provided"), "{error}");
+    let mut other = files();
+    let desk = other.shift_remove("desk").unwrap();
+    other.insert("couch".to_owned(), desk);
+    let error = lends(other).await;
+    assert!(error.contains("takes no input `couch`"), "{error}");
+}
+
+#[tokio::test]
+async fn test_a_lender_thats_away_or_replaced_fails_the_call() {
+    let disk = Disk::new().await;
+    let (host, provider) = borrower(&disk, "a").await;
+    let (client, _notices) = connect(&host).await;
+    // Nobody follows it.
+    let (loan, root) = lend(&client).await;
+    outcome(&host, &loan.instance, root).await;
+    let (content, error) = told_model(&provider);
+    assert!(content.contains("is away") && error, "{content}");
+    assert!(content.contains("didn't run"), "{content}");
+
+    let (host, provider) = borrower(&disk, "a").await;
+    let (client, _notices) = connect(&host).await;
+    let (loan, root) = lend(&client).await;
+    let mut notices = follow(&client, &loan).await;
+    let (id, _) = taken(&client, &loan, &mut notices).await;
+    // It comes back as the same process, which still has the call.
+    let mut notices = follow(&client, &loan).await;
+    assert_eq!(take(&client, &loan, id).await, [id]);
+    // Then it's started again.
+    let again = Loan {
+        lender: RecordId::generate().as_uuid(),
+        ..loan.clone()
+    };
+    let _again = follow(&client, &again).await;
+    outcome(&host, &loan.instance, root).await;
+    let (content, error) = told_model(&provider);
+    assert!(content.contains("started again") && error, "{content}");
+    assert!(!answer(&client, &loan, id, "late").await);
+    assert_eq!(take(&client, &loan, id).await, [] as [LoanCallId; 0]);
+    let over = async {
+        loop {
+            if let LoanNotice::Returned { reason } = told(&mut notices).await {
+                return reason;
+            }
+        }
+    };
+    assert_eq!(over.await, Returned::Replaced);
+}
+
+#[tokio::test]
+async fn test_cancelling_a_call_tells_its_lender() {
+    let disk = Disk::new().await;
+    let (host, _) = borrower(&disk, "a").await;
+    let (client, _notices) = connect(&host).await;
+    let (loan, root) = lend(&client).await;
+    let mut notices = follow(&client, &loan).await;
+    let (id, _) = taken(&client, &loan, &mut notices).await;
+    let instance = loan.instance.clone();
+    client.request(CancelCall { instance, root }).await.unwrap();
+    assert_eq!(told(&mut notices).await, LoanNotice::Cancel { id });
+    assert!(!answer(&client, &loan, id, "late").await);
+
+    let instance = loan.instance.clone();
+    client.request(CloseInstance { instance }).await.unwrap();
+    let closed = LoanNotice::Returned {
+        reason: Returned::Closed,
+    };
+    assert_eq!(told(&mut notices).await, closed);
+}
+
+#[tokio::test]
+async fn test_a_loan_outlasts_the_server() {
+    let disk = Disk::new().await;
+    let (host, _) = borrower(&disk, "a").await;
+    let (client, mut notices) = connect(&host).await;
+    let (loan, root) = lend(&client).await;
+    let mut lent = follow(&client, &loan).await;
+    let (id, _) = taken(&client, &loan, &mut lent).await;
+    stop(host, &mut notices).await;
+
+    // The call may have been partway through, so that's for the model.
+    let replies = [
+        calls("read_file", json!({"path": "b.txt"})),
+        Message::assistant("done"),
+    ];
+    let (host, provider) = disk.start_with("a", BORROWER, replies).await;
+    assert_eq!(host.resume().await.unwrap(), ONE);
+    let (client, _notices) = connect(&host).await;
+    assert!(!answer(&client, &loan, id, "late").await);
+    let mut notices = follow(&client, &loan).await;
+    provider.gate.add_permits(2);
+    let (id, call) = taken(&client, &loan, &mut notices).await;
+    assert_eq!(call.arguments, json!({"path": "b.txt"}));
+    assert!(answer(&client, &loan, id, "still here").await);
+    assert_eq!(outcome(&host, &loan.instance, root).await, replied("done"));
+    assert!(told_model(&provider).0.contains("still here"));
 }
 
 // MARK: Who may log in

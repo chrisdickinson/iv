@@ -1,0 +1,36 @@
+// An agent that works at your desk, wherever it runs itself. The client lends it
+// the desk: see tui.kdl. Nothing here, or in runner.kdl, has files of its own.
+
+export {
+    profile chat "patch:clerk" { passing desk "desk" }
+}
+
+provider main
+
+world Desk {
+    profile files "ReadFs"
+    // Only if you're in Neovim.
+    profile nvim "Neovim" optional=#true
+}
+
+// Without a client that lends it, the agent has no tools.
+input desk "Desk" optional=#true
+
+patch clerk {
+    input desk "Desk" optional=#true
+    hook start {
+        param message "string"
+        out "clerk"
+    }
+    agent clerk {
+        provider "main"
+        system "You answer questions about the files on the user's desk. List them, and read the ones that matter, before you answer. If you have no tools, say that nobody lent you a desk. Answer in at most three short sentences."
+        prompt "{{message}}"
+        using "desk"
+        max_turns 10
+        reply "reply"
+    }
+    terminal reply {
+        param text "string"
+    }
+}

@@ -118,8 +118,18 @@ An instance of a world the image takes from whoever instantiates it:
 TUI and `ivcli` pass the runner's own, shared by every call; a consumer of
 the image may pass its own.
 
+A client may [lend](server.md#lending-it-your-tools) one instead, whose tools run
+where the client is.
+
+- `optional=#true`: the image goes without it unless a client lends it. The
+  runner never makes one, so it needs no factory or implementation for it. Only a
+  patch whose own [`input`](#patch-input) is optional can be passed it.
+- `wait_secs=`: how long a call waits for a client that lent it and isn't
+  connected; 60 by default
+
 ```kdl
 input code "Code"
+input desk "Desk" optional=#true wait_secs=600
 ```
 
 ---
@@ -512,6 +522,10 @@ against the world alone.
 The [profile](#world-profile) naming the patch passes the instances, so one
 patch can run in several places.
 
+With `optional=#true`, it can be passed one that may not be there. Without it,
+an agent using it has none of its tools, a `call` to it takes its `error`
+output, and a script's import of it throws when called.
+
 ```kdl
 patch status {
     input box "Shelled"
@@ -805,6 +819,9 @@ A profile of a patch's generated interface, `patch:<name>`, makes it a
 the hook, which calls the patch and returns `{terminal, output}`. Name hooks
 for what they do (`hook research`), and the model sees that name.
 
+- `optional=#true`: an instance may be [lent](server.md#lending-it-your-tools)
+  without it. Agents then get neither its tools nor its instructions, so a prompt
+  can't name them.
 - `as "deps_*"` (a pattern with one `*`), or `as "<name>"` for a single tool
 - `binding { … }`: values for the interface's [`binding`](#interface-binding)
 - `passing <input> "<instance>"`: what one of the patch's

@@ -9,6 +9,7 @@
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::time::Duration;
 
 use indexmap::{IndexMap, IndexSet};
 use ivcore::{
@@ -18,7 +19,9 @@ use ivcore::{
 use serde_json::Value;
 
 use crate::image::{Capability, InstanceOwner};
-use crate::mint::{Handle, Live, Mint, Mints, Slots};
+use crate::interface::ProfileSpec;
+use crate::lend::{LendError, Lender, Lent};
+use crate::mint::{Handle, Live, Mint, MintSpec, Mints, Slots};
 use crate::tools::patch::{self, Agents, Frame, HeldFrame};
 
 /// The image's exported world, linked: each profile's patch.
@@ -127,10 +130,92 @@ impl ExportWorld {
             .collect()
     }
 
+    /// Whether whoever instantiates the world may leave input `name` out.
+    pub fn is_optional(&self, name: &str) -> bool {
+        let minting = self.agents.minting();
+        minting.is_ok_and(|m| m.instances.get(name).is_some_and(|spec| spec.optional))
+    }
+
     /// Returns a new instance for input `name`, minted when first used, to
     /// pass to [`ExportWorld::instantiate`]; whoever holds it owns it.
     pub fn mint(&self, name: &str) -> anyhow::Result<Arc<Mint>> {
         Mint::unowned(self.agents.minting()?, name)
+    }
+
+    /// How long a call to input `name` waits for whoever lent it, if the image
+    /// says.
+    pub(crate) fn wait(&self, name: &str) -> Option<Duration> {
+        self.agents.minting().ok()?.instances.get(name)?.wait
+    }
+
+    /// Returns what can be lent of each input, by profile, with whether the
+    /// input can go without that. A module's can't be lent.
+    pub(crate) fn lendable(&self) -> IndexMap<String, IndexMap<String, &ProfileSpec>> {
+        let Ok(minting) = self.agents.minting() else {
+            return IndexMap::new();
+        };
+        let inputs = minting.instances.iter();
+        inputs
+            .filter(|(_, spec)| spec.owner == InstanceOwner::Input && spec.module.is_none())
+            .map(|(name, spec)| {
+                let profiles = spec.lendable();
+                let profiles = profiles.map(|(name, linked)| (name.clone(), linked.spec()));
+                (name.clone(), profiles.collect())
+            })
+            .collect()
+    }
+
+    /// Returns what there is to lend of instance `name`, one of its own.
+    pub(crate) fn offer(&self, name: &str) -> Option<Lent> {
+        let spec = self.agents.minting().ok()?.instances.get(name)?;
+        let own = spec.owner == InstanceOwner::Export && spec.module.is_none();
+        own.then(|| Lent::of(spec.profiles.iter().map(|(name, p)| (name, &p.linked))))
+    }
+
+    /// Checks that `lent` has what input `name` needs.
+    pub(crate) fn check_lent(&self, name: &str, lent: &Lent) -> Result<(), LendError> {
+        let input = || name.to_owned();
+        for (profile, linked) in self.borrowable(name)?.lendable() {
+            if !lent.profiles.contains_key(profile) && !linked.spec().optional {
+                return Err(LendError::MissingProfile {
+                    input: input(),
+                    profile: profile.clone(),
+                });
+            }
+            lent.fits(profile, linked)
+                .map_err(|mismatches| LendError::Unfit {
+                    input: input(),
+                    profile: profile.clone(),
+                    mismatches,
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Returns input `name`, if it can be lent.
+    fn borrowable(&self, name: &str) -> Result<&MintSpec, LendError> {
+        let minting = self.agents.minting().ok();
+        let spec = minting
+            .and_then(|minting| minting.instances.get(name))
+            .filter(|spec| spec.owner == InstanceOwner::Input)
+            .ok_or_else(|| LendError::UnknownInput(name.to_owned()))?;
+        match spec.module {
+            Some(_) => Err(LendError::Module(name.to_owned())),
+            None => Ok(spec),
+        }
+    }
+
+    /// Returns a new instance for input `name`, whose tools `lender` runs: those
+    /// that are `lent`. [`ExportWorld::check_lent`] says if that's all it needs.
+    pub(crate) fn lend(
+        &self,
+        name: &str,
+        lent: &Lent,
+        lender: &Arc<dyn Lender>,
+    ) -> Result<Arc<Mint>, LendError> {
+        let spec = self.borrowable(name)?.lent(lent, lender);
+        let unknown = |_| LendError::UnknownInput(name.to_owned());
+        Ok(Mint::of(self.agents.minting().map_err(unknown)?, spec))
     }
 
     /// Whether it's the exported world of the image `agents` belong to.
@@ -182,7 +267,8 @@ impl ExportWorld {
     }
 
     /// Mints an instance of the world for `owner`, whose calls `harness` runs,
-    /// passing it `inputs`: an instance for each of its inputs, by name.
+    /// passing it `inputs`: an instance for each of its inputs, by name, but
+    /// for optional ones it's to go without.
     /// Instances of the world share only what's passed to both.
     pub fn instantiate(
         self: &Arc<Self>,
@@ -193,6 +279,7 @@ impl ExportWorld {
         let expected = self.inputs();
         for (name, world) in &expected {
             match inputs.get(*name) {
+                None if self.is_optional(name) => {}
                 None => return Err(ExportError::MissingInput((*name).to_owned())),
                 Some(mint) if mint.world() != *world => {
                     return Err(ExportError::InputWorld {
@@ -451,8 +538,9 @@ impl ExportInstance {
             return Ok(passed.clone());
         }
         let spec = self.world.agents.minting()?.instances.get(name);
-        if spec.is_some_and(|spec| spec.owner == InstanceOwner::Input) {
-            anyhow::bail!(ExportError::MissingInput(name.to_owned()));
+        if let Some(spec) = spec.filter(|spec| spec.owner == InstanceOwner::Input) {
+            anyhow::ensure!(spec.optional, ExportError::MissingInput(name.to_owned()));
+            return Ok(Handle::Absent(name.into()));
         }
         Ok(self.mints()?.get(name)?.into())
     }

@@ -521,9 +521,15 @@ impl SlotFacilitator {
     /// hold while the agent runs.
     fn bind(&self, ctx: &ActionContext) -> anyhow::Result<(Handle, Facilitator)> {
         let passed = self.agents.slot(ctx.root, &self.slot)?;
+        if matches!(passed, Handle::Absent(_)) {
+            return Ok((passed, self.unbound.bind(std::iter::empty())?));
+        }
         let pinned = passed.pinned()?;
         let mut profiles = Vec::with_capacity(self.profiles.len());
         for declared in &self.profiles {
+            if declared.optional && passed.lacks(&declared.name)? {
+                continue;
+            }
             let linked = pinned.profiles.get(&declared.name).ok_or_else(|| {
                 anyhow::anyhow!(
                     "the instance passed as `{}` has no profile `{}`",

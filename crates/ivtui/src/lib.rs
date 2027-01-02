@@ -30,9 +30,11 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::{Style, Stylize};
 use ratatui::text::Span;
 use serde_json::json;
+use tokio::sync::mpsc;
 
 use crate::attach::Attachments;
 use crate::input::Input;
+use crate::lend::Lenders;
 use crate::menu::{Kind, Menu, Outcome, Row, Target};
 use crate::reconnect::{Reconnect, Reconnected, refused};
 use crate::transcript::{Item, Transcript};
@@ -42,6 +44,7 @@ mod attach;
 mod harnesses;
 mod help;
 mod input;
+mod lend;
 mod menu;
 mod nvim;
 mod reconnect;
@@ -50,6 +53,7 @@ mod transcript;
 mod tty;
 mod view;
 
+pub use lend::{Keep, Lends, lender};
 pub use reconnect::{Dial, Redial};
 
 /// How far one wheel notch scrolls the transcript.
@@ -91,6 +95,8 @@ pub struct Options {
     /// How to return to `server` if its connection drops. Without it, the
     /// TUI does without the server from then on.
     pub redial: Option<Redial>,
+    /// What the TUI's own harness lends the server's instance.
+    pub lends: Option<Lends>,
 }
 
 /// What the TUI was using when it ended. Either may not be what it began
@@ -112,6 +118,9 @@ pub async fn run(options: Options) -> anyhow::Result<Ended> {
         result
     };
     let result = result.await;
+    if let Some(lenders) = app.lenders.take() {
+        lenders.stop().await;
+    }
     let Harness {
         client, instance, ..
     } = app.server;
@@ -167,6 +176,8 @@ struct Heard {
     reconnect: Option<Reconnect>,
     /// The return to it, once its connection has dropped.
     returning: Option<BoxFuture<'static, Returned>>,
+    /// What there is to say of what's lent.
+    lending: Option<mpsc::UnboundedReceiver<String>>,
 }
 
 type Returned = (Reconnect, anyhow::Result<(Reconnected, Notices)>);
@@ -181,6 +192,8 @@ enum News {
     Reconnected(Box<Reconnected>),
     /// It's gone for good, and this is why.
     Lost(String),
+    /// Something isn't lent to it, and this is why.
+    Unlent(String),
 }
 
 /// A trigger, and the harness that runs its patches. One whose bindings the
@@ -219,6 +232,7 @@ struct App {
     /// running there may still be.
     reconnecting: bool,
     own: Option<Harness>,
+    lenders: Option<Lenders>,
     /// The exported world's profiles.
     patches: IndexMap<String, Profile>,
     /// The patch new sessions start with; the sessions list names others.
@@ -308,7 +322,18 @@ impl Heard {
             own,
             reconnect,
             returning,
+            lending,
         } = self;
+        async fn hear_of(lending: &mut Option<mpsc::UnboundedReceiver<String>>) -> String {
+            let heard = match lending {
+                Some(lending) => lending.recv().await,
+                None => None,
+            };
+            match heard {
+                Some(heard) => heard,
+                None => std::future::pending().await,
+            }
+        }
         async fn hear(notices: &mut Option<Notices>) -> Option<Notice> {
             match notices {
                 Some(notices) => notices.recv().await,
@@ -324,6 +349,7 @@ impl Heard {
         let (home, notice) = tokio::select! {
             notice = hear(server) => (Home::Server, notice),
             notice = hear(own) => (Home::Own, notice),
+            why = hear_of(lending) => return (Home::Server, News::Unlent(why)),
             (back, result) = arrive(returning) => {
                 *returning = None;
                 let news = match result {
@@ -366,6 +392,7 @@ impl App {
             own,
             patch,
             redial,
+            lends,
         } = options;
         let welcome = server.client.welcome();
         let patches = welcome.image_profiles.clone();
@@ -397,10 +424,13 @@ impl App {
         let reconnect = redial.map(|redial| Reconnect::new(redial, &attached));
         let (server, server_notices) = Harness::new(server);
         let (own, own_notices) = own.map(Harness::new).unzip();
+        let lenders = lends.map(|lends| Lenders::new(lends, &server.client, &server.instance));
+        let (lenders, lending) = lenders.unzip();
         let mut app = Self {
             server,
             reconnecting: false,
             own,
+            lenders,
             patches,
             default_patch: patch.clone(),
             patch,
@@ -454,6 +484,7 @@ impl App {
             own: own_notices,
             reconnect,
             returning: None,
+            lending,
         };
         Ok((app, heard))
     }
@@ -717,6 +748,7 @@ impl App {
             }
             News::Reconnected(reconnected) => return self.on_reconnected(*reconnected).await,
             News::Lost(why) => self.lost(home, &why),
+            News::Unlent(why) => self.note(why, true),
         }
         Ok(())
     }
@@ -793,6 +825,7 @@ impl App {
             client,
             attached,
             fresh,
+            secrets,
         } = reconnected;
         self.reconnecting = false;
         if fresh {
@@ -809,6 +842,11 @@ impl App {
         self.adopt(client.welcome());
         let lapsed = self.server.client.lapsed();
         self.server.client = client;
+        match &mut self.lenders {
+            Some(lenders) if fresh => lenders.lend(&self.server.client, &attached.info, &secrets),
+            Some(lenders) => lenders.reconnected(&self.server.client),
+            None => {}
+        }
         self.server.instance = attached.info.instance;
         let caught_up = self.catch_up().await;
         if fresh {

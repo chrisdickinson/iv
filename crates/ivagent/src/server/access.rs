@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use futures::stream::{self, BoxStream, StreamExt};
+use indexmap::IndexMap;
 use ivcore::{Principal, RecordId, SessionId};
 use ivllm::Message;
 use serde_json::Value;
@@ -18,14 +19,15 @@ use crate::mcp::RpcError;
 use crate::store::{Entry, Session};
 
 use super::host::{
-    BEAT, FOLLOW, Host, Identity, NO_PATCHES, STOPPING, failed, invalid, lock, profiles,
+    BEAT, FOLLOW, Host, Identity, NO_PATCHES, STOPPING, failed, inputs, invalid, lock, profiles,
 };
+use super::loans;
 use super::login::Pass;
 use super::protocol::{
-    Attached, CallInfo, Closed, CreateSession, InstanceInfo, InstanceRef, Lifetime,
-    ReadConversation, SayToCall, SessionInfo, SessionRef, VERSION, Welcome,
+    Attached, CallInfo, Closed, CreateSession, InstanceInfo, InstanceRef, Lifetime, Made,
+    MakeInstance, ReadConversation, SayToCall, SessionInfo, SessionRef, VERSION, Welcome,
 };
-use super::work::{AskedCall, KeptInstance};
+use super::work::{AskedCall, KeptInstance, KeptLoan};
 
 /// A [`Host`], for whoever a request is from.
 #[derive(Clone)]
@@ -43,7 +45,7 @@ pub(super) async fn whole<T: Send + 'static>(
     tokio::spawn(work).await.map_err(failed)?
 }
 
-fn no_instance(instance: &InstanceRef) -> RpcError {
+pub(super) fn no_instance(instance: &InstanceRef) -> RpcError {
     invalid(format!("no instance `{instance}`"))
 }
 
@@ -63,6 +65,7 @@ impl Access {
             actor,
             image: runtime.image,
             image_profiles: profiles(&runtime.exports),
+            inputs: inputs(&runtime.exports),
             runner_profiles: runner.map(|runner| profiles(runner)).unwrap_or_default(),
             triggers: options.triggers.clone(),
         }
@@ -79,24 +82,45 @@ impl Access {
     }
 
     /// Makes an instance. One that lasts as long as a connection has a while for
-    /// one to take it.
-    pub(super) async fn make(&self, lifetime: Lifetime) -> Result<KeptInstance, RpcError> {
+    /// one to take it. What the client `lends` it is the client's to lend for as
+    /// long as it lasts, with the secrets that are returned.
+    pub(super) async fn make(&self, make: MakeInstance) -> Result<Made, RpcError> {
+        let MakeInstance { lifetime, lends } = make;
+        let mut loans = Vec::with_capacity(lends.len());
+        let mut secrets = IndexMap::new();
+        for (input, lent) in lends {
+            let exports = &self.host.options.runtime.exports;
+            let fits = exports.check_lent(&input, &lent);
+            fits.map_err(|error| invalid(error.to_string()))?;
+            let (secret, hash) = loans::secret().map_err(failed)?;
+            secrets.insert(input.clone(), secret);
+            let secret = hash;
+            loans.push(KeptLoan {
+                input,
+                lent,
+                secret,
+            });
+        }
         // It's let go of as this returns.
         let holding = Holding::new(&self.host, true);
-        self.create(lifetime, false, holding.id).await
+        let made = self.create(lifetime, false, holding.id, &loans).await?;
+        Ok(Made {
+            info: made.into(),
+            secrets,
+        })
     }
 
     /// Makes an instance that's there until what's returned with it is dropped.
     pub(super) async fn borrow(&self) -> Result<(KeptInstance, Holding), RpcError> {
         let holding = Holding::new(&self.host, false);
-        let created = self.create(Lifetime::Connection, false, holding.id);
+        let created = self.create(Lifetime::Connection, false, holding.id, &[]);
         Ok((created.await?, holding))
     }
 
     /// Makes an instance for one call, which outlasts that for a while.
     pub(super) async fn single(&self) -> Result<KeptInstance, RpcError> {
         let lifetime = Lifetime::Detached { seconds: None };
-        self.create(lifetime, true, Uuid::now_v7()).await
+        self.create(lifetime, true, Uuid::now_v7(), &[]).await
     }
 
     async fn create(
@@ -104,9 +128,11 @@ impl Access {
         lifetime: Lifetime,
         single: bool,
         holder: Uuid,
+        loans: &[KeptLoan],
     ) -> Result<KeptInstance, RpcError> {
         let owner = self.owner().clone();
-        let created = self.host.create(owner, lifetime, single, holder).await?;
+        let created = self.host.create(owner, lifetime, single, holder, loans);
+        let created = created.await?;
         // Removing someone closes the instances they have by then. If that was
         // since this request was let in, it may have missed this one.
         if let Some(pass) = &self.pass

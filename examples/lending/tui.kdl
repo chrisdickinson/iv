@@ -1,0 +1,21 @@
+// What the TUI lends: an instance of its own, whose tools run here.
+world Desk {
+    profile files "ReadFs"
+    profile nvim "Neovim"
+}
+
+instance desk "Desk" {
+    profile files { root "./desk" }
+    // The same, so that a path means the same file to both.
+    profile nvim { root "./desk" }
+}
+
+// This machine, as you.
+factory here {
+    command "ivsrv" "tools"
+    makes "*"
+}
+
+// To the harness ivcli runs itself, and to one that `ivsrv serve` does.
+lend desk
+lend desk to="http://127.0.0.1:4100"

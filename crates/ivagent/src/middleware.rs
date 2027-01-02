@@ -81,12 +81,14 @@ impl Site {
 }
 
 /// Who invokes a tool: an agent's model, a patch's Call Action or script,
-/// or the harness minting or disposing of an instance with its factory.
+/// the harness minting or disposing of an instance with its factory, or a
+/// harness that an instance of this one's is lent to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Caller {
     Agent,
     Patch,
     Factory,
+    Loan,
 }
 
 /// A layer between declared tools and their implementations, in Rust. The
