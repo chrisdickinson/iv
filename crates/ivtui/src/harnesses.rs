@@ -901,6 +901,8 @@ async fn test_what_the_tui_lends_runs_in_its_own_harness() {
     let (host, server, serving) = borrower().await;
     let (mut app, mut heard, found, kept) = lending(server, &model).await;
     app.until(&mut heard, "takes no `couch`", true).await;
+    app.until(&mut heard, "`desk` is lent without its `nvim`", true)
+        .await;
     let instance = app.server.instance.clone();
     let root = ask(&app).await;
     let socket = answer(&model).await;

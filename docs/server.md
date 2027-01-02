@@ -272,7 +272,9 @@ connects to the server, never the other way around, so it can be anywhere.
 - It's lent to the instance the TUI makes, for as long as that lasts. Nobody
   else's agents can use it, and nobody else can lend to it.
 - An agent that was lent nothing for an optional input has neither its tools nor
-  their instructions. The TUI leaves out an optional `Neovim` if it isn't in one.
+  their instructions. Lending a `Neovim`, ivcli opens the TUI in one if it isn't
+  already, as it does without a server. With `--no-nvim`, the TUI leaves out an
+  optional `Neovim`, and says so.
 - What's lent has to fit the input: the server refuses to make an instance
   otherwise, and says what's missing.
 - The server is sent the names and schemas of the tools it takes, and what they

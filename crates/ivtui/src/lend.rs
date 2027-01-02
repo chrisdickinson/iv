@@ -49,14 +49,17 @@ pub async fn lender(
     let mut lender = Lender::new(host.clone(), instance.clone(), offers, news);
     for (name, input) in inputs {
         for (profile, needs) in &input.profiles {
-            if !needs.optional || needs.interface != "Neovim" {
+            if !needs.optional || needs.interface != "Neovim" || !lender.has(name, profile) {
                 continue;
             }
             let asking = lender.try_call(name, profile, "windows", json!({}));
-            let answered = tokio::time::timeout(ANSWERS_WITHIN, asking).await;
-            if !matches!(answered, Ok(Ok(_))) {
-                lender.leave_out(name, profile);
-            }
+            let why = match tokio::time::timeout(ANSWERS_WITHIN, asking).await {
+                Ok(Ok(_)) => continue,
+                Ok(Err(error)) => format!("{error:#}"),
+                Err(_) => "Neovim didn't answer".to_owned(),
+            };
+            lender.say(format!("`{name}` is lent without its `{profile}`: {why}"));
+            lender.leave_out(name, profile);
         }
     }
     (Arc::new(lender), heard)

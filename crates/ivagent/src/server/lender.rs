@@ -119,6 +119,12 @@ impl Lender {
         let _ = self.news.send(what);
     }
 
+    /// Whether it lends `profile` with `input`.
+    pub fn has(&self, input: &str, profile: &str) -> bool {
+        let offer = self.offers.get(input);
+        offer.is_some_and(|offer| offer.profiles.contains_key(profile))
+    }
+
     /// Doesn't lend `profile` with `input` after all.
     pub fn leave_out(&mut self, input: &str, profile: &str) {
         if let Some(offer) = self.offers.get_mut(input) {
